@@ -248,6 +248,22 @@ class Conformance(unittest.TestCase):
         self.assertFalse(present(latest, x["resume"]("sess-1")), latest)
         self.assertNotIn(str(self.extra), " ".join(latest), "no grant that was not asked for")
 
+    def test_text_is_a_bare_claude_one_shot(self):
+        argv = self.dry("claude", "--text", "-M", "sonnet")
+        tools = argv.index("--tools")
+        self.assertEqual(argv[tools + 1], "", argv)
+        for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertNotIn("Headless", argv[-1], "no tools, so no Bash preamble")
+        self.assertNotIn("mcp__bridge_board", " ".join(argv), "--text implies --no-board")
+        plain = self.dry("claude", "--no-board")
+        self.assertNotIn("--tools", plain)
+        for refused in (("copilot", "--text"), ("claude", "--text", "-m", "write"), ("claude", "--text", "--conv", "x"),
+                        ("claude", "--text", "--session", "s")):
+            p = self.ask(refused[0], "--dry-run", "-d", str(self.work), *refused[1:], PROMPT)
+            self.assertEqual(p.returncode, 2, (refused, p.stderr))
+
     # -- parse
     @per_family
     def test_parse_reads_the_fixture(self, name, agent, x):

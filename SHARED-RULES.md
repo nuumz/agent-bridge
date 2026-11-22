@@ -27,9 +27,13 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 
 ```bash
 ask-agent <claude|cursor|copilot|codex|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--add-dir p]... [--deny tool]... [-c | --session id] [--json] [--dry-run] [--ignore-quota] "<prompt>"
+          [--add-dir p]... [--deny tool]... [-c | --session id] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
 ```
+
+`--text` (claude, `-m ask|plan`): a text-only one-shot for a prompt that carries all its data — no tools, no user
+settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved session, no preamble (implies `--no-board`;
+refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex write refused ·
 **7 peer out of quota** · 127 not installed · 143 killed at `-t` (SIGTERM to the run's process group, then SIGKILL for

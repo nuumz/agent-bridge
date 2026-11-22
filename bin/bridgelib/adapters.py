@@ -127,6 +127,11 @@ class Claude(Adapter):
             a += ["--add-dir", d]
         if o.worktree is not None:
             a += ["--worktree"] + ([o.worktree] if o.worktree != "auto" else [])
+        if getattr(o, "text", False):
+            # every tool, the user's settings (CLAUDE.md, hooks, plugins), MCP servers and skills off: a 2-3k token
+            # system prompt instead of ~33k cache-written per call (measured on 2.1.326, 2026-11-22)
+            a += ["--tools", "", "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands",
+                  "--no-session-persistence"]
         return a
 
     # --fork-session: a resumed run gets a session id of its own, so a peer never writes into the session it resumes
@@ -146,6 +151,8 @@ class Claude(Adapter):
         return self._base(o) + ["--resume", session, "--fork-session", "--", prompt]
 
     def preamble(self, o):
+        if getattr(o, "text", False):
+            return ""                       # no tools: the Bash rules below would only cost tokens
         if o.mode == "write":
             return ("(Headless write run: file edits are auto-approved; git commit/push/tag are denied and a denied command "
                     "cannot be approved, so use ONE simple command per Bash call — no `for` loops, no `VAR=…;` prefixes, "

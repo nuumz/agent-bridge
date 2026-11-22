@@ -173,6 +173,9 @@ def main() -> int:
                     help=f"run even if the peer was marked out of quota in the last {QUOTA_TTL // 60} min (exit 7 otherwise)")
     ap.add_argument("--no-board", dest="board", action="store_false",
                     help="do not expose the bridge board to the peer (Claude then runs in plan mode)")
+    ap.add_argument("--text", action="store_true",
+                    help="text-only one-shot (claude): no tools, no user settings / CLAUDE.md / skills / MCP / hooks, "
+                         "no saved session — for a prompt that carries all its data (implies --no-board)")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved command line and exit")
     ap.add_argument("--list", action="store_true", help="show installed peers and conversations, then exit")
     # intermixed: `ask-agent claude -m ask "q"` puts options between the two positionals, which plain parse_args
@@ -239,6 +242,13 @@ def main() -> int:
     if o.deny and not agent.supports_deny:
         print(f"ask-agent: {agent.name} takes no --deny (its deny list lives in its own config).", file=sys.stderr)
         return 2
+    if o.text:
+        # a text-only run saves no session, reads nothing and writes nothing: one prompt in, one answer out
+        if agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.session or o.cont:
+            print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session or -c",
+                  file=sys.stderr)
+            return 2
+        o.board = False
 
     conv = Conv(o.conv, boardlib.connect() if o.board else None) if o.conv else None
     session = o.session or (conv.session_for(agent.name) if conv else None)
