@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""bridge-wait — block until a panel / work / fix run has written its done signal, or a short deadline passes.
+"""bridge-wait — block until a panel / work / fix run or a plan's wakes have written the done signal, or a short
+deadline passes.
 
     bridge-wait panel <name> [--max SEC] [--log PATH]
     bridge-wait work  <name> [--max SEC] [--log PATH]
     bridge-wait fix   <name> [--max SEC] [--log PATH]
+    bridge-wait plan  <name> [--max SEC] [--log PATH]     `bridge-plan wake <name> --run [--loop] --detach`
 
 One call = one capped wait. It replaces the hand-written `for … sleep 10` loops in the peer-* agents, which
 failed in three ways on 2026-09-27: a loop polling a log for `^rc=` that never appeared (2 h 45 min hang),
@@ -28,7 +30,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridgelib.core import PANELS, WORK  # noqa: E402
+from bridgelib.core import PANELS, PLAN, WORK  # noqa: E402
 
 KINDS = {
     # kind: (directory root, rc file, process-name regex, stage files in the order the run produces them)
@@ -36,6 +38,7 @@ KINDS = {
               ("case.md", "plan.json", "findings.json", "cross.json", "citations.json", "report.md")),
     "work": (WORK, "rc", r"bridge-work run {name}( |$)", ("agreement.md", "task.md", "report.md")),
     "fix": (WORK, "fix.rc", r"bridge-fix (run|decide) {name}( |$)", ("flow.json", "report.md")),
+    "plan": (PLAN, "rc", r"bridge-plan wake {name}( |$)", ("run.log",)),
 }
 SAFE_MAX = 110  # Bash tool default timeout is 120 s; stay under it
 

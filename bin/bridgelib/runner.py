@@ -6,20 +6,24 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
+from itertools import count
 from pathlib import Path
 from typing import Any
 
 import boardlib
 
 from . import evidence
-from .adapters import Adapter, Parsed
-from .core import (BOARD_PROTOCOL, STATE, HOP_VAR, IDENTITY_VAR, QUOTA_TTL, RUNS, TASK_VAR, end_group, err_summary,
-                   kill_tree, peer_env, quota_block, quota_clear, quota_hit, quota_mark)   # kill_tree: bridge-live's
+from .adapters import ADAPTERS, Adapter, Parsed
+from .core import (BOARD_PROTOCOL, DISABLED, STATE, HOP_VAR, IDENTITY_VAR, QUOTA_TTL, RUNS, TASK_VAR, end_group,
+                   err_summary, kill_tree, peer_env, quota_block, quota_clear, quota_hit,   # kill_tree: bridge-live's
+                   quota_mark)
 
 CONV_DIR = STATE / "conv"
 ASK_RE = re.compile(r"^\s*\[\[ASK\]\]\s*(.+?)\s*$", re.M)
@@ -301,6 +305,21 @@ def resolve_depth(o: argparse.Namespace, prompt: str, conv: Conv | None = None) 
         conv.state["depth"] = "deep"          # saved with the request this run records (a dry run saves nothing)
 
 
+def print_resume(agent: Adapter, o: argparse.Namespace, failed: Parsed | None) -> None:
+    """`[bridge] resume:` for a failed run whose output named a session. Conv records a session only on success, so
+    `--conv` would resume the last good one (or none): the line names the session this run left, as the adapter that
+    ran it, in the dir and mode it ran in (Claude and Cursor keep sessions per working dir). A --text run saves no
+    session, so it gets no line."""
+    if failed and failed.session and not getattr(o, "text", False):
+        print(f"[bridge] resume: {resume_line(agent.name, o.dir, getattr(o, 'mode', 'ask'), failed.session)}",
+              file=sys.stderr)
+
+
+def resume_line(peer: str, d: object, mode: str, session: str) -> str:
+    """The command that resumes a failed run's session — what print_resume prints and a plan's evidence names."""
+    return f"ask-agent {peer} -d {shlex.quote(str(d))}{f' -m {mode}' if mode != 'ask' else ''} --session {session}"
+
+
 def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None, conv: Conv | None,
              frm: str = "caller", named: dict | None = None) -> tuple[int, Parsed | None, Path | None]:
     o.session = session or ""
@@ -367,6 +386,7 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
             status = 7
         else:
             print(f"[bridge] error: {err_summary(log.with_suffix('.err'), f'exit {status}, no stderr')}", file=sys.stderr)
+        print_resume(agent, o, failed)
         print("\n".join(err_txt.splitlines()[-20:]), file=sys.stderr)
         if out_txt:
             print(out_txt[-2000:], file=sys.stderr)
@@ -384,10 +404,11 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         if quota:
             quota_mark(agent.name, quota)
             print(f"[bridge] error: {agent.name} out of quota — {quota}", file=sys.stderr)
-            return 7, parsed, log
-        print(f"[bridge] error: {(parsed.result or '').strip().splitlines()[0][:240] if (parsed.result or '').strip() else 'peer reported an error'}",
-              file=sys.stderr)
-        return 1, parsed, log
+        else:
+            first = (parsed.result or "").strip().splitlines()
+            print(f"[bridge] error: {first[0][:240] if first else 'peer reported an error'}", file=sys.stderr)
+        print_resume(agent, o, parsed)
+        return (7 if quota else 1), parsed, log
     if quota_clear(agent.name):
         print(f"[bridge] {agent.name} answered — quota mark cleared", file=sys.stderr)
     if agent.recovery and not o.no_recover and looks_like_narration(parsed):
@@ -398,8 +419,8 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         rlog = RUNS / f"{stamp}-{agent.name}.recover.json"
         (RUNS / f"{stamp}-{agent.name}.recover.prompt.txt").write_text(rprompt + "\n")
         if peer_run(agent.resume_argv(o, parsed.session, rprompt), rlog) != 0:
-            print(f"ask-agent: recovery run failed (see {rlog.with_suffix('.err')}); resume by hand with --session "
-                  f"{parsed.session}", file=sys.stderr)
+            print(f"ask-agent: recovery run failed (see {rlog.with_suffix('.err')})", file=sys.stderr)
+            print_resume(agent, o, parsed)
             board.finish(1, parsed)
             return 1, parsed, log
         rp = agent.parse(rlog.read_text(encoding="utf-8", errors="replace"))
@@ -409,6 +430,51 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         conv.record(agent.name, frm, parsed.result, parsed.session, peer=agent.name, author=board.identity)
     board.finish(0, parsed)
     return 0, parsed, log
+
+
+_TEXT_SEQ = count(1)        # one process may make several text calls in one second (a wake's judge, per `next`)
+
+
+def text_argv(prompt: str, tag: str) -> list[str]:
+    """The claude argv of a text call: what text_call runs, and what a dry run shows for the judge."""
+    o = argparse.Namespace(text=True, board=False, mode="ask", model="", add_dir=[], deny=[], worktree=None,
+                           session="", cont=False, conv=tag)
+    return ADAPTERS["claude"].argv(o, prompt)
+
+
+def text_call(prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | None, float | None]:
+    """One text-only claude call for a prompt that carries all its data (the planner, the judge): returns
+    (rc, text, log, cost). Unlike execute() it appends no PROTOCOL (nobody resumes it), writes no `type: run` ledger
+    row, and runs in an empty temp dir, so no project settings load. 4 = claude disabled and 7 = out of quota, both
+    without an invocation (text = the reason). The log is RUNS/<stamp>-claude.<tag>.json, a name the ledger backfill
+    does not read as a run. The caller checks the hop guard first."""
+    agent = ADAPTERS["claude"]
+    if agent.name in DISABLED:
+        return 4, f"{agent.name} is disabled on this machine — {DISABLED[agent.name]}", None, None
+    if blocked := quota_block(agent.name):
+        return 7, blocked, None, None
+    binary = agent.resolve()
+    if not binary:
+        return 127, f"{agent.binary} not on PATH", None, None
+    RUNS.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{next(_TEXT_SEQ)}"
+    log = RUNS / f"{stamp}-{agent.name}.{tag}.json"
+    log.with_suffix(".prompt.txt").write_text(prompt + "\n")
+    with tempfile.TemporaryDirectory(prefix="bridge-text-") as cwd:
+        rc = run(binary, text_argv(prompt, tag), cwd, timeout, log, keep=agent.env_keep)
+    out = log.read_text(encoding="utf-8", errors="replace")
+    parsed = agent.parse(out) if out.strip() else None
+    err = log.with_suffix(".err").read_text(errors="replace")
+    if rc == 0 and parsed is not None and parsed.is_error:
+        rc = 1
+    if rc != 0 and (quota := quota_hit(err, out[-4000:], parsed.result if parsed else "")):
+        quota_mark(agent.name, quota)
+        rc = 7
+    elif rc == 0:
+        quota_clear(agent.name)
+    cost = re.search(r"cost=([\d.]+)", parsed.extra if parsed else "")
+    text = parsed.result if parsed else err_summary(log.with_suffix(".err"), f"exit {rc}, no output")
+    return rc, text, log, float(cost.group(1)) if cost else None
 
 
 def print_parsed(agent: Adapter, p: Parsed, log: Path | None, conv: Conv | None) -> int:

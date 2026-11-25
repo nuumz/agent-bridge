@@ -21,6 +21,7 @@ STATE = HOME / ".agent-bridge" / "state"
 RUNS = STATE / "runs"
 PANELS = STATE / "panel"
 WORK = STATE / "work"
+PLAN = STATE / "plan"            # `bridge-plan wake --run`: run.log (--detach) and the rc sentinel per plan
 # Session cards live under panel/<name>/ or work/<name>/,
 # never under conv/ or a top-level agreements/ directory. Legacy flat files may sit in agreements.archived/.
 AGREEMENTS_ARCHIVED = STATE / "agreements.archived"
@@ -184,12 +185,14 @@ def end_group(proc: subprocess.Popen, grace: int, sig: int = signal.SIGTERM) -> 
 
 
 def run_tool(argv, *, input: str | None = None, cwd: str | Path | None = None, timeout: float | None = None,
-             shell: bool = False) -> subprocess.CompletedProcess:
+             shell: bool = False, on_start: Callable[[int], None] | None = None) -> subprocess.CompletedProcess:
     """subprocess.run(capture_output=True, text=True) for a child that has children of its own (ask-agent and its
     peer, a verify command and its build). The child gets its own process group; a timeout, or a signal that unwinds
     this call (guarded_rc turns SIGTERM into SystemExit), takes the whole group down with SIGTERM first, so ask-agent
     forwards it to the peer. subprocess.run would SIGKILL the direct child alone: an ask-agent killed that way never
-    forwards anything, and its peer — in write mode, still editing — outlives the run whose rc file says 143."""
+    forwards anything, and its peer — in write mode, still editing — outlives the run whose rc file says 143.
+    `on_start(pid)` runs once the child is registered, before its output is read (as runner.run's hook does); an
+    exception from it ends the child like any other."""
     if _STOP is not None:               # the run was killed: a pool's queued ask must not start a peer now
         raise SystemExit(128 + _STOP)
     proc = None
@@ -199,6 +202,8 @@ def run_tool(argv, *, input: str | None = None, cwd: str | Path | None = None, t
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with _CHILDREN_LOCK:
             _CHILDREN.add(proc)
+        if on_start:
+            on_start(proc.pid)
         out, err = proc.communicate(input, timeout=timeout)
     except subprocess.TimeoutExpired:
         end_group(proc, grace=10)

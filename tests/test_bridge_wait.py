@@ -86,6 +86,21 @@ class BridgeWait(unittest.TestCase):
         self.assertNotRegex("python3 /x/bridge-panel run abcd -p claude", pat)
         self.assertNotRegex("python3 /x/bridge-panel show abc", pat)
 
+    def test_plan_waits_on_the_wake_rc_and_the_wake_process(self):
+        d = self.root / "pl"; d.mkdir()
+        with mock.patch("builtins.print"):
+            self.assertEqual(self._run(["plan", "pl", "--max", "1", "--interval", "0.2"], alive=True), 75)
+        (d / "rc").write_text("3\n")
+        with mock.patch("builtins.print") as pr:
+            self.assertEqual(self._run(["plan", "pl", "--max", "1"], alive=False), 0)
+        self.assertIn("done rc=3 report=none", pr.call_args[0][0])
+        root, rc_name, pat, _files = self.bw.KINDS["plan"]
+        self.assertEqual((root.name, rc_name), ("plan", "rc"))
+        pat = pat.format(name="abc")
+        self.assertRegex("python3 /x/bridge-plan wake abc --run --loop --detach", pat)
+        self.assertNotRegex("python3 /x/bridge-plan wake abcd --run", pat)
+        self.assertNotRegex("python3 /x/bridge-plan item abc add t", pat)
+
 
 if __name__ == "__main__":
     unittest.main()

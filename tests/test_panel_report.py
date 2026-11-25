@@ -283,5 +283,122 @@ class Traces(unittest.TestCase):
         self.assertTrue(grants and all(g == roots for g in grants))    # what the leader and every role were granted
 
 
+def _load_fix():
+    loader = importlib.machinery.SourceFileLoader("bridge_fix_mod", str(BIN / "bridge-fix"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+SENTINEL = "SENTINEL-BLOCK-CLAIM"      # model text inside a block: on disk, never in another peer's prompt
+
+
+def _block(*obs: dict) -> str:
+    return "```json\n" + json.dumps({"observations": list(obs)}) + "\n```"
+
+
+class Observations(unittest.TestCase):
+    """P1 on a panel: blocks kept raw on disk, stripped wherever a finding is shared, conflicts listed by code."""
+    DECISIONS = "| question | options | recommendation | if undecided |\n|---|---|---|---|\n| lock? | 1 a 2 b | 1 | a |"
+    LEADER = ("## Root cause\nThe check at app/x.py:2.\n\n## Decisions for the user\n" + DECISIONS
+              + "\n\n## Confidence\nmedium")
+
+    def peer(self, argv, *a, **k):
+        prompt, conv = argv[-1], argv[argv.index("--conv") + 1]
+        self.prompts.append((conv, prompt))
+        if conv.endswith("-leader"):
+            if "— synthesis" in prompt:
+                out = self.LEADER
+            else:
+                out = "```json\n" + json.dumps({"hypothesis": "h", "questions": [
+                    {"role": "root-cause", "question": "why?", "why": "w"},
+                    {"role": "design-critic", "question": "is it safe?", "why": "w"}]}) + "\n```"
+        elif "cross-examination" in prompt:
+            out = ("RATIFY design-critic. [[AGREE]]" if "root-cause" in conv else
+                   "CHALLENGE root-cause\n" + _block({"id": "c1", "anchor": "app/x.py:2", "polarity": "contradicts",
+                                                      "claim": f"{SENTINEL} cross", "about": "root-cause/o1"}))
+        elif "root-cause" in conv:
+            out = "FINDING: x is read before the lock, app/x.py:2\n" + _block(
+                {"id": "o1", "anchor": "app/x.py:2", "polarity": "asserts", "claim": f"{SENTINEL} first"})
+        else:
+            out = "FINDING: the lock is taken first, x.py:1\n" + _block(
+                {"id": "o1", "anchor": "x.py:2", "polarity": "contradicts", "claim": f"{SENTINEL} critic"},
+                {"id": "o2", "anchor": "x.py:1", "polarity": "asserts", "claim": "lock first", "about": "spec/o4"})
+        return subprocess.CompletedProcess(argv, 0, out + "\n", "")
+
+    def run_panel(self, root: Path):
+        self.prompts = []
+        ws = root / "ws"
+        (ws / "app").mkdir(parents=True)
+        (ws / "app" / "x.py").write_text("lock()\nx = read()\n")
+        argv = ["bridge-panel", "run", "p", "Why is x stale?", "-p", "claude",
+                "-r", "root-cause=claude,design-critic=claude", "-d", str(ws)]
+        with mock.patch.object(self.bp, "PANELS", root / "panel"), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(self.bp, "hop_active", return_value=False), \
+                mock.patch.object(self.bp, "run_tool", side_effect=self.peer), \
+                mock.patch.object(self.bp, "post"), mock.patch.object(self.bp, "close_panel_topics"), \
+                mock.patch.object(ledger, "LEDGER", root / "ledger.jsonl"), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.bp.main(), 0)
+        return root / "panel" / "p"
+
+    def setUp(self):
+        self.bp = _load()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_blocks_stay_on_disk_leave_every_shared_prompt_and_conflicts_are_listed_after_the_leader(self):
+        panel = self.run_panel(self.root)
+        findings = (panel / "findings.json").read_text()
+        cross = (panel / "cross.json").read_text()
+        report = (panel / "report.md").read_text()
+        cites = json.loads((panel / "citations.json").read_text())
+        self.assertIn(SENTINEL, findings)                                  # raw on disk, block included
+        self.assertIn(SENTINEL, cross)
+        crosses = {c: p for c, p in self.prompts if "cross-examination" in p and not c.endswith("-leader")}
+        synths = [p for c, p in self.prompts if "— synthesis" in p]
+        self.assertEqual((len(crosses), len(synths)), (2, 1))
+        for p in [*crosses.values(), *synths]:
+            self.assertNotIn(SENTINEL, p)                                  # stripped wherever it is shared
+        # … and only the block: the prose the other role wrote is still shown
+        self.assertIn("FINDING: x is read before the lock", crosses["panel-p-design-critic-claude"])
+        self.assertIn("`app/x.py:2`", synths[0].split("Conflicting claims detected by code", 1)[1].split("\n")[0])
+        row = next(r for r in cites if r["cite"].startswith("app/x.py:2"))
+        self.assertTrue(row["conflict"])
+        self.assertEqual({(c["role"], c["pass"], c["polarity"]) for c in row["claims"]},
+                         {("root-cause", "first", "asserts"), ("design-critic", "first", "contradicts"),
+                          ("design-critic", "cross", "contradicts")})
+        leader_at = report.index("## Confidence\nmedium")
+        conflict_at = report.index("## Conflicting claims — checked by code")
+        self.assertLess(leader_at, conflict_at)
+        self.assertLess(conflict_at, report.index("## Verified citations"))
+        self.assertIn("spec/o4", report[conflict_at:])                    # a dangling about ref is listed
+        self.assertEqual(_load_fix().section(report, "Decisions for the user"), self.DECISIONS)
+
+    def test_synth_rebuilds_the_same_claims_from_the_raw_files_and_the_ledger_row_has_polarity(self):
+        panel = self.run_panel(self.root)
+        after_run = json.loads((panel / "citations.json").read_text())
+        rows = [json.loads(line) for line in (self.root / "ledger.jsonl").read_text().splitlines()]
+        row = next(r for r in rows if r.get("type") == "panel")
+        self.assertEqual(row["polarity"], {"root-cause": [1, 1], "design-critic": [3, 1]})
+        self.prompts = []
+        o = argparse.Namespace(name="p", leader="claude", peers="claude", dir=None, add_dir=[], timeout=420,
+                               allow_single=False)
+        with mock.patch.object(self.bp, "PANELS", self.root / "panel"), \
+                mock.patch.object(self.bp, "close_panel_topics"), \
+                mock.patch.object(self.bp, "run_tool", side_effect=self.peer), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.bp.synth(o), 0)
+        rebuilt = json.loads((panel / "citations.json").read_text())
+        claims = {r["cite"]: (r["claims"], r["conflict"]) for r in after_run}
+        self.assertEqual({r["cite"]: (r["claims"], r["conflict"]) for r in rebuilt}, claims)
+        self.assertNotIn(SENTINEL, self.prompts[0][1])
+        self.assertIn("## Conflicting claims — checked by code", (panel / "report.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

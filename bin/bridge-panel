@@ -16,6 +16,9 @@ What is shared and what is not — a debate is only worth its independence:
   SHARED   the case file (problem + numbered excerpts of the named files, built locally so every role reads the SAME
            text at the SAME line numbers), and after the first round the machine-verified citation table + every
            finding. Both are facts, identical for everyone, produced without a model.
+  RAW      a reply's optional ```json {"observations": [...]} block (anchor, polarity asserts|contradicts, claim):
+           kept in findings.json / cross.json, read by code into the citation rows (claims, conflict), and stripped
+           wherever a reply is shown to another peer — the cross-examination and the leader see the prose only.
   PRIVATE  the first pass. A worker sees its own question only — not the other roles' questions, and not the leader's
            hypothesis (`--hypothesis` opts in), so four roles cannot converge on one guess before they have looked.
 
@@ -42,7 +45,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridgelib import grill as grill_plan, ledger  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
-from bridgelib.evidence import (RESOLVER_REV, cite_score, citation_table, low_evidence, named_roots,  # noqa: E402
+from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
+                                low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
                                 verify_citations)
 from bridgelib.core import (BOARD_PROTOCOL, PEER_TALK_RULE, ROOT, STATE, add_dirs_from_env, detach,  # noqa: E402
                             guarded_rc, hop_active, lang_rule, run_tool, share_add_dirs)
@@ -59,6 +63,12 @@ PASS = "[[PASS]]"    # a worker's whole reply when its question is outside what 
 MAX_SHARE = 6000     # chars of one finding shown to another worker / the leader
 MAX_CASE = 14000     # chars of the shared case file
 MAX_FILE_LINES = 260  # lines quoted per file in the case file
+# the optional block code reads to find where roles disagree (SHARED-RULES §9); a reply without one is never refused
+OBSERVE = ("Optionally, as the very last thing in the reply, one fenced ```json block {\"observations\": [{\"id\": "
+           "\"o1\", \"anchor\": \"<path:line>\", \"polarity\": \"asserts|contradicts\", \"claim\": \"<one sentence>\", "
+           "\"about\": \"<role>/<id>, optional\"}]} — one entry per claim you rest on a cited line: `asserts` when "
+           "the line shows the claim holds, `contradicts` when it shows the claim is wrong. Code reads the block; the "
+           "other roles and the leader are shown your prose without it, so say everything in the prose too.")
 
 
 def load_roles() -> dict[str, dict]:
@@ -290,13 +300,13 @@ def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str,
             "padding an answer — a pass is recorded, a padded answer misleads.\n\n"
             "Reply in the body with these sections: FINDING · EVIDENCE (file:line per claim) · CONFIDENCE (high/medium/low "
             "with the reason) · ROOT-CAUSE HYPOTHESIS (or N/A) · QUESTION FOR <role>: <text> (optional, only when another "
-            "panel role must answer something before you can be sure). Do not narrate. " + PEER_TALK_RULE + " "
-            + BOARD_PROTOCOL)
+            "panel role must answer something before you can be sure). Do not narrate. " + OBSERVE + " "
+            + PEER_TALK_RULE + " " + BOARD_PROTOCOL)
 
 
 def cross_prompt(name: str, role: dict, others: dict[str, str], directed: list[str], cites: str = "",
                  rows: list[dict] | None = None) -> str:
-    shown = "\n\n".join(f"### {r}\n{t[:MAX_SHARE]}" for r, t in others.items())
+    shown = "\n\n".join(f"### {r}\n{strip_observations(t)[:MAX_SHARE]}" for r, t in others.items())
     asked = ("\n\nQuestions addressed to you:\n- " + "\n- ".join(directed)) if directed else ""
     cite_block = f"\n\n{cites}\nA citation marked other than `ok` is not evidence — say so when a role leaned on it.\n" if cites else ""
     # the role's own misses with the checker's reason, inside the turn it already gets — the one repair asked for;
@@ -311,7 +321,8 @@ def cross_prompt(name: str, role: dict, others: dict[str, str], directed: list[s
             f"{shown}{cite_block}{repair}{asked}\n\n"
             "For each other role: CHALLENGE (with file:line showing why it is wrong or incomplete) or RATIFY (one line). "
             "Answer every question addressed to you. Then restate your own conclusion in one paragraph, changed or not. "
-            "End with [[AGREE]] if nothing remains in dispute. Write in the reply body, do not narrate. "
+            "End with [[AGREE]] if nothing remains in dispute. Write in the reply body, do not narrate. " + OBSERVE
+            + " In `about`, name the claim you answer as it appears in the table's claims column (`<role>/<id>`). "
             + PEER_TALK_RULE + " " + BOARD_PROTOCOL)
 
 
@@ -324,13 +335,17 @@ def low_evidence_line(low: dict[str, tuple[int, int]] | None) -> str:
 
 
 def synth_prompt(name: str, problem: str, findings: dict[str, str], cross: dict[str, str], cites: str = "",
-                 low: dict[str, tuple[int, int]] | None = None) -> str:
-    body = "\n\n".join(f"### {r} — finding\n{findings[r][:MAX_SHARE]}\n\n### {r} — cross-examination\n"
-                       f"{cross.get(r, '(none)')[:MAX_SHARE]}" for r in findings)
+                 low: dict[str, tuple[int, int]] | None = None, rows: list[dict] | None = None) -> str:
+    body = "\n\n".join(f"### {r} — finding\n{strip_observations(findings[r])[:MAX_SHARE]}\n\n### {r} — "
+                       f"cross-examination\n{strip_observations(cross.get(r, '(none)'))[:MAX_SHARE]}" for r in findings)
+    conflicted = [c["cite"].split("  ")[0] for c in rows or [] if c["conflict"]]
+    disputed = ("\nConflicting claims detected by code (two roles gave one line opposite polarities): "
+                + ", ".join(f"`{c}`" for c in conflicted) + ". Cite them as disputed; do not merge them into one "
+                "conclusion.\n") if conflicted else ""
     agreed = [r for r in findings if "[[AGREE]]" in (cross.get(r) or "")]
     ledger = (f"\nEnded with [[AGREE]]: {', '.join(agreed) or 'none'}; still open: "
               f"{', '.join(r for r in findings if r not in agreed) or 'none'}.\n") if cross else ""
-    return (f"Panel `{name}` — synthesis. Problem:\n\n{problem}\n\nAnswers:\n\n{body}\n{ledger}\n{cites}\n"
+    return (f"Panel `{name}` — synthesis. Problem:\n\n{problem}\n\nAnswers:\n\n{body}\n{ledger}\n{cites}\n{disputed}"
             "The citation table above was produced by checking the files, not by a model: a claim resting on a citation "
             "that does not resolve is UNVERIFIED no matter how many roles repeated it. " + low_evidence_line(low) + "\n\n"
             + lang_rule(problem) + " "
@@ -340,6 +355,19 @@ def synth_prompt(name: str, problem: str, findings: dict[str, str], cross: dict[
             "## Decisions for the user (table: question · options · recommendation · if undecided) · "
             "## Next actions (file-level, smallest change first, with the test that fails without it) · "
             "## Confidence (one line). Cite only evidence a role actually gave; mark anything else UNVERIFIED.")
+
+
+def panel_citations(workspace: str, findings: dict[str, str], cross: dict[str, str],
+                    roots: list[Path]) -> list[dict]:
+    """The citation rows of the raw replies (first pass, then each role's cross as `<role> (cross)`), each reply's
+    observation block parsed — the same rows whether `run` or `synth` builds them from the saved files."""
+    texts = {**findings, **{r + CROSS: t for r, t in cross.items()}}
+    return verify_citations(workspace, texts, roots, {r: parse_observations(t) for r, t in texts.items()})
+
+
+def code_sections(rows: list[dict], cite_md: str) -> str:
+    """What code appends after the leader's text: the conflicting claims, then the citation table."""
+    return "".join("\n\n" + part.rstrip() for part in (conflict_list(rows), cite_md) if part)
 
 
 def directed_questions(text: str) -> dict[str, list[str]]:
@@ -485,7 +513,8 @@ def run(o) -> int:
     with ThreadPoolExecutor(max_workers=o.parallel) as ex:
         results = list(ex.map(work, plan))
     failed = {r: t for r, rc, t in results if rc not in (0, 5)}
-    passed = {r: why for r, rc, t in results if rc == 0 and (why := pass_reason(t)) is not None}
+    # an optional observation block after the marker does not turn a pass into an answer
+    passed = {r: why for r, rc, t in results if rc == 0 and (why := pass_reason(strip_observations(t))) is not None}
     for r in passed:                   # a pass declines the question: not evidence, not `answered`
         used.pop(r, None)
         print(f"[panel] {r} passed — {passed[r][:160]}", file=sys.stderr)
@@ -519,7 +548,7 @@ def run(o) -> int:
         close_panel_topics(o.name, ran)
         return 4
     roots = named_roots(o.problem, o.add_dir, o.dir)
-    cites = first = verify_citations(o.dir, findings, roots)      # first: the pass before cross-examination
+    cites = first = panel_citations(o.dir, findings, {}, roots)   # first: the pass before cross-examination
     (out / "citations.json").write_text(json.dumps(cites, ensure_ascii=False, indent=2))
     unresolved = [c for c in cites if c["status"] != "ok"]
     print(f"[panel] citations: {len(cites)} checked, {len(unresolved)} unresolved", file=sys.stderr)
@@ -557,7 +586,7 @@ def run(o) -> int:
         (out / "cross.json").write_text(json.dumps(cross, ensure_ascii=False, indent=2))
 
     if cross:
-        cites = verify_citations(o.dir, {**findings, **{f"{r} (cross)": t for r, t in cross.items()}}, roots)
+        cites = panel_citations(o.dir, findings, cross, roots)
         (out / "citations.json").write_text(json.dumps(cites, ensure_ascii=False, indent=2))
         cite_md = citation_table(cites)
     low = low_evidence(cites, list(findings))
@@ -565,7 +594,7 @@ def run(o) -> int:
         print(f"[panel] low-evidence roles: {low_evidence_line(low)}", file=sys.stderr)
     print(f"[panel] synthesis with {leader_peer} …", file=sys.stderr)
     rc, report = ask(leader_peer, f"panel-{o.name}-leader",
-                     synth_prompt(o.name, o.problem, findings, cross, cite_md, low), o)
+                     synth_prompt(o.name, o.problem, findings, cross, cite_md, low, cites), o)
     if rc not in (0, 5):
         print(f"[panel] ABORT — synthesis failed ({report[:200]}); findings/cross are saved — "
               f"`bridge-panel synth {o.name} -p {leader_peer}"
@@ -601,7 +630,7 @@ def run(o) -> int:
             for r in needs_input) + "\n"
     if low:
         head += f"> {low_evidence_line(low)}\n\n"
-    (out / "report.md").write_text(head + report + ("\n\n" + cite_md if cite_md else "") + "\n")
+    (out / "report.md").write_text(head + report + code_sections(cites, cite_md) + "\n")
     if o.fix and "implementer" in roles and roles["implementer"].get("peer") in peers:
         imp = roles["implementer"]
         print(f"[panel] patch sketch with {imp['peer']} …", file=sys.stderr)
@@ -695,6 +724,9 @@ def ledger_row(o, kind: str, findings: dict, used: dict, fallbacks: dict, failed
                        # before cross-examination, where each role was handed its own misses to correct
                        "citations_first": {r: list(cite_score(first or [], r)) for r in findings},
                        "citations_rev": RESOLVER_REV,
+                       # live-only (a backfill keeps it through _with_live): explicit block claims and the conflicting
+                       # rows among them, per base role
+                       "polarity": {r: list(polarity_score(cites or [], r)) for r in findings},
                        "low_evidence": sorted(low_evidence(cites or [], list(findings))),
                        "duration_s": round(time.time() - t_start)})
     except Exception:  # noqa: BLE001 — the ledger must never break a panel
@@ -850,12 +882,13 @@ def synth(o) -> int:
     # implementer may be another vendor, granted the run's roots alone
     problem = status.get("problem") or problem
     roots = named_roots(problem, status["add_dir"], o.dir)
-    cites = verify_citations(o.dir, {**findings, **{f"{r} (cross)": t for r, t in cross.items()}}, roots)
+    cites = panel_citations(o.dir, findings, cross, roots)
     (out / "citations.json").write_text(json.dumps(cites, ensure_ascii=False, indent=2))
     cite_md = citation_table(cites)
     low = low_evidence(cites, list(findings))
     print(f"[panel] re-synthesising `{o.name}` from {len(findings)} saved findings …", file=sys.stderr)
-    rc, report = ask(o.leader, f"panel-{o.name}-leader", synth_prompt(o.name, problem, findings, cross, cite_md, low), o)
+    rc, report = ask(o.leader, f"panel-{o.name}-leader",
+                     synth_prompt(o.name, problem, findings, cross, cite_md, low, cites), o)
     if rc not in (0, 5):                  # as in run: an error is not a report, and the earlier report stays
         print(f"[panel] ABORT — synthesis failed ({report[:200]}); report.md left as it was", file=sys.stderr)
         return 4
@@ -865,7 +898,7 @@ def synth(o) -> int:
             + role_blocks(findings, status.get("answered", {}), status.get("requested", {}),
                           status.get("passed", {}), o.leader, warn=False)
             + (f"> {low_evidence_line(low)}\n\n" if low else ""))
-    (out / "report.md").write_text(head + report + ("\n\n" + cite_md if cite_md else "") + "\n")
+    (out / "report.md").write_text(head + report + code_sections(cites, cite_md) + "\n")
     print(head + report)
     if rc in (0, 5):                      # the run's abort left its threads open for exactly this re-synthesis
         close_panel_topics(o.name, list(dict.fromkeys([*findings, *status.get("passed", {}),

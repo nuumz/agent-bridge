@@ -360,6 +360,25 @@ class Run(unittest.TestCase):
             {"design-critic": "no code path named in the case"},
         )
 
+    def test_a_pass_followed_by_an_observation_block_is_still_a_pass(self):
+        # the worker prompt asks for the optional block as the last thing in every reply, a pass included
+        def peer(p, conv):
+            if conv.endswith("-leader"):
+                return 0, plan_json("as-built-realist", "design-critic")
+            return (
+                (0, '[[PASS]] outside my role\n```json\n{"observations": []}\n```')
+                if "design-critic" in conv
+                else (0, "a finding")
+            )
+
+        rc, _, status, report, _, _ = self.run_panel(
+            "as-built-realist,design-critic=claude", "claude", peer, "--no-cross"
+        )
+        self.assertEqual(rc, 4)  # one real voice: still below two
+        self.assertEqual(status["passed"], {"design-critic": "outside my role"})
+        self.assertEqual(status["answered"], {"as-built-realist": "claude"})
+        self.assertEqual(report, "")
+
     def test_with_enough_answers_a_pass_is_reported_and_kept_out_of_the_record(self):
         def peer(p, conv):
             if conv.endswith("-leader"):

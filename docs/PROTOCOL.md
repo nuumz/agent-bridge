@@ -228,6 +228,7 @@ Any non-empty string. Reserved prefixes and who opens them:
 | `panel:<name>`, `conv:panel-<name>-<role>` | `bridge-panel` | a panel's plan and report; one thread per role |
 | `live:<room>` | `bridge-live` | a room of persistent peers; the caller leads |
 | `fix:<name>` | `bridge-fix` | the decision card of a fix flow |
+| `plan:<name>` | `bridge-plan goal` | a goal worked in wakes: its checklist and wakes live beside the topic in the same store; its cards are requests to the user authored `bridge-plan` |
 | `a2a:<client>` | `bridge-a2a serve`, for an authenticated remote client, which leads it | the client's thread: every A2A task it sends is one request there (§10.4) |
 | `dm:<a>+<b>` | either side (sorted by the transport; `+` because identities carry `:`) | a 1:1 thread with exactly those two as members. A peer may open one only with the user or with an agent it already shares a topic with |
 | `room:<name>` | the user or a primary, who becomes its leader | a group thread |
@@ -249,7 +250,9 @@ reopening — what was done, the evidence, what is still open — so the record 
 run closes its own topics. `gc` closes a topic idle for 14 days that waits on nobody and nobody holds (no open request
 but one to an ended `<family>#<pid>` or `<family>:task<N>` run, no queued or claimed task, not a `dm:`, no member
 whose run is still registered) and deletes closed topics older than 14 days. A `--conv` thread run with the board,
-an `a2a:` and a `live:` topic reopen on use; a room only by the user or the primary.
+an `a2a:` and a `live:` topic reopen on use; a room only by the user or the primary. A `plan:` topic reopens on its
+next wake, and an open card keeps it alive (it is an open request to the user); gc deletes its checklist and wakes
+with it.
 
 ## 8. Body conventions and markers
 

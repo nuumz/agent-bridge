@@ -19,12 +19,14 @@ Hard rules baked in (see ~/.agent-bridge/SHARED-RULES.md):
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back ([[ASK]]) · 6 write refused
 (cursor: a read-only run holds the deny; codex: uncommitted changes in a checkout the bridge does not own) · 7 peer out
-of quota · 127 binary missing · 143 killed at timeout (the run's process group, SIGKILL for what ignored SIGTERM).
+of quota · 8 the judge denied a dispatched write task (the task is closed `failed`; a human edits or re-queues it) ·
+127 binary missing · 143 killed at timeout (the run's process group, SIGKILL for what ignored SIGTERM).
 Every failure prints one `[bridge] error: <peer's own first stderr line>` before the raw dump — callers parse that line.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -45,9 +47,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib.adapters import ADAPTERS, Adapter  # noqa: E402
+from bridgelib import judge  # noqa: E402
+from bridgelib.adapters import ADAPTERS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
-                            cited_roots, dirty_paths, hop_active, quota_block, version_of)
+                            TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
 from bridgelib.runner import (AGREE_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, execute, print_parsed,  # noqa: E402
                               protocol, resolve_depth)
 
@@ -142,6 +145,24 @@ def dialog(o: argparse.Namespace, topic: str) -> int:
     board_hint = f" board={conv.topic_name}" if conv.topic is not None else ""
     print(f"[bridge] dialog conv={conv.name} transcript={conv.transcript}{board_hint}")
     return 0
+
+
+def dispatch_judged(o: argparse.Namespace, prompt: str) -> tuple[int, str] | None:
+    """Judge checkpoint (a) (docs/ORCHESTRATOR.md §5.4): a -m write run for a board task the caller did not write — a
+    peer-origin task, or a turn someone other than the user or the primary asked for (a peer leader, an A2A client) —
+    is judged on the text the bridge did not write: the task's title and body plus the topic messages dispatch
+    appended after RECENT_HEAD. The wrapper dispatch writes around them is not judged. → (task id, DATA) or None."""
+    task = os.environ.get(TASK_VAR, "")
+    if o.mode != "write" or not task.isdigit():
+        return None
+    with contextlib.closing(boardlib.connect()) as conn:
+        row = conn.execute("SELECT title, body, origin, requested_by FROM tasks WHERE id=?", (int(task),)).fetchone()
+    if row is None or not boardlib.judged_origin(row):
+        return None
+    data = f"{row['title']}\n\n{row['body'] or ''}".strip()
+    if boardlib.RECENT_HEAD in prompt:
+        data += f"\n\n{boardlib.RECENT_HEAD}" + prompt.split(boardlib.RECENT_HEAD, 1)[1]
+    return int(task), data
 
 
 def main() -> int:
@@ -256,6 +277,7 @@ def main() -> int:
         print(f"[bridge] the prompt reads like a follow-up (\"{hit.group(0)}\") but starts a new {agent.name} "
               "session that has none of it — continue a thread this peer is on with --conv <name> or --session "
               "<id>; a self-contained prompt can ignore this", file=sys.stderr)
+    judged = dispatch_judged(o, prompt)
     if o.dry_run:
         o.session = session or ""
         resolve_depth(o, prompt, conv)
@@ -264,8 +286,27 @@ def main() -> int:
         print(json.dumps({"agent": agent.name, "binary": agent.resolve() or "NOT INSTALLED", "cwd": o.dir,
                           "argv": agent.argv(o, agent.preamble(o) + prompt + protocol(conv, agent.remote)),
                           "env": {HOP_VAR: "1", **BoardRun(agent, False, Path("-")).env},
-                          "prepare": notes, "conv": o.conv or None, "session": session}, ensure_ascii=False, indent=2))
+                          "prepare": notes, "conv": o.conv or None, "session": session,
+                          "judge": {"argv": judge.argv(judged[1]), "data": judged[1]} if judged else None},
+                         ensure_ascii=False, indent=2))
         return 0
+    if judged:
+        # dispatch counts a run by its workers row (live_workers: one run per family, --max-agents), which the peer
+        # gets only at execute()'s on_start; ask-agent holds that row through the judge call (up to judge.TIMEOUT),
+        # or a dispatch poll meanwhile starts a second run of this family. ps shows the family in ask-agent's argv.
+        held = BoardRun(agent, True, Path(os.devnull))
+        boardlib.worker_register(held.board, os.getpid(), held.identity, agent.name, judged[0], str(held.log))
+        try:
+            decision = judge.run(judged[1], "dispatch", {"task": judged[0]})
+        finally:
+            boardlib.worker_unregister(held.board, os.getpid())
+        if not decision.allow:
+            # closes the task `failed` (terminal: sweep never requeues it) with a `blocked` + `missing:` reply on a turn
+            held.log = Path(decision.log or os.devnull)
+            held.finish(8, Parsed(result=f"judge denied: {decision.reason}"))
+            print(f"[bridge] error: judge denied: {decision.reason} — task #{judged[0]} failed, the peer was not "
+                  "started; a human edits or re-queues it", file=sys.stderr)
+            return 8
 
     rc, parsed, log = execute(agent, o, prompt, session, conv)
     if parsed is None:

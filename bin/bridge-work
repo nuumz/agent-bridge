@@ -3,7 +3,7 @@
 
     bridge-work run <name> -d <repo> [-p claude[,cursor]] [--base <ref>] [--fresh] [--files <glob>,...]
                     [--verify "<cmd>"]
-                    [--rounds 2] [-t 900] [--implementer claude] [--reviewer cursor|claude] "<task>"
+                    [--rounds 2] [--settle] [-t 900] [--implementer claude] [--reviewer cursor|claude] "<task>"
     bridge-work show <name>            ~/.agent-bridge/state/work/<name>/report.md
     bridge-work list                   work items and their state
 
@@ -16,7 +16,11 @@ Pipeline (each peer step is an ordinary `ask-agent` run — background, on the b
                 against --files (a file outside the set is a finding, never silently kept)
   4. review     reviewer peer, `-m ask`, over `git diff <base>` → table `file:line — finding — severity — must-fix`
   5. loop       must-fix=yes findings or a red verify go back to the implementer, at most --rounds times
-  6. report     work/<name>/report.md: diff stat · verify output · review table · files vs allowed · how to merge
+  5a. settle    with --settle, max(1, ceil(0.10 × rounds)) of --rounds are kept out of the loop; when the work is not
+                READY they run the implementer as a new `-m plan` process that ends with a json `settlement` block →
+                work/<name>/settlement.json (never makes the work READY); --settle with --rounds < 2 is exit 2
+  6. report     work/<name>/report.md: diff stat · verify output · review table · files vs allowed · how to merge;
+                a failed implementer run's `[bridge] resume:` line under "How to take it"
 Commit, merge and push stay with the user: the branch `bridge/<name>` is left in place, nothing is committed.
 
 Autonomy gate (playbook `implement` = negotiate): the run starts by itself only when --files AND --verify are given
@@ -35,7 +39,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridgelib import grill as grill_plan, ledger, workskills  # noqa: E402
+from bridgelib import evidence, grill as grill_plan, ledger, workskills  # noqa: E402
 from bridgelib.core import (ROOT, STATE, detach, guarded_rc, hop_active, lang_rule, run_tool,  # noqa: E402
                             share_add_dirs)
 
@@ -203,6 +207,49 @@ def review_fixes(review: str, allowed: list[str], touched_files: list[str]) -> l
     return fixes
 
 
+def settle_reserve(rounds: int) -> int:
+    """Rounds of --rounds that --settle keeps for the settle round(s): max(1, ceil(0.10 × rounds)), in integers —
+    in floats 0.10 × 30 is 3.0000000000000004, which ceil makes 4."""
+    return max(1, (rounds + 9) // 10)
+
+
+def settle_prompt(o, diffstat: str, verify_rc: int | None, verify_tail: str) -> str:
+    return (f"The write rounds for this task are used up and the work is not ready (branch bridge/{o.name}, this "
+            f"worktree). The task:\n\n{o.task}\n\nThe worktree against the base (diff stat):\n"
+            f"{diffstat or '(no diff)'}\n\nVerify command `{o.verify}` "
+            f"{'was not run' if verify_rc is None else f'exit={verify_rc}'}; last lines:\n{verify_tail or '-'}\n\n"
+            "This run is read-only. Settle the work for whoever takes it next: read the worktree, then end the reply "
+            "with one fenced json block, the last thing in it:\n"
+            '```json\n{"settlement": {"done": ["..."], "remaining": ["..."], "state": "...", '
+            '"next_step": "..."}}\n```\n'
+            "done = what the task already has; remaining = what it still needs; state = where the worktree stands "
+            "(does it build, which verify case fails); next_step = the one concrete step to take next. "
+            + lang_rule(o.task))
+
+
+def parse_settlement(text: str) -> dict | None:
+    """The settlement object of the LAST fenced json block that names a `settlement` key; None when there is none or
+    that block is not `{"settlement": {...}}` — an earlier draft never stands in for a broken last one."""
+    settlement, _span = evidence.last_keyed_block(text, "settlement")
+    return settlement if isinstance(settlement, dict) else None
+
+
+def settlement_section(record: dict, by: str, runs: int) -> str:
+    head = f"## Settlement (`-m plan` by {by}, {runs} run(s); it never makes the work READY)\n\n"
+    s = record.get("settlement")
+    if s is None:
+        return head + "No usable `settlement` block in the reply; its tail is `raw_tail` in settlement.json.\n\n"
+    lines = []
+    for key in ("done", "remaining", "state", "next_step"):
+        v = s.get(key)
+        items = v if isinstance(v, list) else ([v] if v not in (None, "") else [])
+        lines.append(f"- {key}: " + ("; ".join(str(i) for i in items) or "-"))
+    return head + "\n".join(lines) + "\n\n"
+
+
+RESUME_RE = re.compile(r"^\[bridge\] resume: (.+)$", re.M)   # runner._execute, on a failed run that named a session
+
+
 def finding_key(row: str) -> str:
     """A must-fix row reduced to what makes it the same finding next round: the file (no line) and the finding text."""
     cells = [c.strip() for c in row.strip().strip("|").split("|")]
@@ -250,6 +297,7 @@ def clear_rc(name: str, *, report: bool = False) -> None:
     (d / "rc").unlink(missing_ok=True)
     if report:
         (d / "report.md").unlink(missing_ok=True)
+        (d / "settlement.json").unlink(missing_ok=True)     # an earlier run's: never read as this run's outcome
 
 
 def parse_card_gates(text: str) -> tuple[list[str], str]:
@@ -282,6 +330,12 @@ def run(o) -> int:
     if hop_active():
         print("bridge-work: refusing inside a bridged run (one hop only)", file=sys.stderr)
         return 3
+    settle = getattr(o, "settle", False)
+    reserve = settle_reserve(o.rounds) if settle else 0
+    if settle and o.rounds < 2:
+        print("bridge-work: --settle needs --rounds 2 or more — the settle reserve would leave no write round",
+              file=sys.stderr)
+        return 2
     repo = Path(o.dir).resolve()
     if git(repo, "rev-parse", "--is-inside-work-tree").returncode != 0:
         print(f"bridge-work: {repo} is not a git repo", file=sys.stderr)
@@ -417,7 +471,8 @@ def run(o) -> int:
     impl_by = implementer
     used: dict[str, set] = {"implementer": set(), "reviewer": set()}
     switched: list[str] = []
-    rounds_max, n = o.rounds, 0
+    resumes: list[str] = []                 # `ask-agent <peer> --session <id>` lines of failed implementer runs
+    rounds_max, n = o.rounds - reserve, 0
     while n < rounds_max:
         n += 1
         print(f"[work] round {n}/{rounds_max}: {implementer} writes …", file=sys.stderr)
@@ -426,6 +481,7 @@ def run(o) -> int:
                                                          o.timeout, f"work-{o.name}-impl", "implement", peers)
         impl_by = impl_used
         used["implementer"].add(implementer if impl_used == implementer else f"{implementer}→{impl_used}")
+        resumes += [c for c in RESUME_RE.findall(notes) if c not in resumes]
         if rc not in (0, 5):
             print(f"[work] implementer failed: {answer[:200]}", file=sys.stderr)
             rounds.append({"round": n, "impl_rc": rc, "impl": answer})
@@ -464,18 +520,35 @@ def run(o) -> int:
             new_impl, new_rev = next_hands(peers, implementer, reviewer)
             if new_impl != implementer:
                 rounds_max = max(rounds_max, n + 1)     # a switch decided on the last round earns that round
+                if settle:                              # … but never one of the settle reserve
+                    rounds_max = min(rounds_max, o.rounds - reserve)
                 print(f"[work] round {n}: verify red twice and the same finding came back — round {n + 1} goes to "
                       f"{new_impl} (reviewer {new_rev})", file=sys.stderr)
                 switched.append(f"round {n + 1}: {implementer}→{new_impl}")
                 feedback = anti_pattern(rounds[-1], base_sha) + feedback
                 implementer, reviewer = new_impl, new_rev
     ok = final_rc == 0 and review_ok and not bad and not (rounds and rounds[-1].get("must_fix"))
+    settlement, settle_runs, settle_by = None, 0, implementer
+    if settle and not ok:                       # the reserve: a new process in -m plan, so read-only from its spawn
+        sprompt = settle_prompt(o, git(wt, "diff", "--stat", base_sha, "--").stdout.strip(), final_rc, final_tail)
+        parsed, reply = None, ""
+        while settle_runs < reserve and parsed is None:      # a later reserved round only when no block parsed
+            settle_runs += 1
+            print(f"[work] settle {settle_runs}/{reserve}: {implementer} writes a settlement (-m plan) …",
+                  file=sys.stderr)
+            _src, reply, snotes, settle_by = ask_with_fallback(implementer, "plan", str(wt), sprompt, o.timeout,
+                                                               f"work-{o.name}-impl", "implement", peers)
+            resumes += [c for c in RESUME_RE.findall(snotes) if c not in resumes]
+            parsed = parse_settlement(reply)
+        settlement = {"settlement": parsed} if parsed is not None else {"settlement": None, "raw_tail": reply[-1500:]}
+        (out / "settlement.json").write_text(json.dumps(settlement, ensure_ascii=False, indent=2))
     verdict = "READY FOR REVIEW" if ok else ("NOT DONE — no review" if final_rc == 0 and not review_ok and not bad else "NOT DONE")
     who = " · ".join(f"{k}: {', '.join(sorted(v))}" for k, v in used.items() if v) or f"implementer: {implementer} · reviewer: {reviewer}"
     stamp = time.strftime("%Y-%m-%d %H:%M")
     report = (f"# Work `{o.name}` — {stamp} — {verdict}\n\n"
               f"Repo: {repo} · base: {base}@{base_sha[:9]} · branch: `bridge/{o.name}` · worktree: `{wt}`\n"
               f"skill: `{skill['name'] if skill else 'none'}` · {who} (→ = fell back to a local peer) · rounds: {len(rounds)}/{rounds_max} · "
+              + (f"settle: {settle_runs}/{reserve} · " if settle else "") +
               f"{round((time.time() - t0) / 60, 1)} min"
               + (f" · switched implementer: {', '.join(switched)}" if switched else "")
               + (f" · {carried_note}" if carried_note else "") + f"\n\n## Task\n\n{o.task}\n\n"
@@ -486,8 +559,11 @@ def run(o) -> int:
               f"## Review ({review_label(review_by, impl_by)})\n\n{review or '(no review)'}\n\n"
               + (f"### still must-fix\n\n" + "\n".join(rounds[-1]['must_fix']) + "\n\n" if rounds and rounds[-1].get("must_fix") else "")
               + f"## Implementer's last note\n\n{rounds[-1].get('impl', '') if rounds else ''}\n\n"
-              f"## How to take it\n\n```bash\ngit -C {wt} diff {base_sha[:9]}       # read the whole change\n"
+              + (settlement_section(settlement, settle_by, settle_runs) if settlement else "")
+              + f"## How to take it\n\n```bash\ngit -C {wt} diff {base_sha[:9]}       # read the whole change\n"
               f"git -C {wt} status                                      # nothing is committed; the worktree holds it\n"
+              + "".join(f"{c}   # resume the implementer run that failed: its session holds what it did\n"
+                        for c in resumes) +
               f"# merge / cherry-pick / commit is yours — the bridge never commits\n"
               f"git -C {repo} worktree remove {wt} --force && git -C {repo} branch -D bridge/{o.name}   # to discard\n```\n")
     (out / "report.md").write_text(report)
@@ -499,7 +575,9 @@ def run(o) -> int:
                        "rounds": len(rounds), "verify_rc": final_rc, "ok": ok,
                        "verify_rc_per_round": [r.get("verify_rc") for r in rounds],
                        "repeat_findings": sum(len(r.get("repeat_findings") or []) for r in rounds), "switched": switched,
-                       "outside": bad, "duration_s": round(time.time() - t0)})
+                       "outside": bad, "duration_s": round(time.time() - t0),
+                       # true only when the settle round's block parsed; absent when no settle round ran
+                       **({"settled": settlement["settlement"] is not None} if settlement else {})})
     except Exception:  # noqa: BLE001
         pass
     print(report)
@@ -531,6 +609,9 @@ def main() -> int:
     r.add_argument("--verify", help="command that must pass in the worktree (autonomy gate)")
     r.add_argument("--agreement", help="completed agreement file (from bridge-plan) appended to the task")
     r.add_argument("--rounds", type=int, default=2, help="max write→verify→review rounds (default 2)")
+    r.add_argument("--settle", action="store_true",
+                   help="keep max(1, ceil(0.10 × rounds)) of --rounds for a read-only settle round when the work is "
+                        "not READY: the implementer writes work/<name>/settlement.json (needs --rounds 2 or more)")
     r.add_argument("-t", "--timeout", type=int, default=900, help="seconds per peer run (default 900)")
     r.add_argument("--skill", help="force a work-skill name, or 'none' to disable auto-pick (see `bridge-work skills`)")
     s = sub.add_parser("show")

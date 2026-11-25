@@ -2,6 +2,7 @@
 the request asked for. Both feed the ledger (`bridge-plan learn --team`) and gate a reply on the board."""
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Iterable, Sequence
@@ -136,51 +137,137 @@ def resolve_cited(root: Path, rel: str, extra: Sequence[Path] = ()) -> tuple[Pat
     return None, "NO SUCH FILE"
 
 
-def verify_citations(workspace: str, texts: dict[str, str], extra: Sequence[Path] = ()) -> list[dict]:
+CROSS = " (cross)"            # bridge-panel's name for a role's cross-examination text: `a (cross)` is role `a`
+POLARITIES = ("asserts", "contradicts")
+# an observation's model-written `id` / `about` reach the shared table and report.md, so only a short token is kept:
+# no `|`, backtick or newline can add a row or a heading to what code vouches for
+OBS_ID_RE = re.compile(r"[\w.-]{1,32}")
+OBS_ABOUT_RE = re.compile(r"(?:[\w-]+/)?[\w.-]{1,32}")
+
+
+def base_role(role: str) -> tuple[str, str]:
+    """(base role, pass) of a text's name: `a` and `a (cross)` are one voice, in its first pass and its cross."""
+    return (role[:-len(CROSS)], "cross") if role.endswith(CROSS) else (role, "first")
+
+
+def _ref(v: object, shape: re.Pattern) -> str | None:
+    return v.strip() if isinstance(v, str) and shape.fullmatch(v.strip()) else None
+
+
+def parse_observations(text: str) -> tuple[list[dict], tuple[int, int] | None]:
+    """A role's optional observation block: the LAST fenced json block naming `observations`, as a list of
+    {id, anchor, polarity, claim, about}, and the block's span. An entry whose anchor is not one `path:line`, whose
+    polarity is not in POLARITIES or whose claim is not non-blank text is skipped; an `id` or `about` that is not a
+    short token (OBS_ID_RE / OBS_ABOUT_RE) is dropped to None, the claim kept. A block that does not parse to a list
+    is no block — ([], None), so the reply is scanned as ordinary text and keeps its citations. Never refused, never
+    re-asked: the block is optional."""
+    value, span = last_keyed_block(text, "observations")
+    if not isinstance(value, list):
+        return [], None
+    out = []
+    for e in value:
+        if not isinstance(e, dict):
+            continue
+        anchor, claim = e.get("anchor"), e.get("claim")
+        if isinstance(anchor, str) and CITE_RE.fullmatch(anchor.strip()) and e.get("polarity") in POLARITIES \
+                and isinstance(claim, str) and claim.strip():
+            out.append({"id": _ref(e.get("id"), OBS_ID_RE), "anchor": anchor.strip(), "polarity": e["polarity"],
+                        "claim": claim, "about": _ref(e.get("about"), OBS_ABOUT_RE)})
+    return out, span
+
+
+def strip_observations(text: str) -> str:
+    """The reply as another peer is shown it: without its observation block (the raw text stays on disk)."""
+    _, span = parse_observations(text)
+    return (text[:span[0]] + text[span[1]:]).strip() if span else text
+
+
+def explicit_sides(row: dict) -> dict[str, set[str]]:
+    """The base roles that, through a block, asserted or contradicted the row. `unknown` is on neither side."""
+    return {p: {c["role"] for c in row["claims"] if c["polarity"] == p} for p in POLARITIES}
+
+
+def verify_citations(workspace: str, texts: dict[str, str], extra: Sequence[Path] = (),
+                     observations: dict[str, tuple[list[dict], tuple[int, int] | None]] | None = None) -> list[dict]:
     """Check every `path:line` a role wrote against the workspace — the shared, model-free fact base. `extra` is
-    `named_roots(brief, add_dirs)`: the other places the brief pointed the peer at."""
+    `named_roots(brief, add_dirs)`: the other places the brief pointed the peer at. `observations` holds
+    `parse_observations(text)` per role: each entry is an explicit claim on its anchor's row, and that text's scan
+    skips the block, so an anchor in it is not counted again. Every other match is a claim of polarity `unknown`
+    (the reply line that holds it), unless the same role already made an explicit one there in the same pass. A row is
+    a `conflict` when two distinct base roles gave it opposite explicit polarities."""
     root = Path(workspace)
     out: dict[tuple[str, int], dict] = {}
     seen: dict[str, tuple[Path | None, str]] = {}
-    for role, text in texts.items():
-        for m in CITE_RE.finditer(text or ""):
-            rel, start = re.sub(r"^(\./)+", "", m.group(1)), int(m.group(2))   # not lstrip: `.github/…` keeps its dot
-            if rel not in seen:
-                try:
-                    seen[rel] = resolve_cited(root, rel, extra)
-                except (OSError, RuntimeError):     # before 3.14 is_file() raises on EACCES/EPERM; a symlink loop
-                    seen[rel] = None, "UNREADABLE"
-            f, resolved = seen[rel]
-            # key on the RESOLVED path: `cutoff.py:4` and `app/cutoff.py:4` are one line, so the shared record
-            # must show one row (two rows read as two pieces of evidence for the same claim)
-            key = (resolved if f else rel, start)
-            rec = out.setdefault(key, {"cite": f"{resolved if f else rel}:{start}", "roles": [], "as_written": set(),
-                                       "status": "", "text": ""})
-            rec["as_written"].add(rel)
-            if role not in rec["roles"]:
-                rec["roles"].append(role)
-            if rec["status"]:
-                continue
-            if f is None:
-                rec["status"] = resolved
-                continue
+
+    def row(rel: str, start: int, role: str) -> dict:
+        rel = re.sub(r"^(\./)+", "", rel)          # not lstrip: `.github/…` keeps its dot
+        if rel not in seen:
             try:
-                lines = f.read_text(errors="replace").splitlines()
-            except OSError:
-                rec["status"] = "UNREADABLE"
+                seen[rel] = resolve_cited(root, rel, extra)
+            except (OSError, RuntimeError):         # before 3.14 is_file() raises on EACCES/EPERM; a symlink loop
+                seen[rel] = None, "UNREADABLE"
+        f, resolved = seen[rel]
+        # key on the RESOLVED path: `cutoff.py:4` and `app/cutoff.py:4` are one line, so the shared record
+        # must show one row (two rows read as two pieces of evidence for the same claim)
+        key = (resolved if f else rel, start)
+        rec = out.setdefault(key, {"cite": f"{resolved if f else rel}:{start}", "roles": [], "as_written": set(),
+                                   "status": "", "text": "", "claims": []})
+        rec["as_written"].add(rel)
+        if role not in rec["roles"]:
+            rec["roles"].append(role)
+        if rec["status"]:
+            return rec
+        if f is None:
+            rec["status"] = resolved
+            return rec
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except OSError:
+            rec["status"] = "UNREADABLE"
+            return rec
+        if not 1 <= start <= len(lines):
+            rec["status"] = f"OUT OF RANGE (file has {len(lines)} lines)"
+            return rec
+        rec["text"] = lines[start - 1].strip()[:160]
+        rec["status"] = "ok" if rec["text"] else "BLANK LINE (wrong anchor?)"
+        return rec
+
+    for role, text in texts.items():
+        base, pass_ = base_role(role)
+        text = text or ""
+        obs, span = (observations or {}).get(role) or ([], None)
+        for o in obs:
+            m = CITE_RE.fullmatch(o["anchor"])
+            row(m.group(1), int(m.group(2)), role)["claims"].append(
+                {"role": base, "pass": pass_, "polarity": o["polarity"], "claim": o["claim"], "id": o["id"],
+                 "about": o["about"]})
+        for m in CITE_RE.finditer(text):
+            if span and span[0] <= m.start() < span[1]:
                 continue
-            if not 1 <= start <= len(lines):
-                rec["status"] = f"OUT OF RANGE (file has {len(lines)} lines)"
-                continue
-            rec["text"] = lines[start - 1].strip()[:160]
-            rec["status"] = "ok" if rec["text"] else "BLANK LINE (wrong anchor?)"
+            rec = row(m.group(1), int(m.group(2)), role)
+            if not any(c["role"] == base and c["pass"] == pass_ for c in rec["claims"]):
+                a, b = text.rfind("\n", 0, m.start()) + 1, text.find("\n", m.end())
+                rec["claims"].append({"role": base, "pass": pass_, "polarity": "unknown",
+                                      "claim": text[a:b if b >= 0 else None].strip()[:160], "id": None, "about": None})
     rows = []
     for rec in out.values():
         short = sorted(w for w in rec.pop("as_written") if not rec["cite"].startswith(w))
         if short:
             rec["cite"] += f"  (written as {', '.join(short)})"
+        sides = explicit_sides(rec)
+        # keep both, never vote: a role that contradicts only itself is one voice that changed its mind
+        rec["conflict"] = bool(sides["asserts"] and sides["contradicts"]
+                               and len(sides["asserts"] | sides["contradicts"]) > 1)
         rows.append(rec)
     return sorted(rows, key=lambda r: (r["status"] == "ok", r["cite"]))
+
+
+def _label(c: dict) -> str:
+    return f"{c['role']}/{c['id']}" if c["id"] else c["role"]
+
+
+def _shown_claim(c: dict) -> str:
+    return _label(c) + (CROSS if c["pass"] == "cross" else "")
 
 
 def citation_table(rows: list[dict]) -> str:
@@ -189,15 +276,63 @@ def citation_table(rows: list[dict]) -> str:
     bad = [r for r in rows if r["status"] != "ok"]
     head = ("## Verified citations — checked against the files, not by a model\n\n"
             f"{len(rows)} distinct citations, {len(bad)} that do not resolve.\n\n"
-            "| citation | cited by | line on disk / problem |\n|---|---|---|\n")
+            "| citation | cited by | line on disk / problem | claims (role: polarity) |\n|---|---|---|---|\n")
     body = "".join(f"| `{r['cite']}` | {', '.join(r['roles'])} | "
-                   f"{'`' + r['text'] + '`' if r['status'] == 'ok' else '**' + r['status'] + '**'} |\n" for r in rows)
+                   f"{'`' + r['text'] + '`' if r['status'] == 'ok' else '**' + r['status'] + '**'} | "
+                   + ", ".join(dict.fromkeys(f"{_shown_claim(c)}: {c['polarity']}" for c in r["claims"])) + " |\n"
+                   for r in rows)
     return head + body
+
+
+def about_refs(rows: list[dict]) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """(edges, dangling) as (source `role/id`, target `role/id`, citation): an explicit claim's `about` names another
+    observation, `<role>/<id>` or a bare id of its own role. Untrusted model data — listed, never used to merge rows."""
+    claims = [(c, r["cite"].split("  ")[0]) for r in rows for c in r["claims"] if c["polarity"] in POLARITIES]
+    known = {_label(c) for c, _ in claims if c["id"]}
+    edges, dangling = [], []
+    for c, cite in claims:
+        if c["about"]:
+            target = c["about"] if "/" in c["about"] else f"{c['role']}/{c['about']}"
+            (edges if target in known else dangling).append((_label(c), target, cite))
+    return sorted(edges), sorted(dangling)
+
+
+def conflict_list(rows: list[dict]) -> str:
+    """The report section code writes beside the citation table: conflicting rows, then `about` edges and dangling
+    refs. Empty when there is none of the three. Its heading never matches `bridge-fix`'s "Decisions for the user"."""
+    conflicted = [r for r in rows if r["conflict"]]
+    edges, dangling = about_refs(rows)
+    if not (conflicted or edges or dangling):
+        return ""
+
+    def said(r: dict, p: str) -> str:
+        return "; ".join(f"{_shown_claim(c)} \"{' '.join(c['claim'].split())[:160]}\"" for c in r["claims"]
+                         if c["polarity"] == p)
+
+    out = "## Conflicting claims — checked by code\n\n"
+    out += ("Conflicting rows (two roles gave one line opposite polarities in their observation blocks — both kept, "
+            "never voted):\n" + "".join(f"- `{r['cite'].split('  ')[0]}` — asserts: {said(r, 'asserts')} · "
+                                        f"contradicts: {said(r, 'contradicts')}\n" for r in conflicted)
+            if conflicted else "Conflicting rows: none.\n")
+    if edges:
+        out += "\n`about` edges (model-written, never used to merge):\n" + "".join(
+            f"- {s} → {t} (`{c}`)\n" for s, t, c in edges)
+    if dangling:
+        out += "\nDangling `about` refs (name no observation):\n" + "".join(
+            f"- {s} → {t} (`{c}`)\n" for s, t, c in dangling)
+    return out
+
+
+def polarity_score(rows: list[dict], role: str) -> tuple[int, int]:
+    """(explicit claims, conflicting rows among them) of base role `role`, both passes — the panel ledger row."""
+    mine = [r for r in rows if any(c["role"] == role and c["polarity"] in POLARITIES for c in r["claims"])]
+    return (sum(1 for r in mine for c in r["claims"] if c["role"] == role and c["polarity"] in POLARITIES),
+            sum(1 for r in mine if r["conflict"]))
 
 
 def cite_score(rows: list[dict], role: str) -> tuple[int, int]:
     """(resolving, total) citations `role` made, in its finding and its cross-examination — the role's evidence rate."""
-    names = {role, f"{role} (cross)"}
+    names = {role, role + CROSS}
     mine = [r for r in rows if names & set(r["roles"])]
     return sum(1 for r in mine if r["status"] == "ok"), len(mine)
 
@@ -255,3 +390,24 @@ def shape_met(shape: str | None, text: str) -> bool | None:
     text = text or ""
     unfenced = re.sub(r"```.*?```", "", text, flags=re.S)
     return any(all(SHAPES[k].search(unfenced if k in UNFENCED else text) for k in g) for g in groups)
+
+
+# a fenced block on its own lines: the opening fence's tag, then the body up to the first closing fence line — matched
+# line by line, so the closing fence of an earlier ```bash block never opens the next one
+FENCE_RE = re.compile(r"^[ \t]*```[ \t]*([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+
+
+def last_keyed_block(text: str, key: str) -> tuple[object, tuple[int, int] | None]:
+    """The value under `key` in the LAST fenced json (or untagged) block that names `"key"`, and that block's span.
+    The value is None when there is no such block or that block is not a json object with the key: an earlier block
+    never stands in for a broken last one. The span is None only when no block names the key."""
+    blocks = [m for m in FENCE_RE.finditer(text or "")
+              if m.group(1).lower() in ("", "json") and f'"{key}"' in m.group(2)]
+    if not blocks:
+        return None, None
+    last = blocks[-1]
+    try:
+        obj = json.loads(last.group(2))
+    except json.JSONDecodeError:
+        obj = None
+    return (obj.get(key) if isinstance(obj, dict) else None), last.span()

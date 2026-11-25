@@ -9,12 +9,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
@@ -28,6 +30,8 @@ from bridgelib import core  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 
 PROMPT = "Review src/retry.py for retry bugs."
+# the first event of a claude stream: a run that died after it still names its session
+INIT_ONLY = '{"type":"system","subtype":"init","cwd":"/work","session_id":"fb-claude-part"}\n'
 
 
 class Within(tuple):
@@ -263,6 +267,114 @@ class Conformance(unittest.TestCase):
                         ("claude", "--text", "--session", "s")):
             p = self.ask(refused[0], "--dry-run", "-d", str(self.work), *refused[1:], PROMPT)
             self.assertEqual(p.returncode, 2, (refused, p.stderr))
+
+    # -- a failed run names the session its partial stream carried (code-built; no peer turn)
+    def resume_lines(self, stderr: str) -> list[str]:
+        return [ln for ln in stderr.splitlines() if ln.startswith("[bridge] resume:")]
+
+    def resume(self, session: str, mode: str = "") -> str:
+        # the dir the run ran in: Claude and Cursor keep sessions per working dir, so a line without it resumes nothing
+        return (f"[bridge] resume: ask-agent claude -d {shlex.quote(str(self.work.resolve()))}"
+                f"{f' -m {mode}' if mode else ''} --session {session}")
+
+    def test_a_failed_run_with_a_partial_session_prints_the_resume_line(self):
+        p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=INIT_ONLY)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(self.resume_lines(p.stderr), [self.resume("fb-claude-part")])
+
+    def test_an_exit_0_run_the_peer_reported_as_an_error_prints_the_resume_line_with_its_mode(self):
+        p = self.ask("claude", "--no-board", "-m", "plan", "-d", str(self.work), PROMPT,
+                     FAKEBIN_STDOUT='{"type":"result","is_error":true,"result":"boom","session_id":"fb-claude-err"}\n')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(self.resume_lines(p.stderr), [self.resume("fb-claude-err", "plan")])
+
+    def test_a_failed_text_run_saves_no_session_and_gets_no_resume_line(self):
+        p = self.ask("claude", "--text", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=INIT_ONLY)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(self.resume_lines(p.stderr), [])
+
+    def test_a_conv_run_killed_at_timeout_names_the_partial_session_never_the_conv(self):
+        p = self.ask("claude", "--no-board", "--conv", "killed", "-t", "2", "-d", str(self.work), PROMPT,
+                     FAKEBIN_PARTIAL=INIT_ONLY, FAKEBIN_SLEEP="20", timeout=30)
+        self.assertEqual(p.returncode, 143, p.stderr)
+        # Conv records a session only on success, so `--conv killed` would resume none: the line names the session
+        self.assertEqual(self.resume_lines(p.stderr), [self.resume("fb-claude-part")])
+
+    def test_a_partial_stream_without_a_session_gets_no_resume_line(self):
+        p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1",
+                     FAKEBIN_STDOUT='{"type":"assistant","message":{"content":[]}}\n')
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(self.resume_lines(p.stderr), [])
+
+    # -- runner.text_call: the one-shot claude call the planner and the judge use
+    def text_call(self, tag: str = "plan", **extra: str):
+        from bridgelib import ledger, runner
+        root = Path(self.tmp.name)
+        with mock.patch.dict(os.environ, self.env(**extra), clear=True), \
+                mock.patch.object(runner, "RUNS", root / "runs"), \
+                mock.patch.object(core, "QUOTA_DIR", root / "quota"), \
+                mock.patch.object(ledger, "LEDGER", root / "ledger.jsonl"):
+            return runner.text_call(PROMPT, tag, 30)
+
+    def test_text_call_is_a_text_only_claude_run_in_an_empty_temp_dir(self):
+        rc, text, log, cost = self.text_call("plan")
+        self.assertEqual(rc, 0, text)
+        self.assertIn(_fakebin.ANSWER, text)
+        self.assertEqual(cost, 0.0421)
+        self.assertTrue(log.name.endswith("-claude.plan.json"), log)
+        self.assertEqual(log.parent, Path(self.tmp.name) / "runs")
+        self.assertTrue(log.with_suffix(".prompt.txt").is_file(), "the prompt is kept beside the log")
+        [call] = self.calls()
+        argv = call["argv"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "", argv)
+        self.assertIn("--no-session-persistence", argv)
+        for flag in ("--resume", "--continue", "--fork-session", "--add-dir"):
+            self.assertNotIn(flag, argv)
+        self.assertTrue(present(argv, ("--permission-mode", "plan")), argv)
+        self.assertEqual(argv[-1], PROMPT, "no PROTOCOL, no preamble: a text call cannot honour a resume promise")
+        self.assertNotIn(str(self.work), call["cwd"])
+        self.assertNotEqual(call["cwd"], os.getcwd())
+        self.assertFalse(Path(call["cwd"]).exists(), "the temp dir is gone after the call")
+        ledger_file = Path(self.tmp.name) / "ledger.jsonl"
+        rows = [json.loads(ln) for ln in ledger_file.read_text().splitlines()] if ledger_file.is_file() else []
+        self.assertEqual([r for r in rows if r.get("type") == "run"], [], "no `type: run` row to skew learn")
+
+    def test_text_call_disabled_is_4_and_quota_is_7_with_no_invocation(self):
+        with mock.patch.dict(core.DISABLED, {"claude": "off in this test"}):
+            rc, _text, log, cost = self.text_call()
+        self.assertEqual((rc, log, cost), (4, None, None))
+        with mock.patch.object(core, "QUOTA_DIR", Path(self.tmp.name) / "quota"):
+            core.quota_mark("claude", "Claude AI usage limit reached")
+        rc, _text, log, _cost = self.text_call()
+        self.assertEqual((rc, log), (7, None))
+        self.assertEqual(self.calls(), [], "nothing was spawned")
+
+    def test_text_call_quota_text_on_a_failed_call_is_7_and_marks_claude(self):
+        rc, text, log, _cost = self.text_call(FAKEBIN_EXIT="1", FAKEBIN_STDOUT="",
+                                              FAKEBIN_STDERR="Claude AI usage limit reached|1761350400")
+        self.assertEqual(rc, 7, text)
+        self.assertIsNotNone(log)
+        with mock.patch.object(core, "QUOTA_DIR", Path(self.tmp.name) / "quota"):
+            self.assertIsNotNone(core.quota_block("claude"), "the next call fails fast without an invocation")
+
+    def test_text_call_exit_0_with_is_error_is_1(self):
+        rc, text, _log, _cost = self.text_call(
+            FAKEBIN_STDOUT='{"type":"result","is_error":true,"result":"boom","session_id":"fb-claude-err"}\n')
+        self.assertEqual((rc, text), (1, "boom"))
+        with mock.patch.object(core, "QUOTA_DIR", Path(self.tmp.name) / "quota"):
+            self.assertIsNone(core.quota_block("claude"), "an error that is not a quota line marks nothing")
+
+    def test_text_call_logs_never_become_run_rows_on_backfill(self):
+        from bridgelib import ledger
+        rc, _text, log, _cost = self.text_call("plan")
+        self.assertEqual(rc, 0)
+        self.assertTrue(log.with_suffix(".prompt.txt").name.endswith("-claude.plan.prompt.txt"))
+        root = Path(self.tmp.name)
+        with mock.patch.object(ledger, "RUNS", root / "runs"), mock.patch.object(ledger, "STATE", root / "state"), \
+                mock.patch.object(ledger, "LEDGER", root / "ledger.jsonl"):
+            ledger.backfill()
+            rows = ledger.rows()
+        self.assertEqual([r for r in rows if r.get("type") == "run"], [])
 
     # -- parse
     @per_family

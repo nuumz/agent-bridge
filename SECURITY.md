@@ -7,11 +7,16 @@ the prompt, the preamble the bridge adds, and **every file the peer decides to r
 own login and plan. The bridge adds no telemetry, no network calls of its own, and no API keys.
 
 Decide per vendor which repositories may be shared. `bridge-panel`, `bridge-work` and `bridge-fix` take `-p` as the
-explicit list of peers allowed to see the repository; `ask-agent` sends to exactly the peer you name. In read-only runs
-the bridge also grants a peer the git repository of any absolute path under `$HOME` that your prompt cites
-(printed as `[bridge] add-dir (cited in prompt)`), so cite only what the peer may read. Codex gets no `--add-dir` at
-all (its read-only sandbox reads the disk without a grant, and under `workspace-write` an extra root would be writable);
-a remote `a2a` agent gets no local path.
+explicit list of peers allowed to see the repository; `ask-agent` sends to exactly the peer you name (plus the claude
+judge when it runs `-m write` for a board task neither the user nor the primary session queued). `bridge-plan` needs
+`claude` in its `-p`: every wake sends the checklist, the worker excerpts, the plan dir's `git status` paths and each
+`next` brief to a text-only claude call (the planner and the policy judge). `bridge-board dispatch` leaves such a
+write task (peer-origin, a peer leader's turn, an A2A client) queued unless `--agents` names `claude`, because the
+judge sends that task's title, body and recent topic messages to claude. In read-only runs the bridge also grants a
+peer the git repository of any absolute path under `$HOME` that your prompt cites (printed as
+`[bridge] add-dir (cited in prompt)`), so cite only what the peer may read. Codex gets no `--add-dir` at all (its
+read-only sandbox reads the disk without a grant, and under `workspace-write` an extra root would be writable); a
+remote `a2a` agent gets no local path.
 
 ## What stays local
 

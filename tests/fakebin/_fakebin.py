@@ -14,6 +14,7 @@ against). `FAKEBIN_*` variables script a failure path; nothing here ever reaches
     FAKEBIN_RESULT    replace the fixture's canned answer (ANSWER) with this text, e.g. one that ends with [[ASK]]
     FAKEBIN_SLEEP     seconds to sleep before answering, after spawning a `sleep` child (deaf to SIGTERM) whose pid
                       is logged — a timeout must take the whole process group down, SIGKILL included
+    FAKEBIN_PARTIAL   print this on stdout before the sleep: the stream a run had written when it was killed
     FAKEBIN_VERSION   what `--version` prints (default: a realistic string per CLI; `none` prints nothing)
 
 `tests/test_adapter_conformance.py` drives every adapter through these; other tests may use them the same way.
@@ -59,6 +60,9 @@ def main(binary: str) -> int:
     if log:
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
+    if os.environ.get("FAKEBIN_PARTIAL"):
+        sys.stdout.write(os.environ["FAKEBIN_PARTIAL"])
+        sys.stdout.flush()
     if sleep:
         time.sleep(sleep)
     if os.environ.get("FAKEBIN_STDERR"):

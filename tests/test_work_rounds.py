@@ -22,7 +22,10 @@ def _load():
 
 
 import argparse
+import json
 import os
+import re
+import shlex
 import subprocess
 import tempfile
 from unittest import mock
@@ -224,3 +227,201 @@ class EarlierAttempt(unittest.TestCase):
             self.assertEqual(prompt, "")                                                     # no peer was spent
             self.assertEqual((wt / "src" / "x.py").read_text(), "x = 2  # first attempt\n")  # the commit stands
             self.assertTrue((wt / "src" / "new.py").exists())
+
+
+def _review(*findings: str) -> str:
+    rows = "".join(f"| src/x.py:1 | {f} | high | yes | x |\n" for f in findings)
+    return "| file:line | finding | severity | must-fix | why |\n|---|---|---|---|---|\n" + rows
+
+
+SETTLED = {"done": ["parser reads the header"], "remaining": ["the footer row"], "state": "verify red on one case",
+           "next_step": "fix footer parsing in src/x.py"}
+
+
+class Settle(unittest.TestCase):
+    """`bridge-work --settle`: the last max(1, ceil(0.10 × rounds)) rounds are kept out of the write loop and, when the
+    work is not READY, run the implementer as a new `-m plan` process that writes a settlement record."""
+
+    def run_work(self, rounds: int, settle: bool, verify_rcs: list[int], reviews: list[str],
+                 settle_replies: list[str] | None = None, settle_rc: int = 0) -> dict:
+        w = _load()
+        calls: list[dict] = []
+        state = {"review": 0, "write": 0, "plan": 0}
+
+        def ask(peer, mode, cwd, prompt, timeout, conv, kind, peers=None):
+            calls.append({"mode": mode, "peer": peer, "conv": conv, "prompt": prompt, "kind": kind})
+            if mode == "write":
+                state["write"] += 1
+                return 0, f"attempt {state['write']} by {peer}", "", peer
+            if mode == "plan":
+                replies = settle_replies or ["(no block)"]
+                state["plan"] += 1
+                return settle_rc, replies[min(state["plan"] - 1, len(replies) - 1)], "", peer
+            i = min(state["review"], len(reviews) - 1)
+            state["review"] += 1
+            return 0, reviews[i], "", peer
+
+        def verify(wt, cmd, timeout=600):
+            return verify_rcs[min(state["write"] - 1, len(verify_rcs) - 1)], "verify tail: 1 failed"
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            repo.mkdir()
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                   "GIT_COMMITTER_EMAIL": "t@t"}
+            for cmd in (["git", "init", "-q"], ["git", "commit", "-q", "--allow-empty", "-m", "base"]):
+                subprocess.run(cmd, cwd=repo, env=env, check=True, capture_output=True)
+            o = argparse.Namespace(name="w", task="parse the report file", dir=str(repo), peers="claude,cursor",
+                                   implementer=None, reviewer=None, base=None, files="src/x.py", verify="true",
+                                   agreement=None, rounds=rounds, timeout=5, skill="none", detach=False, settle=settle)
+            led = Path(d) / "ledger.jsonl"
+            with mock.patch.object(w, "WORK", Path(d) / "work"), mock.patch.object(w, "ask_with_fallback", ask), \
+                    mock.patch.object(w, "verify", verify), mock.patch.object(w, "close_threads", lambda n: None), \
+                    mock.patch.object(w, "touched", lambda wt, b: ["src/x.py"]), \
+                    mock.patch.object(ledger, "LEDGER", led), mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+                rc = w.run(o)
+            out = Path(d) / "work" / "w"
+            report = (out / "report.md").read_text() if (out / "report.md").is_file() else ""
+            settlement = (json.loads((out / "settlement.json").read_text())
+                          if (out / "settlement.json").is_file() else None)
+            rows = [json.loads(ln) for ln in led.read_text().splitlines()] if led.is_file() else []
+        return {"rc": rc, "calls": calls, "modes": [c["mode"] for c in calls], "report": report,
+                "settlement": settlement, "work": [r for r in rows if r.get("type") == "work"]}
+
+    def red(self, n: int) -> list[str]:
+        return [_review(f"distinct finding {i}") for i in range(n)]          # new findings each round: no switch
+
+    def test_the_reserve_comes_out_of_rounds(self):
+        got = self.run_work(3, True, [1], self.red(3), [f"```json\n{json.dumps({'settlement': SETTLED})}\n```"])
+        self.assertEqual(got["modes"], ["write", "ask", "write", "ask", "plan"])
+        got = self.run_work(2, True, [1], self.red(2), [f"```json\n{json.dumps({'settlement': SETTLED})}\n```"])
+        self.assertEqual(got["modes"], ["write", "ask", "plan"])
+        got = self.run_work(20, True, [1], self.red(20), ["no block, twice"])      # ceil(0.10 × 20) = 2 settle rounds
+        self.assertEqual(got["modes"], ["write", "ask"] * 18 + ["plan", "plan"])
+        self.assertIn("rounds: 18/18", got["report"])
+        # ceil(0.10 × rounds): 30 → 3, where float math gives 3.0000000000000004 → 4
+        reserve = _load().settle_reserve
+        self.assertEqual([reserve(r) for r in (2, 3, 10, 11, 20, 30, 70)], [1, 1, 1, 2, 2, 3, 7])
+
+    def test_settle_with_fewer_than_two_rounds_is_a_usage_error(self):
+        got = self.run_work(1, True, [1], self.red(1))
+        self.assertEqual(got["rc"], 2)
+        self.assertEqual(got["calls"], [], "no peer is spent on a run that has no write round")
+
+    def test_a_switch_on_the_last_write_round_earns_no_round_past_the_reserve(self):
+        same = _review("null check missing")
+        block = f"```json\n{json.dumps({'settlement': SETTLED})}\n```"
+        got = self.run_work(3, True, [1, 1, 1], [same, same, same], [block])
+        self.assertEqual(got["modes"], ["write", "ask", "write", "ask", "plan"], "no third write round")
+        self.assertEqual(sum(m in ("write", "plan") for m in got["modes"]), 3, "the implementer runs --rounds times")
+        self.assertIn("switched implementer: round 3: claude→cursor", got["report"])
+        self.assertEqual([c["peer"] for c in got["calls"] if c["mode"] == "plan"], ["cursor"],
+                         "the switch still hands the role over: the settle round runs on the switched implementer")
+
+    def test_a_parsed_first_settle_reply_ends_the_reserve(self):
+        block = f"```json\n{json.dumps({'settlement': SETTLED})}\n```"
+        got = self.run_work(20, True, [1], self.red(20), [block, "never asked"])
+        self.assertEqual(got["modes"].count("plan"), 1, "a further reserved round runs only when no block parsed")
+        self.assertEqual(got["settlement"], {"settlement": SETTLED})
+        self.assertIn("settle: 1/2", got["report"])
+
+    def test_the_settlement_is_the_last_json_block_even_after_other_fenced_code(self):
+        w = _load()
+        block = json.dumps({"settlement": SETTLED})
+        quoted = "The failing case:\n```bash\nmvn -q test\n```\nand the trace:\n```text\nat X.y(X.java:3)\n```\n"
+        self.assertEqual(w.parse_settlement(f"{quoted}Then:\n```json\n{block}\n```\n"), SETTLED)
+        self.assertEqual(w.parse_settlement(f"```JSON\n{block}\n```"), SETTLED, "the tag is case-insensitive")
+        self.assertEqual(w.parse_settlement(f"  ```json\n  {block}\n  ```\n"), SETTLED, "an indented block")
+        self.assertIsNone(w.parse_settlement(f"```bash\necho {block}\n```\n"), "a shell block is never the record")
+        self.assertIsNone(w.parse_settlement(f"```json\n{block}\n```\n```json\n{{\"settlement\": [\n```\n"),
+                          "an earlier block never stands in for a broken last one")
+
+    def test_ready_after_the_write_rounds_skips_the_settle_round(self):
+        got = self.run_work(3, True, [0], ["NONE\nBRIDGE_VERDICT=APPROVE"])
+        self.assertEqual(got["modes"], ["write", "ask"])
+        self.assertIsNone(got["settlement"])
+        self.assertIn("READY FOR REVIEW", got["report"])
+        self.assertNotIn("## Settlement", got["report"])
+
+    def test_not_ready_runs_one_plan_mode_settle_round_and_records_it(self):
+        reply = f"Here is where it stands.\n\n```json\n{json.dumps({'settlement': SETTLED})}\n```\n"
+        got = self.run_work(3, True, [1], self.red(3), [reply])
+        [settle] = [c for c in got["calls"] if c["mode"] == "plan"]
+        self.assertEqual(settle["conv"], "work-w-impl", "the implementer's own thread, in a new process")
+        self.assertEqual(settle["peer"], "claude")
+        for part in ("parse the report file", "verify tail: 1 failed", '"settlement"', "next_step"):
+            self.assertIn(part, settle["prompt"])
+        self.assertEqual(got["settlement"], {"settlement": SETTLED})
+        self.assertIs(got["work"][-1]["settled"], True)
+        self.assertFalse(got["work"][-1]["ok"])
+        self.assertIn("## Settlement", got["report"])
+        self.assertIn("the footer row", got["report"])
+        self.assertIn("NOT DONE", got["report"].splitlines()[0], "a settle round with rc 0 never makes the work READY")
+        self.assertEqual(got["rc"], 1)
+
+    def test_a_settle_reply_without_a_usable_block_keeps_the_raw_tail(self):
+        long = "x" * 2000 + " the end"
+        broken_last = (f"```json\n{json.dumps({'settlement': SETTLED})}\n```\nthen again:\n"
+                       '```json\n{"settlement": {"done": [\n```\n')
+        for reply in (long, broken_last, '```json\n{"settlement": "all done"}\n```'):
+            with self.subTest(reply=reply[-40:]):
+                got = self.run_work(2, True, [1], self.red(2), [reply])
+                self.assertEqual(got["settlement"], {"settlement": None, "raw_tail": reply[-1500:]})
+                self.assertIs(got["work"][-1]["settled"], False)
+                self.assertIn("## Settlement", got["report"])
+
+    def test_without_settle_the_run_is_unchanged(self):
+        got = self.run_work(2, False, [1], self.red(2))
+        self.assertEqual(got["modes"], ["write", "ask", "write", "ask"])
+        self.assertIsNone(got["settlement"])
+        self.assertNotIn("settled", got["work"][-1])
+        self.assertNotIn("## Settlement", got["report"])
+
+
+class ResumeLine(unittest.TestCase):
+    """The resume line a failed implementer run printed reaches the report's "How to take it", naming the peer that
+    actually ran — the fallback one when the implementer fell back. Real ask-agent runs against tests/fakebin
+    stubs."""
+
+    def test_a_fallen_back_implementer_that_failed_is_resumable_from_the_report(self):
+        fakebin = Path(__file__).resolve().parent / "fakebin"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bindir = root / "bin"
+            bindir.mkdir()
+            for f in ("claude", "_fakebin.py"):
+                (bindir / f).write_text((fakebin / f).read_text())
+            (bindir / "fixtures").mkdir()
+            (bindir / "fixtures" / "claude.jsonl").write_text((fakebin / "fixtures" / "claude.jsonl").read_text())
+            # copilot is out of quota: the implementer step falls back to claude, which dies after its first event
+            (bindir / "copilot").write_text("#!/bin/sh\necho 'You have exceeded your monthly quota of premium "
+                                            "requests.' >&2\nexit 1\n")
+            for f in ("claude", "copilot"):
+                (bindir / f).chmod(0o755)
+            repo = root / "repo"
+            repo.mkdir()
+            git_env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                       "GIT_COMMITTER_EMAIL": "t@t"}
+            for cmd in (["git", "init", "-q"], ["git", "commit", "-q", "--allow-empty", "-m", "base"]):
+                subprocess.run(cmd, cwd=repo, env={**os.environ, **git_env}, check=True, capture_output=True)
+            (root / "home").mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_BRIDGE_", "FAKEBIN_"))}
+            env.update(git_env, PATH=f"{bindir}{os.pathsep}{env.get('PATH', '')}", HOME=str(root / "home"),
+                       USER="tester", FAKEBIN_EXIT="1", FAKEBIN_LOG=str(root / "calls.jsonl"),
+                       FAKEBIN_STDOUT='{"type":"system","subtype":"init","session_id":"fb-claude-part"}\n')
+            w = _load()
+            o = argparse.Namespace(name="w", task="t", dir=str(repo), peers="copilot,claude", implementer="copilot",
+                                   reviewer="claude", base=None, files="src/x.py", verify="true", agreement=None,
+                                   rounds=2, timeout=60, skill="none", detach=False)
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(w, "WORK", root / "work"), \
+                    mock.patch.object(w, "close_threads", lambda n: None), \
+                    mock.patch.object(ledger, "LEDGER", root / "ledger.jsonl"), \
+                    mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+                rc = w.run(o)
+            report = (root / "work" / "w" / "report.md").read_text()
+        self.assertEqual(rc, 1)
+        self.assertIn("copilot→claude", report)
+        take = report.split("## How to take it", 1)[1]
+        wt = re.search(r"worktree: `([^`]+)`", report).group(1)
+        # the dir and mode the implementer ran in: a session is kept per working dir, and the user is not there
+        self.assertIn(f"ask-agent claude -d {shlex.quote(wt)} -m write --session fb-claude-part", take)
+        self.assertNotIn("ask-agent copilot", take)

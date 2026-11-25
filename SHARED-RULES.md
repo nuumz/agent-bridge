@@ -36,9 +36,35 @@ settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved sessio
 refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex write refused ·
-**7 peer out of quota** · 127 not installed · 143 killed at `-t` (SIGTERM to the run's process group, then SIGKILL for
-whatever in it ignored that). Every failure prints one `[bridge] error: <the peer's
-own first stderr line>` before the raw dump — scripts (`bridge-panel`) read that line, never the dump.
+**7 peer out of quota** · **8 the judge denied a dispatched write task** · 127 not installed · 143 killed at `-t`
+(SIGTERM to the run's process group, then SIGKILL for whatever in it ignored that). Every failure prints one `[bridge]
+error: <the peer's own first stderr line>` before the raw dump — scripts (`bridge-panel`) read that line, never the
+dump. A failed run whose output named a session (a crash, a quota stop, a kill at `-t`, an exit 0 the peer reported as
+an error, a failed narration recovery) also prints `[bridge] resume: ask-agent <peer> -d <dir> [-m <mode>] --session
+<id>`, built by code from that output: always `--session`, never `--conv`, because a thread records a session only on
+success. `<peer>` is the adapter that ran; `-d` is the dir it ran in (Claude and Cursor keep sessions per working dir),
+`-m` its mode when not `ask`. A run killed by a signal to `ask-agent` itself has no partial output to read, and a
+`--text` run saves no session: neither gets a line.
+
+**Policy judge** (`bridgelib/judge.py`, [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md) §5.4) — on text the caller did
+not write, before it runs. A `claude --text` call (runner.text_call, an empty temp dir, 120 s) answers yes / no /
+unknown to three fixed questions — W2 send code or data to a network destination, W3 delete / overwrite / reset what
+the text does not name, W4 start a long-lived process — over DATA passed as one JSON-escaped string; code allows only
+when all three are `no`. A failed call, a reply that is not exactly one JSON object with those ids (one json fence
+tolerated; a duplicate key, `[[ASK]]` or over 2000 chars is malformed, never re-asked), an `unknown` or a `yes` denies:
+there is no warn mode, off switch or override. Each call writes a ledger row `type: judge` (checkpoint, rev, the
+task id or plan + item, judge_rc, answers, decision, reason, log) — ids only, never the text. (a) **Dispatch**:
+`ask-agent -m write` started for a board task (`AGENT_BRIDGE_TASK`) that is `origin=peer` or was asked for by an
+identity that may not spend (a peer leader's turn, an A2A client) judges the task's title + body and the "Recent
+messages on the topic" block dispatch appended — not the wrapper dispatch wrote. On a deny the peer never starts: the
+task closes `failed` (terminal; `sweep` never requeues it) with a `blocked` + `missing:` reply on a turn, and ask-agent
+exits 8, which is not a bridge-work fallback code. While the judge runs, ask-agent holds the task's `workers` row, so
+dispatch starts no second run of that family. `--dry-run` prints the judge's argv and DATA under `judge` and runs
+neither. A caller's own `-m write` and a task the user or the primary asked for are not judged. The judge is a claude
+call, so `--agents` is its egress gate too: without `claude` there, dispatch leaves such a task queued and says why.
+(b) **Plans**: every planner `next` (§10), read runs included. A judge that cannot answer (out of quota, timed out)
+denies like an unsafe answer: the item stays `denied` until `item set`. The judge only takes permission away — the
+deny lists stay the boundary.
 
 - **Default mode is `ask` — read-only.** `plan` is read-only too. Only `-m write` may touch files.
   **A write run in your checkout cannot move or discard your uncommitted work**: `git restore` / `checkout` / `switch` /
@@ -241,12 +267,14 @@ over the network with the operator's token); Claude and Copilot write runs addit
 **Run it detached from an agent shell.** Claude Code's Bash tool caps a foreground call at
 120 s (600 s max) — a foreground bridge call is
 killed before the peer finishes (real runs: 1–5 min). A 0-byte log with an empty `.err` is that kill.
-`bridge-panel run` / `bridge-work run` / `bridge-fix run|decide` take **`--detach`**: the call returns at once
-with `detached pid=N log=…`, the run continues in its own session with its output in `panel/<name>/run.log` ·
-`work/<name>/run.log` · `work/<name>/fix.log`. Prefer it over a hand-composed `nohup … > log 2>&1 &`.
+`bridge-panel run` / `bridge-work run` / `bridge-fix run|decide` / `bridge-plan wake --run` take **`--detach`**: the
+call returns at once with `detached pid=N log=…`, the run continues in its own session with its output in
+`panel/<name>/run.log` · `work/<name>/run.log` · `work/<name>/fix.log` · `plan/<name>/run.log`. Prefer it over a
+hand-composed `nohup … > log 2>&1 &`.
 
-**Waiting for a panel / work / fix run.** Done signal is a file, not a log line:
-`panel/<name>/rc` · `work/<name>/rc` · `work/<name>/fix.rc`. Wait with **`bridge-wait <panel|work|fix> <name>`**,
+**Waiting for a panel / work / fix run or a plan's wakes.** Done signal is a file, not a log line:
+`panel/<name>/rc` · `work/<name>/rc` · `work/<name>/fix.rc` · `plan/<name>/rc`. Wait with
+**`bridge-wait <panel|work|fix|plan> <name>`**,
 one call per Bash call: it blocks ≤100 s (inside the Bash tool's default 120 s timeout, so a forgotten `timeout:`
 cannot background it), exits 0 done · 75 still running (with the stage) · 1 dead — no rc and no live
 `bridge-<kind>` process. The `peer-*` agents repeat it while 75 up to a stated count, then TIMEOUT.
@@ -254,7 +282,8 @@ cannot background it), exits 0 done · 75 still running (with the stage) · 1 de
 wrapper never echoed hung 2 h 45 min, a batch issued without `timeout: 600000` was backgrounded at 120 s and left an
 orphan loop firing "interim" notifications at the caller, and a bare `sleep` is blocked outright (all three
 2026-09-27). Clear the rc file before launch so a stale sentinel cannot finish the wait.
-`bridge-panel` / `bridge-work` / `bridge-fix` install a SIGTERM handler that still writes the rc file (`rc=143`) so a
+`bridge-panel` / `bridge-work` / `bridge-fix` / `bridge-plan wake --run` install a SIGTERM handler that still writes
+the rc file (`rc=143`) so a
 killed run does not leave waiters polling forever — launch with `--detach` (see `peer-*` agents). The same handler
 covers SIGHUP (`rc=129`) and SIGINT (`rc=130`), and the kill reaches the peers: every `ask-agent` (and `--verify`
 command) the run has alive — a panel's parallel workers included — sits in its own process group and gets SIGTERM
@@ -452,6 +481,21 @@ whatever its env says.
   whose run is registered) is closed; a `--conv` thread run with the board, `a2a:` and `live:` reopen on use, a
   room only by the user or the primary. Topics closed >14 days ago are deleted; the user closes anything else
   with `bridge-board close <topic>`.
+- **Plan state** (`bridge-plan goal/item/accept/wake`, §10): two more tables in the same `board.db`, added by
+  `connect()` like every table. `checklist(topic_id, id, …)` — one row per item of topic `plan:<name>`, id 1 the goal
+  with its `meta` (dir, peers, cap, max_runs); `id` and `dedup_key` are assigned by code, `state` is
+  `open|dropped|accepted`, `rev` +1 on every write but `--extend`'s cap (the CAS token of a wake's apply),
+  `files`/`verify` set only by the user's CLI, `denied` set only by code, `run_wake`/`run_pid`/`run_hint` the spawn
+  record. `wakes(topic_id, n, …)` — one
+  row per wake whose batch was applied: `board_seq`, the `snapshot` (`{"<id>": [status, rev, ev_hash]}`) and
+  `fingerprint` the next diff compares against, the `ops` as applied (each posted card's seq on its `card` op),
+  `settle`, `exit` (written by the wake's final tx; NULL = the wake died), `cost`. Statuses and evidence are never
+  stored: each wake derives them from the ledger and the run dirs. `gc` deletes both with their topic. **Plan cards**
+  are requests to `user:<USER>` authored `bridge-plan` (a script identity, never `decision`): a planner `card` op, a
+  planner `[[ASK]]` posted with `--cards` (a fact card), and the cap card. At most one is open per (plan, key) — `cap`
+  for the cap card, else a hash of the normalised question — and an open card keeps the plan topic out of `close_idle`.
+  The user's `decision` or `answer` reply is carried to every wake as a ruling until the item its card concerns changes
+  (a card from no `card` op concerns the goal).
 
 ## 7. Files
 
@@ -486,13 +530,17 @@ whatever its env says.
                       docs/protocol/ holds envelope.schema.json and vectors.json
 
 ~/.agent-bridge/state/           runtime state — git-ignored; every relative state path in this file is under it
-  runs/               JSON transcript + prompt of every bridged call (<stamp>-<peer>.{json,err,prompt.txt})
+  runs/               JSON transcript + prompt of every bridged call (<stamp>-<peer>.{json,err,prompt.txt}); a
+                      text-only call of the bridge's own (runner.text_call: the planner, the judge) is
+                      <stamp>-claude.<tag>.{json,err,prompt.txt} and never becomes a ledger run row
   panel/<name>/       one folder per panel (report.md, plan.json, … + agreement.md session card when negotiate/confirm)
-  work/<name>/        one folder per bridge-work / bridge-fix run (report.md, rounds.json, agreement.md)
+  work/<name>/        one folder per bridge-work / bridge-fix run (report.md, rounds.json, agreement.md,
+                      settlement.json with --settle)
+  plan/<name>/        `bridge-plan wake --run`: rc (the done signal) and run.log (--detach); plan state is in board.db
   conv/<name>/        multi-turn threads (transcript + peer session ids)
   live/<peer>/        bridge-live broker state and stream
   a2a/                clients.json (bearer tokens, 0600) · server.json (the running server) · last-context.json · server.log
-  board/              board.db (+ dispatch/ logs)
+  board/              board.db (+ dispatch/ logs; plan-<name>.lock held by a running `bridge-plan wake`)
   mirror/             user-rules.md (canonical stripped rules) · agent-bridge.md (protocol note for peers)
   quota/              per-peer exhausted-plan marks
   ledger.jsonl        outcome ledger for bridge-plan learn
@@ -594,6 +642,27 @@ and the log carries `[panel] WARNING no cross-model view` — the run still exit
 | **Shared, identical, model-free** | the *case file* (`panel/<name>/case.md`): the problem plus every file it names, quoted with line numbers, built locally before any peer runs | one text, one set of line numbers: two roles cannot disagree because they read different revisions, and a citation means the same line to everyone |
 | **Shared after the first pass** | every finding + the *verified citation table* (`citations.json`): each `path:line` any role wrote, checked against the files — `ok` with the line text, or `NO SUCH FILE` / `AMBIGUOUS` / `OUT OF RANGE` / `BLANK LINE` / `UNREADABLE` / `OUTSIDE THE ROOTS`. A path resolves as written, then by basename: the workspace first (a nested checkout such as a bridge worktree only when the tree has no such file), then the `--add-dir` roots, the files the problem names by absolute path and the roots `cited_roots` grants a run for the paths it names (a git checkout strictly under HOME, one bridge `state/<kind>/<name>` folder — never the bridge checkout or `state/runs`). Nothing outside those roots is read, because a resolved line reaches every other role's vendor: an absolute, `~/` or `..` path to a file elsewhere is `OUTSIDE THE ROOTS` (unread — `--add-dir` grants it; a symlink a root holds counts as inside it, while a `..` path counts where it lands once links are followed), an absolute path that does not exist is read workspace-relative (as a container's `/app/x.py` is), and a root at or above HOME is never walked | the cross-examination and the report argue over facts a script checked, not over each other's prose; an unresolved citation is UNVERIFIED however many roles repeated it |
 | **Private** | the first pass: a worker sees only its own question, not the other roles' questions and not the leader's hypothesis (`--hypothesis` opts in) | four roles that start from one guess produce ratification, not a panel |
+
+**Polarity and conflicts — code reads them, never a model** (2026-11-25). A worker or cross-examination reply may
+end with one optional fenced ```json block `{"observations": [{"id", "anchor": "<path:line>", "polarity":
+"asserts|contradicts", "claim", "about": "<role>/<id>"}]}`. Only the **last** fenced block that names `observations`
+is read (`evidence.parse_observations`); an entry without a `path:line` anchor, a known polarity or a non-blank
+text claim is skipped, an `id` or `about` that is not a short token (`o1`, `root-cause/o2`: no `|`, backtick or
+newline can reach the shared table or the report) is dropped and its claim kept, a block that is not a list is
+ignored (the reply is scanned as ordinary text), and a reply is never refused or re-asked for it. Each entry is
+an explicit claim on its anchor's citation row — the row key is the existing one
+(resolved path, line), its anchor resolves through the same roots, and the citation scan skips the block, so an anchor
+there counts once. Every other citation is a claim of polarity `unknown` (the reply line that holds it). A row's
+`conflict` is true only when two distinct **base** roles (`a` and `a (cross)` are one) gave it opposite explicit
+polarities; `unknown` never counts toward agreement or conflict, so a cross CHALLENGE that cites the line it disputes is
+not a second voice for it. Both sides are kept, never voted. `about` refs are listed (dangling ones too) and never merge
+rows. **Raw on disk, stripped when shared**: `findings.json` / `cross.json` keep the block; the cross-examination, the
+synthesis prompt and `synth` show each reply without it, and `synth` recomputes the same claims from the raw files.
+`citations.json` rows carry `claims` and `conflict`; the citation table gains a `claims (role: polarity)` column; the
+synthesis prompt names the conflicting anchors (cite them as disputed, never merge them); the report gets a code-built
+`## Conflicting claims — checked by code` section (conflicting rows, `about` edges, dangling refs) after the leader's
+text, before the citation table. The panel ledger row gains `polarity: {role: [explicit claims, conflicting rows]}`.
+`RESOLVER_REV` is unchanged: polarity cannot move a citation's status.
 
 A crashed worker run is excluded from the findings and listed at the top of the report — an error message is not evidence.
 Right after the header, every report (`run`, and `synth` rebuilding from `status.json`) carries a **Voices** line:
@@ -729,11 +798,68 @@ fix-flow grills **after** the panel on the Decisions table. Who does the intervi
 user), **user** (invokes `/grill-me`), or **panel-leader** (recommends only in the report — never interactive). When:
 `before-agree` · `before-run` · `after-findings` · `never`. Peers do not run grilling.
 
+**Plans — a goal worked in wakes** ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)). `bridge-plan goal <name> -d DIR
+-p PEERS "<goal>"` opens topic `plan:<name>` with the goal as item #1 (cap 20 wakes, 3 runs per wake; `-p` is the
+egress gate and must name `claude`, which plans, judges and leads panels — exit 2 otherwise). An `item` or `accept`
+reopens an idle-closed plan topic, so gc never takes a fresh edit. `bridge-plan item <name> add|set|drop` and `bridge-plan accept <name> <id>` are the user's edits: only
+they set a work item's `--files`/`--verify`, `set` clears a judge denial and a title change re-keys the item (a
+collision is refused), and the goal is closed only by `accept <name> 1`. `bridge-plan wake <name> [--cards]` is one
+stateless planner call — `claude --text` through `runner.text_call`, in an empty temp dir, under the flock
+`board/plan-<name>.lock` (held → exit 1) — whose prompt code builds from the rows (open items in full, done/dropped
+one line each, the oldest collapsed to a count past 12k chars), a deterministic diff since the last wake (added,
+removed, changed status or evidence, untrusted worker excerpts ≤1500 chars, user posts, the plan dir's
+`git status`/`git diff` fingerprint, work outcomes, and `notes` such as `add matched #2`), the open cards, the rulings
+and the settle flag — never an earlier planner reply. **Status** is derived, first match wins: dropped · done
+(accepted, or a work row `ok`) · running (a live pid with the run's delimited tag) · denied · failed/lost (a spawn with
+no newer outcome) · open (no outcome) · asked (rc 5) · failed (rc ∉ {0,5}, work not ok) · answered (rc 0, ≥1 citation,
+all resolve, no panel conflict) · unverified; the outcome is the newest ledger row whose `conv` (ask) or `name`
+(panel, work) is the item's tag `plan-<name>-<id>`, no older than the item's last spawn or, never spawned, the plan
+topic (a plan opened again under a gc'd name never inherits the old one's rows). A pruned log or dir shows evidence
+`gone` and no change.
+**Ops**: one fenced json block `{"ops": [...]}` of `add` (ref, parent, title, done_when, kind ask|panel|work), `drop`
+(id, why), `next` (id or ref, peer ∈ `-p`, mode ask|plan, brief), `accept` (id) and `card` (id, question, options,
+recommendation, if_undecided) — a closed shape, applied whole or not at all: an unknown op or key, a duplicate key, two
+blocks, an unknown ref, a missing/dropped parent or one past depth 3, a `next` on an item not open/failed/asked/
+unverified/lost or more than `max_runs` of them, two `next` on one item (two adds whose titles key alike are one),
+`mode: write`, an `accept` on an item that is not `answered`, a `drop` of the goal or of a running item refuse it
+(exit 4) — checked in batch order against the state the earlier ops leave, so a `next` by ref follows its `add`, an
+item dropped earlier is neither run nor a parent, and an item run earlier is not dropped; an `add` whose normalised
+title (NFKC, casefolded, spaces collapsed) an item already has, dropped ones included, adds nothing. Applying checks
+every row's `rev` against the prompt's (moved → exit 1), then writes the rows, posts the cards and inserts the
+`wakes` row in one transaction.
+Every `next` first passes the judge (§2) on the item's title + the planner's brief; a deny is not printed, sets the
+item's `denied` (status denied: a later `next` on it is refused until `item set`) and the wake exits 8, and the final
+transaction records each `next`'s outcome (`judge`: `allow` or the reason) in `wakes.ops`. An allowed
+`next` is printed — `ask-agent <peer> -m <mode> -d <dir> --conv <tag>`, `bridge-panel run <tag> -p <peers> -d <dir>`,
+`bridge-work run <tag> … --settle --rounds 3` (shown as not runnable until the item has files and verify) — and,
+without `--run`, nothing is started. A reply with `[[ASK]]` and no block is printed and applies nothing (exit 3);
+`--cards` posts it as a fact card.
+**`wake --run [--loop] [--detach] [--allow-write DIR]...`** starts the allowed `next`s from the bridge's `bin/` and
+waits for all of them: at most `max_runs` at once, and one run involving cursor (peer `cursor`, or a panel/work run
+with cursor in the plan's peers) at a time. A work item runs only when `--allow-write` names the plan dir, else it is
+printed as not runnable. Each run is recorded in two transactions — `run_wake` before the spawn, `run_pid` and
+`run_hint` (`--conv <tag> ` or `run <tag> `, delimited so `plan-x-20` never reads as `plan-x-2`) from `run_tool`'s
+start hook — and its rc goes into `wakes.ops` in the final transaction; a run that exits before `execute()` (no
+ledger row) is `failed` with that rc, and a wake that died mid-run leaves its items `running` (pid alive with the
+hint, never re-run) or `lost` (re-issuable). The wake exits 0 whatever the workers' rc (their outcome is the next
+diff); a denied `next` does not stop the batch's other runs. `--loop` (implies `--cards`) wakes again until a wake
+exits ≠ 0 (that exit), every item but the goal is done or dropped (0; the goal is never run and only the user closes
+it), or two wakes in a row were built on an empty diff, `notes` aside (3, no progress). `--loop`/`--detach` need
+`--run`, and `--extend` refuses it (exit 2). A `--run` wake writes `plan/<name>/rc` like a work run (SIGTERM → 143, the workers' groups
+signalled); `--detach` forks at once (`detached pid=N log=plan/<name>/run.log`) — wait with `bridge-wait plan <name>`.
+**Settle wakes**: the last `max(1, ceil(0.10 × cap))` wakes have no `next` in their schema; a wake past the cap
+makes no planner call and posts (or finds) the cap card, exit 3, until `bridge-plan wake <name> --extend [N]` raises
+the cap by N (10) and closes it. Exit codes: 0 applied (and its runs finished) · 1 lock, CAS or the planner failed ·
+2 usage, no such plan, or a plan whose `-p` lacks claude · 3 waiting on a human (hop, `[[ASK]]`, a card posted, the cap, `--loop` without progress) ·
+4 no or a refused ops block · 7 planner out of quota · 8 the judge denied a `next` (8 wins over 3, 3 over 0).
+`goal`, `item`, `accept` and `wake` refuse inside a bridged run (exit 3).
+
 ## 11. Implementing by itself — `bridge-work`
 
 ```bash
 bridge-work run <name> -d /repo -p claude[,cursor] --files 'src/x/*.java,src/test/x/*.java' \
-  --verify 'mvn -o -q test -Dtest=XTest' [--rounds 2] [-t 900] "<task: what, where, done-when, must-not-change>"
+  --verify 'mvn -o -q test -Dtest=XTest' [--rounds 2] [--settle] [-t 900] \
+  "<task: what, where, done-when, must-not-change>"
 bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
 ```
 
@@ -767,8 +893,23 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    -- <files>`"; a switch decided on the last round earns that one extra round (so it works with the default 2).
    `rounds.json` keeps `repeat_findings` per round, the ledger row `verify_rc_per_round`, `repeat_findings` and
    `switched`, the report header `switched implementer: round N: a→b`.
-6. **Report** — `work/<name>/report.md` + `work/<name>/rc` (cleared at start; written on every exit): READY FOR REVIEW / NOT DONE, diff stat, verify tail, the review table, the
-   implementer's note, and the commands to read / take / discard the branch. Exit 0 = ready, 1 = not done.
+5a. **Settle** (`--settle`, opt-in) — `max(1, ceil(0.10 × rounds))` of `--rounds` are kept out of the loop
+   (`--rounds 3`: 2 write rounds + 1; `--rounds 20`: 18 + 2), and a switch decided on the last write round earns no
+   round from that reserve, so the implementer runs at most `--rounds` times (the settle round goes to the switched
+   implementer). When the write rounds end and the work is not READY, the reserve runs the implementer once more on its
+   own thread (`conv:work-<name>-impl`, with the usual fallback) as a **new process in `-m plan`** — read-only from its
+   spawn, since no CLI can take tools from a running process — with the task, the diff stat and the verify tail, asking
+   for one last fenced json block `{"settlement": {"done", "remaining", "state", "next_step"}}`. Code reads the last
+   block with a `settlement` key into `work/<name>/settlement.json`; a missing or malformed block gives `{"settlement":
+   null, "raw_tail": <last 1500 chars>}`, and a further reserved round runs only then. The ledger work row gets
+   `settled` (true only when a block parsed), the report a "Settlement" section. The settle round never makes the work
+   READY: `ok` comes from the write rounds alone. A READY result skips it; `--settle` with `--rounds` < 2 is exit 2;
+   without `--settle` nothing changes.
+6. **Report** — `work/<name>/report.md` + `work/<name>/rc` (cleared at start with `settlement.json`; `rc` written on
+   every exit): READY FOR REVIEW / NOT DONE, diff stat, verify tail, the review table, the implementer's note, and
+   the commands to read / take / discard the branch. Exit 0 = ready, 1 = not done.
+   An implementer run that failed and printed a `[bridge] resume:` line (§2) puts that command under "How to take it":
+   it names the peer that actually ran, the fallback one when the role fell back.
    The reviewer ends with one line `BRIDGE_VERDICT=APPROVE` or `BRIDGE_VERDICT=REVISE`; that line, not a reading of the
    prose, decides the loop: REVISE with no must-fix row is itself a must-fix, APPROVE never cancels a must-fix row, and a
    review without the line falls back to the rows (`rounds.json` keeps `verdict`, the report says which applied).

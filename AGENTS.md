@@ -11,7 +11,8 @@ change checklist. This file is the short version.
   board registration), `ledger` (outcome ledger, playbook loader), `grill`, `evidence`, `workskills`, `protocol` (the
   message envelope of `docs/PROTOCOL.md`: export and schema check), `a2a` (the A2A transport behind `bridge-a2a`: the
   mapping of an A2A task onto a board request, the server handler, the client), `sessions` (live Claude Code sessions
-  classed against a request for `bridge-plan target`; reads only). `bin/boardlib.py` is the SQLite board
+  classed against a request for `bridge-plan target`; reads only), `judge` (the fail-closed policy judge of
+  `docs/ORCHESTRATOR.md` §5.4: dispatched write tasks and plan `next` runs). `bin/boardlib.py` is the SQLite board
   behind `bridge-board`.
 - `roles/`, `playbooks/`, `work-skills/` — markdown with a flat `key: value` frontmatter; loaded at run time, no code change
   needed to add one. `work-skills.local/` is git-ignored but loaded too, so a test that passes only because of a local
