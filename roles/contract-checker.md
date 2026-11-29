@@ -1,7 +1,6 @@
 ---
 name: contract-checker
-peer: cursor
-model: auto
+peer: copilot
 summary: compares what the spec or contract says against what the code actually does, claim by claim (SUPPORTED / CONTRADICTED / NOT-FOUND)
 fallback_peer: claude
 ---

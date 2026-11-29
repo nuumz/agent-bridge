@@ -1,7 +1,6 @@
 ---
 name: root-cause
-peer: cursor
-model: auto
+peer: copilot
 summary: works backwards from the symptom to the first wrong assumption (5-whys with evidence), separating trigger, contributing factors and root cause
 fallback_peer: claude
 ---

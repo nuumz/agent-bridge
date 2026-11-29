@@ -1,7 +1,6 @@
 ---
 name: design-critic
-peer: cursor
-model: auto
+peer: copilot
 summary: attacks the proposed fix or design from another model family — what breaks under failure, load, concurrency, or a second caller — and offers the smallest alternative
 fallback_peer: claude
 ---
