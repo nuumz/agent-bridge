@@ -39,6 +39,70 @@ def fixture(binary: str) -> str:
     return (HERE / "fixtures" / f"{binary}.jsonl").read_text(encoding="utf-8")
 
 
+def acp() -> int:
+    """`copilot --acp`: the Agent Client Protocol over stdio, in the message shapes of Copilot CLI 1.0.117 (measured
+    2026-11-29). FAKEBIN_ACP scripts each `session/prompt`: `answer` (default — a CLI warning chunk, then the answer in
+    two chunks), `permission` (asks to run FAKEBIN_ACP_COMMAND, default `touch probe.txt`, first and says what the client chose), `slow` (answers
+    only when cancelled). `session/load` replays one old turn as updates before it answers, as the real CLI does."""
+    mode = os.environ.get("FAKEBIN_ACP", "answer")
+    answer = os.environ.get("FAKEBIN_RESULT", ANSWER)
+    sid = "acp-session-1"
+    command = os.environ.get("FAKEBIN_ACP_COMMAND", "touch probe.txt")
+
+    def out(msg: dict) -> None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
+        sys.stdout.flush()
+
+    def chunk(text: str, kind: str = "agent_message_chunk") -> None:
+        out({"method": "session/update", "params": {"sessionId": sid, "update": {
+            "sessionUpdate": kind, "content": {"type": "text", "text": text}}}})
+
+    def done(rid, stop: str = "end_turn") -> None:
+        out({"id": rid, "result": {"stopReason": stop, "usage": {"inputTokens": 100, "outputTokens": 7,
+                                                               "totalTokens": 107}}})
+
+    turn = None                                        # the prompt id waiting on a permission answer or a cancel
+    for line in sys.stdin:
+        d = json.loads(line)
+        method, rid = d.get("method"), d.get("id")
+        if method == "initialize":
+            out({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+                                       "agentInfo": {"name": "Copilot", "version": "1.0.117"}}})
+        elif method == "session/new":
+            out({"id": rid, "result": {"sessionId": sid}})
+        elif method == "session/load":
+            sid = d["params"]["sessionId"]
+            chunk("an old question", "user_message_chunk")
+            chunk("AN OLD ANSWER")
+            out({"id": rid, "result": {}})
+        elif method == "session/prompt":
+            if mode == "permission":
+                turn = rid
+                out({"id": 0, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
+                    "toolCallId": "call_1", "title": command, "kind": "execute", "status": "pending",
+                    "rawInput": {"command": command}}, "options": [
+                        {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                        {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]}})
+            elif mode == "slow":
+                turn = rid
+            else:
+                chunk("Warning: Run /login again to use Connectors.")
+                chunk(answer[:10])
+                chunk(answer[10:])
+                done(rid)
+        elif method == "session/cancel":
+            if turn is not None:
+                done(turn, "cancelled")
+                turn = None
+        elif method is None and rid == 0 and turn is not None:     # the client's answer to the permission request
+            outcome = (d.get("result") or {}).get("outcome") or {}
+            chunk(f"the client chose {outcome.get('optionId') or outcome.get('outcome')}")
+            done(turn)
+            turn = None
+    return 0
+
+
 def main(binary: str) -> int:
     argv = sys.argv[1:]
     if argv == ["--version"]:
@@ -60,6 +124,8 @@ def main(binary: str) -> int:
     if log:
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
+    if binary == "copilot" and "--acp" in argv:
+        return acp()
     if os.environ.get("FAKEBIN_PARTIAL"):
         sys.stdout.write(os.environ["FAKEBIN_PARTIAL"])
         sys.stdout.flush()

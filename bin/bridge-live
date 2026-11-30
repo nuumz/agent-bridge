@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bridge-live — persistent Claude peers that talk over the board, to the caller and to each other.
 
-    bridge-live start <peer> [--room R] [--role ROLE] [-d DIR] [-m ask|plan|write] [-M model] [--add-dir D]
+    bridge-live start <peer> [--agent claude|copilot] [--ask-user] [--room R] [--role ROLE] [-d DIR] [-m ask|plan|write] [-M model] [--add-dir D]
                       [--max-turns 20] [--extend 10] [--budget USD] [--idle 3600] [--turn-timeout 600] [--fresh]
                       detach a broker that holds one `claude -p` stream-json process (resumes the peer's last session)
     bridge-live send <room> "<message>" [--to X] [-k note|question|request|decision] [--wait 600] [--until-quiet]
@@ -11,7 +11,13 @@
 
 Why: ask-agent starts a new CLI per turn, so every turn re-writes ~43 k tokens of rules into the prompt cache. One
 long-lived process answers the next message from a warm cache (measured 2026-10-05: turn 1 $0.34, turns 2–5 $0.01–0.03).
-Claude only — cursor-agent and copilot have no streaming-stdin mode and stay turn-based (`ask-agent --conv`).
+Claude by default. `--agent copilot` holds `copilot --acp` (Agent Client Protocol, bridgelib/acp.py) the same way:
+read-only (-m ask), no --budget (an ACP turn carries tokens, no price), posts as `copilot@live:<peer>`. What the CLI
+would ask permission for is refused and said in the room; with --ask-user one shell command at a time becomes a
+decision card to the user — a user:* reply to it with [[ALLOW]] runs that command once, anything else (or nobody
+within --idle) refuses it — an allowed command may itself write files. A command that names git, gh or an agent / bridge
+CLI never becomes a card: the broker refuses it itself (DENIED_RE — under ACP the CLI's deny rules only make it ask).
+cursor-agent has no such mode and stays turn-based (`ask-agent --conv`).
 
 Room: the board topic live:<room> (default room = the peer's name); the caller is its leader, each peer a member under
 its --role (so `--to @design-critic` reaches it). A peer is fed what reaches it — posts addressed to it, to its role
@@ -47,8 +53,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
 from bridgelib import ledger  # noqa: E402
+from bridgelib.acp import AcpError, AcpPeer, AcpRefused  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
-from bridgelib.core import (BOARD_PROTOCOL, HOP_VAR, PEER_TALK_RULE, ROOT, STATE, bridge_owned, detach,  # noqa: E402
+from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, ROOT, STATE, bridge_owned, detach,  # noqa: E402
                             err_summary, hop_active, peer_env, quota_block, quota_hit, quota_mark)
 from bridgelib.runner import AGREE_RE, USER_AUTHOR, kill_tree  # noqa: E402
 
@@ -71,8 +78,12 @@ def topic(room: str) -> str:
     return f"live:{room}"
 
 
-def identity(peer: str) -> str:
-    return f"claude@live:{peer}"
+LIVE_AGENTS = ("claude", "copilot")           # Claude over stream-json; Copilot over ACP (bridgelib/acp.py), ask only
+
+
+def identity(peer: str, agent: str | None = None) -> str:
+    """`<agent>@live:<peer>`; the agent is the one the peer was started as (its state), Claude when never started."""
+    return f"{agent or load_state(peer).get('agent') or 'claude'}@live:{peer}"
 
 
 def load_state(peer: str) -> dict:
@@ -101,6 +112,8 @@ def alive(pid: int | None) -> bool:
 
 def running(st: dict) -> bool:
     if st.get("status") == "starting":                  # forked, broker not up yet: no pid recorded for a few seconds
+        if st.get("pid"):                               # the broker is up and opening its peer, however long that takes
+            return alive(st["pid"])
         return time.time() - st.get("started", 0) < 30
     return st.get("status") in ("ready", "busy", "paused") and alive(st.get("pid"))
 
@@ -202,7 +215,14 @@ def start(o) -> int:
     if not Path(o.dir).is_dir():
         print(f"bridge-live: no such dir: {o.dir}", file=sys.stderr)
         return 2
-    blocked = quota_block("claude")
+    if o.agent == "claude" and o.ask_user:
+        print("bridge-live: --ask-user is for an ACP peer (--agent copilot)", file=sys.stderr)
+        return 2
+    if o.agent != "claude" and (o.mode != "ask" or o.budget is not None):
+        # an ACP peer's permission requests are all refused and its turns carry no price
+        print(f"bridge-live: a live {o.agent} peer is read-only (-m ask) and has no --budget", file=sys.stderr)
+        return 2
+    blocked = quota_block(o.agent)
     if blocked:
         print(f"[bridge] error: {blocked}", file=sys.stderr)
         return 7
@@ -210,20 +230,21 @@ def start(o) -> int:
         role_prompt(o.role)                              # fail here, not in the detached broker
     o.dir = str(Path(o.dir).resolve())
     o.room = o.room or o.peer
-    resume = None if o.fresh or prev.get("dir") not in (None, o.dir) else prev.get("session")
+    same = prev.get("dir") in (None, o.dir) and prev.get("agent", "claude") == o.agent   # a session is one agent's
+    resume = None if o.fresh or not same else prev.get("session")
     (LIVE / o.peer).mkdir(parents=True, exist_ok=True)
     conn = boardlib.connect()
     tid = boardlib.topic_id(conn, topic(o.room), USER_AUTHOR)
     boardlib.reopen_topic(conn, topic(o.room))          # closed when its last peer left; the backlog is still there
     if not any(m["role"] == "leader" for m in boardlib.members(conn, tid)):
         boardlib.member_add(conn, tid, USER_AUTHOR, "leader")       # the caller leads a live room
-    boardlib.member_add(conn, tid, identity(o.peer), role_slug(o.role))  # @<role> mentions reach this peer
+    boardlib.member_add(conn, tid, identity(o.peer, o.agent), role_slug(o.role))  # @<role> mentions reach this peer
     # taken before the fork so a `send` right after `start` is not lost. A resume in the same room also gets what the
     # room said while the peer was away (from its last answered seq); a STOP in that backlog is history, not an order.
     stop_floor = conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages WHERE topic_id=?", (tid,)).fetchone()[0]
     after = prev.get("after", stop_floor) if resume and prev.get("room", o.peer) == o.room else stop_floor
     base = prev.get("cost", 0.0) if resume else 0.0      # Claude's total_cost_usd carries on across a resume
-    save_state(o.peer, {"status": "starting", "pid": None, "room": o.room, "role": o.role or None, "dir": o.dir,
+    save_state(o.peer, {"status": "starting", "pid": None, "agent": o.agent, "room": o.room, "role": o.role or None, "dir": o.dir,
                         "mode": o.mode, "turns": 0, "cost": base, "spent": 0.0, "pending": 0, "session": resume,
                         "started": int(time.time())})
     print(f"[live] {o.peer} → room {o.room}" + (f", resuming session {resume}" if resume else ", new session")
@@ -233,17 +254,60 @@ def start(o) -> int:
 
 
 def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> int:
-    peer, room, me = o.peer, o.room, identity(o.peer)
+    family = getattr(o, "agent", "claude")
+    peer, room, me = o.peer, o.room, identity(o.peer, family)
     conn = boardlib.connect()
     tid = boardlib.topic_id(conn, topic(room), USER_AUTHOR)
-    agent = ADAPTERS["claude"]
+    agent = ADAPTERS[family]
     opts = argparse.Namespace(mode=o.mode, model=o.model, add_dir=o.add_dir, deny=[], board=False, worktree=None,
-                              discard_ok=bridge_owned(o.dir))
-    base_argv = [agent.resolve(), *agent._base(opts), "--input-format", "stream-json"]
+                              dir=o.dir, discard_ok=bridge_owned(o.dir))
+    acp = family != "claude"
+    ask_user = acp and getattr(o, "ask_user", False)      # a permission becomes a card the user answers
+    if acp:
+        # the one-shot argv minus its output format; a read-only run has no shell deny for what discards work, and
+        # under ACP the CLI asks instead of refusing — every request is refused (AcpPeer ask=False), and with
+        # --ask-user what must never run is refused by DENIED_RE below (the deny flags only make the CLI ask)
+        flags = [a for a in agent._base(opts) if a not in ("--output-format", "json")]
+        base_argv = [agent.resolve(), "--acp", *flags,
+                     *(f"--deny-tool=shell({c}{s})" for c in GIT_DISCARD for s in ("", ":*"))]
+    else:
+        base_argv = [agent.resolve(), *agent._base(opts), "--input-format", "stream-json"]
     peer_log, err = LIVE / peer / "peer.jsonl", LIVE / peer / "peer.err"
     session = {"id": resume}                  # learnt from the stream (init event), so a respawn can --resume it
+    link: dict = {"acp": None}                # the ACP client of the process in use
+
+    def spawn_acp() -> tuple[subprocess.Popen, queue.Queue]:
+        """An ACP peer with its session open: the stored one loaded, else a new one. A start that fails leaves a dead
+        process whose queue says so (None), read by the loop like any peer that exited."""
+        for sid in ([session["id"], None] if session["id"] else [None]):
+            q: queue.Queue = queue.Queue()
+            if link["acp"]:
+                link["acp"].close()
+            a = link["acp"] = AcpPeer(base_argv, o.dir, peer_env(), peer_log, err, q, ask=ask_user)
+            try:
+                session["id"] = a.start(sid)
+                break
+            except AcpError as exc:
+                print(f"[live] {peer}: {exc}", file=sys.stderr)
+                kill_tree(a.proc)
+                # only a session the peer refused to load is replaced by a new one (and the intro again); a peer
+                # that did not start, or a load that only ran out of time, ends the start with its context kept
+                if not (sid and isinstance(exc, AcpRefused) and str(exc).startswith("session/load")):
+                    break
+                session["id"] = None
+        boardlib.worker_register(conn, a.pid, me, family, None, str(peer_log))
+        return a.proc, q
+
+    def feed(text: str) -> None:
+        if acp:
+            link["acp"].prompt(text)
+        else:
+            proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+            proc.stdin.flush()
 
     def spawn() -> tuple[subprocess.Popen, queue.Queue]:
+        if acp:
+            return spawn_acp()
         p = subprocess.Popen(base_argv + (["--resume", session["id"]] if session["id"] else []), cwd=o.dir,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(err, "a"), text=True, bufsize=1,
                              env=peer_env(), process_group=0)
@@ -273,7 +337,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         raise SystemExit(143)
 
     signal.signal(signal.SIGTERM, on_term)
+    save_state(peer, {**load_state(peer), "pid": os.getpid()})    # `running()` follows this broker while it starts
     proc, results = spawn()
+    if acp and resume and session["id"] != resume:
+        resume = None                         # the session could not be loaded: this start is a new one
     st = {**load_state(peer), "status": "ready", "pid": os.getpid(), "peer_pid": proc.pid, "after": after}
     save_state(peer, st)
     boardlib.post(conn, tid, me, f"{peer} joined (role {o.role or '-'}, dir {o.dir}, mode {o.mode}, "
@@ -295,6 +362,27 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
             boardlib.post(conn, tid, me, why, "done", reply_to=card)
             card = None
 
+    perm: dict | None = None                      # the open permission card: its seq, the request's id, since when
+
+    def close_perm(why: str, allow: bool = False, reply_to: int | None = None) -> None:
+        """Answer the open permission (refused unless the user allowed it), say what happened, and give the turn back
+        the time it spent waiting."""
+        nonlocal perm
+        if perm is None:
+            return
+        try:
+            ok = link["acp"].answer_permission(perm["id"], allow) and allow
+        except (OSError, ValueError):             # the peer is gone: nothing ran, the card is still closed below
+            ok = False
+        if reply_to is None:                      # nobody answered the card: this closes it
+            boardlib.post(conn, tid, me, f"refused `{perm['command']}` — {why}", "done", reply_to=perm["card"])
+        else:
+            boardlib.post(conn, tid, me, f"{'allowed once' if ok else 'refused'}: `{perm['command']}` — {why}",
+                          "system", reply_to=reply_to)
+        if turn:
+            turn["t0"] += time.time() - perm["t0"]
+        perm = None
+
     saved, timed_out = (0, "ready"), False
     try:
         while not reason:
@@ -305,6 +393,26 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 roles = boardlib.my_roles(conn, tid, me)
                 for r in boardlib.reaching(conn, tid, me, after, top, roles):
                     user = r["author"].startswith("user:")
+                    # the user's word on this peer's permission card: [[ALLOW]] runs that one command once, anything
+                    # else refuses it; never a turn, and only as a reply to the card
+                    if user and perm is not None and r.get("reply_to") == perm["card"] \
+                            and r["kind"] in ("answer", "done", "blocked", "decision"):
+                        stop = "[[STOP]]" in r["body"]
+                        allow = "[[ALLOW]]" in r["body"] and "[[DENY]]" not in r["body"] and not stop \
+                            and r["seq"] > stop_floor
+                        close_perm(f"by {r['author']}", allow, reply_to=r["seq"])
+                        if stop and r["seq"] > stop_floor:   # a STOP on the card refuses it and stops the peer
+                            reason, stop_seq = f"stopped by {r['author']}", r["seq"]
+                        continue
+                    # a late word on a permission card of this peer that is closed (also one from an earlier start):
+                    # allows nothing and is no turn either — a STOP is still a STOP
+                    elif user and r.get("reply_to") \
+                            and r["kind"] in ("answer", "done", "blocked", "decision") and conn.execute(
+                                "SELECT 1 FROM messages WHERE topic_id=? AND seq=? AND kind='request' AND author=? "
+                                "AND body LIKE ?", (tid, r["reply_to"], me, "%[[ALLOW]]%")).fetchone():
+                        if "[[STOP]]" in r["body"] and r["seq"] > stop_floor:
+                            reason, stop_seq = f"stopped by {r['author']}", r["seq"]
+                        continue
                     # the board's way to answer a card: a user reply of a kind that closes it (boardlib OPEN_REQUEST)
                     on_card = user and card is not None and r.get("reply_to") == card \
                         and r["kind"] in ("answer", "done", "blocked", "decision")   # = OPEN_REQUEST's closers
@@ -314,8 +422,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                     # reaches all); a post addressed to this peer is still its own
                     if user and r.get("reply_to") and r["reply_to"] != card and r.get("to") != me and conn.execute(
                             "SELECT 1 FROM messages WHERE topic_id=? AND seq=? AND kind='request' AND author!=? "
-                            "AND author LIKE 'claude@live:%' AND addressee LIKE 'user:%' AND body LIKE ?",
-                            (tid, r["reply_to"], me, "%[[EXTEND]]%")).fetchone():
+                            "AND author LIKE '%@live:%' AND addressee LIKE 'user:%' AND (body LIKE ? OR body LIKE ?)",
+                            (tid, r["reply_to"], me, "%[[EXTEND]]%", "%[[ALLOW]]%")).fetchone():
                         continue
                     if ruling and "[[STOP]]" in r["body"]:
                         if r["seq"] > stop_floor:         # a backlog STOP is the one that ended an earlier start
@@ -355,10 +463,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                         batch[0]["author"].startswith("user:")
                     text = batch[0]["body"] if plain else "\n\n".join(label(m) for m in batch)
                     if first:
-                        text = agent.preamble(opts) + intro(peer, room, o.role) + text
+                        text = agent.preamble(opts) + intro(peer, room, o.role) + (ASK_USER_NOTE if ask_user else "") \
+                            + text
                         first = False
-                    proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
-                    proc.stdin.flush()
+                    feed(text)
                     retry = batch[0].get("retry_of") if len(batch) == 1 else None
                     turn = ({**retry, "t0": time.time(), "body": text, "retried": True} if retry else
                             {"seq": reply_target(batch), "t0": time.time(), "body": text, "to": answer_to(batch),
@@ -375,7 +483,34 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 ev = False
             if ev is None:
                 reason = f"peer exited rc={proc.poll()}: {err_summary(err, 'no stderr')}"
-            elif ev and turn:
+            elif ev and ev.get("type") == "permission":
+                what = ev.get("command") or ev.get("title")
+                # asked only about a shell command shown whole, one at a time, while its turn runs; the rest is refused
+                # and said once, to no one's turn
+                why = (f"a live {family} peer is read-only" if not ask_user else
+                       "only a shell command is asked about" if ev.get("kind") != "execute" or not ev.get("command") else
+                       "too long to show whole" if not ev.get("whole") else
+                       "a peer is never allowed a git, gh, agent or bridge command"
+                       if DENIED_RE.search(what) else
+                       # a card cell is one line without pipes or backticks: what it would show is not what would run
+                       "it cannot be shown exactly on a card (a pipe, a backtick or more than one line)"
+                       if boardlib.cell(what) != what or "`" in what or not what.isprintable() else
+                       "another permission is waiting for the user" if perm is not None else
+                       "" if turn and not ev.get("answered") else "its turn is over")
+                if why:
+                    if ev.get("id") is not None:
+                        try:
+                            link["acp"].answer_permission(ev["id"], False)
+                        except (OSError, ValueError):     # the peer is gone: the loop hears it next
+                            pass
+                    boardlib.post(conn, tid, me, f"{peer} asked to run `{what}` — refused: {why}", "system")
+                else:
+                    perm = {"id": ev["id"], "command": what, "t0": time.time(),
+                            "card": boardlib.post(conn, tid, me, permission_card(peer, what, o), "request",
+                                                  to=USER_AUTHOR)}
+                    print(f"[live] {peer}: permission card seq {perm['card']}")
+            elif ev and turn and ev.get("type") == "result":
+                close_perm("its turn ended")
                 st["after"], timed_out = turn["last"], False  # fed up to here; later ones are still queued
                 total = record_turn(peer, room, st, ev, turn, total, base, peer_log)
                 answer = ev.get("result") or "(the peer returned no text)"
@@ -393,10 +528,12 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                       f"${total - base:.3f} this start{' [[AGREE]]' if agreed else ''}")
                 quota = quota_hit(answer) if ev.get("is_error") else None
                 if quota:
-                    quota_mark("claude", quota)
+                    quota_mark(family, quota)
                     reason = f"out of quota — {quota}"
                 turn, idle_since = None, time.time()
-            elif turn and time.time() - turn["t0"] > o.turn_timeout:
+            elif perm is not None and time.time() - perm["t0"] > o.idle:
+                close_perm(f"nobody answered within {o.idle}s")
+            elif turn and perm is None and time.time() - turn["t0"] > o.turn_timeout:
                 n = st["turns"] + 1
                 if timed_out:                         # the resumed peer hit the same wall again: stop, do not loop
                     reason = f"turn {n} ran past --turn-timeout {o.turn_timeout}s twice in a row"
@@ -413,7 +550,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                               reply_to=turn["last"])
                 boardlib.worker_unregister(conn, proc.pid)
                 proc, results = spawn()
-                first = not session["id"]             # no session yet = the intro never reached a transcript
+                if acp and session["id"] != st["session"]:
+                    first = True                      # a new session: the intro never reached it
+                else:
+                    first = not session["id"]         # no session yet = the intro never reached a transcript
                 st.update(status="ready", peer_pid=proc.pid)
                 turn, idle_since = None, time.time()
                 print(f"[live] {peer}: turn {n} abandoned (timeout), peer respawned pid={proc.pid}")
@@ -425,9 +565,15 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         reason = reason or "stopped (SIGTERM)"
     finally:
         try:
+            close_perm(f"{peer} left")            # while the peer can still be told no
+        except Exception:  # noqa: BLE001 — leaving must finish even if the board refuses
+            pass
+        try:
             proc.stdin.close()
         except OSError:
             pass
+        if link["acp"]:
+            link["acp"].close()
         try:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
@@ -446,7 +592,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         # posted before the state says stopped, so a `send` that sees the room empty has already seen this line —
         # and it replies to the STOP this peer obeyed, so `send "[[STOP]]"` counts it as answered
         try:
-            boardlib.post(conn, tid, me, f"{peer} left: {st['reason']} — {st['turns']} turns, ${total - base:.2f}",
+            spent = "" if acp else f", ${total - base:.2f}"       # an ACP turn carries no price
+            boardlib.post(conn, tid, me, f"{peer} left: {st['reason']} — {st['turns']} turns{spent}",
                           "system", reply_to=stop_seq)
         except Exception:  # noqa: BLE001 — leaving must finish even if the board refuses
             pass
@@ -456,6 +603,29 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         print(f"[live] {peer}: stopped — {st['reason']}")
         close_room_if_empty(conn, room)
     return 0
+
+
+ASK_USER_NOTE = ("(One exception to the read-only rule above, in this live room only: when the task needs a shell command "
+                 "that is not read-only, call it anyway — the user is shown that exact command as a card and it runs "
+                 "once if they allow it. Ask for one command at a time, wait for the result, and treat a refusal as "
+                 "final: do not retry it or reach the same effect another way. File-write tools and any command that "
+                 "names git, gh, another agent's CLI or a bridge command are refused before the user sees them.)\n\n")
+
+
+# Measured on the real CLI (copilot 1.0.117, 2026-11-30): under --acp a --deny-tool rule refuses nothing — the CLI asks
+# instead, and allow_once then runs `git commit …`, plain or inside `sh -c '…'`. So what a peer must never run is
+# refused here, before a card exists. A list of verbs cannot hold (merge, revert, pull, commit-tree, `gh pr create`
+# all write history too), and a read-only git command is never asked about in the first place — so any command that
+# names git or gh, an agent CLI or a bridge command (a second hop) is refused, wrappers included. A spelling that
+# hides the word is left to the card the user reads. It fails closed on a path too (`touch .git/x`, `~/.claude/x`).
+DENIED_RE = re.compile(r"(?<![\w-])(?:git(?:-[\w-]+)?|gh|claude(?:-code)?|copilot|cursor-agent|codex|ask-[\w-]+"
+                       r"|bridge-[\w-]+)(?![\w-])")
+
+
+def permission_card(peer: str, command: str, o) -> str:
+    """The decision card for one shell command a live ACP peer asked to run: this once, or not."""
+    return boardlib.card("decision", [(f"{peer} asks to run: `{command}`", "[[ALLOW]] = run it this once / [[DENY]]",
+                                       "[[DENY]]", f"refused after {o.idle}s")])
 
 
 def extend_card(peer: str, o, turns: int) -> str:
@@ -470,6 +640,8 @@ def record_turn(peer: str, room: str, st: dict, ev: dict, turn: dict, total: flo
     """One ledger row per turn; total_cost_usd is cumulative for the session (a resume carries it on), so the turn's own
     cost is the difference from the previous total."""
     usage = ev.get("usage") or {}
+    family = st.get("agent") or "claude"
+    priced = family == "claude"               # an ACP result carries tokens, never a price: its cost is unknown
     now_total = ev.get("total_cost_usd") or total
     cost = now_total - total if now_total >= total else now_total
     st.update(turns=st["turns"] + 1, cost=now_total, spent=round(now_total - base, 6),
@@ -477,10 +649,11 @@ def record_turn(peer: str, room: str, st: dict, ev: dict, turn: dict, total: flo
     save_state(peer, st)
     ranked = ledger.classify(turn["body"])
     try:
-        ledger.record({"type": "run", "peer": "claude", "mode": "live", "kind": ranked[0][0] if ranked else "other",
+        ledger.record({"type": "run", "peer": family, "mode": "live", "kind": ranked[0][0] if ranked else "other",
                        "panel": None, "conv": topic(room), "role": st.get("role"),
                        "rc": 1 if ev.get("is_error") else 0, "duration_s": round(time.time() - turn["t0"]),
-                       "session": st["session"], "cost_session": now_total, "cost": round(cost, 6),
+                       "session": st["session"], "cost_session": now_total if priced else None,
+                       "cost": round(cost, 6) if priced else None,
                        "tokens_out": usage.get("output_tokens"), "turns": ev.get("num_turns"),
                        "cache_write": usage.get("cache_creation_input_tokens"), "log": str(peer_log)})
     except Exception:  # noqa: BLE001 — the ledger must never break a live session
@@ -491,7 +664,8 @@ def record_turn(peer: str, room: str, st: dict, ev: dict, turn: dict, total: flo
 def record_abandoned(room: str, st: dict, turn: dict, peer_log: Path) -> None:
     """A turn killed at --turn-timeout: no result, so its cost is unknown (null) — the row keeps the count honest."""
     try:
-        ledger.record({"type": "run", "peer": "claude", "mode": "live", "kind": "other", "panel": None,
+        ledger.record({"type": "run", "peer": st.get("agent") or "claude", "mode": "live", "kind": "other",
+                       "panel": None,
                        "conv": topic(room), "role": st.get("role"), "rc": 143,
                        "duration_s": round(time.time() - turn["t0"]), "session": st.get("session"), "cost_session": None,
                        "cost": None, "tokens_out": None, "turns": None, "cache_write": None, "log": str(peer_log)})
@@ -608,6 +782,11 @@ def main() -> int:
     s = sub.add_parser("start")
     s.add_argument("peer")
     s.add_argument("--room", help="board topic live:<room> shared with other peers (default: the peer's name)")
+    s.add_argument("--agent", default="claude", choices=LIVE_AGENTS,
+                   help="who the peer is: claude (stream-json) or copilot (ACP; read-only, every permission refused)")
+    s.add_argument("--ask-user", action="store_true",
+                   help="copilot only: a shell command it needs approval for becomes a card the user answers "
+                        "([[ALLOW]] = that command once); default: every permission is refused")
     s.add_argument("--role", help="persona from ~/.agent-bridge/roles/<role>.md, given on the first turn")
     s.add_argument("-d", "--dir", default=os.getcwd())
     s.add_argument("-m", "--mode", default="ask", choices=["ask", "plan", "write"])
@@ -623,7 +802,7 @@ def main() -> int:
     m = sub.add_parser("send")
     m.add_argument("room")
     m.add_argument("message")
-    m.add_argument("--to", help="one peer (claude@live:<peer>), @<role>, or * (default: everyone in the room)")
+    m.add_argument("--to", help="one peer (<agent>@live:<peer>), @<role>, or * (default: everyone in the room)")
     m.add_argument("-k", "--kind", default="note", choices=["note", "question", "request", "decision"],
                    help="request needs `shape:` as its first line; decision steers (user only)")
     m.add_argument("--wait", type=int, default=600, help="seconds to wait (exit 124 when the room is still talking)")
