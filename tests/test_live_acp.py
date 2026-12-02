@@ -43,7 +43,12 @@ class LiveCopilot(Board):
             super().tearDown()
 
     def broker(
-        self, mode: str = "answer", ask_user: bool = False, idle: int = 3, **env
+        self,
+        mode: str = "answer",
+        ask_user: bool = False,
+        idle: int = 3,
+        turn_timeout: int = 30,
+        **env,
     ):
         live = _load("bridge-live")
         self.argv_log = self.home / "argv.jsonl"
@@ -78,7 +83,7 @@ class LiveCopilot(Board):
             budget=None,
             ask_user=ask_user,
             idle=idle,
-            turn_timeout=30,
+            turn_timeout=turn_timeout,
             extend=10,
         )
         live.save_state(
@@ -350,6 +355,155 @@ class LiveCopilot(Board):
         self.assertEqual(
             [r for r in self.answers(tid) if r["author"] != USER], []
         )  # the word was no turn
+
+    def invocations(self) -> list[dict]:
+        return [json.loads(line) for line in self.argv_log.read_text().splitlines()]
+
+    def gone(self, pid: int) -> bool:
+        end = time.time() + 5  # an orphan is reaped by init a moment after it dies
+        while time.time() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def ledger_rows(self) -> list[dict]:
+        return [json.loads(line) for line in ledger.LEDGER.read_text().splitlines()]
+
+    def test_leaving_ends_a_child_that_outlived_the_peer(self):
+        # FAKEBIN_SLEEP: the stub leaves a child deaf to SIGTERM in its group; the stub itself exits on stdin EOF
+        _, tid, done = self.broker(FAKEBIN_SLEEP="1")
+        boardlib.post(self.conn, tid, USER, "hi")
+        self.wait_for(lambda: self.answers(tid), "the answer")
+        self.assertTrue(done.wait(20))
+        self.assertTrue(self.gone(self.invocations()[0]["child_pid"]))
+
+    def test_a_peer_that_ignores_its_cancel_is_ended_with_its_group_and_restarted(self):
+        live, tid, _ = self.broker("deaf", turn_timeout=1, idle=20, FAKEBIN_SLEEP="1")
+        p = mock.patch.object(live, "CANCEL_WAIT", 1)
+        p.start()
+        self.started.append(p)
+        seq = boardlib.post(self.conn, tid, USER, "think hard")
+        said = self.wait_for(
+            lambda: [r for r in self.rows(tid) if "abandoned" in r["body"]],
+            "the abandoned turn",
+        )[0]
+        self.assertEqual(said["reply_to"], seq)
+        self.assertIn("restarted on its session", said["body"])
+        self.assertTrue(self.gone(self.invocations()[0]["child_pid"]))
+        self.wait_for(lambda: len(self.invocations()) == 2, "the respawned peer")
+
+    def test_a_cancel_the_peer_answers_keeps_its_process_and_counts_the_turn(self):
+        live, tid, _ = self.broker("slow", turn_timeout=1, idle=20)
+        boardlib.post(self.conn, tid, USER, "think hard")
+        said = self.wait_for(
+            lambda: [r for r in self.rows(tid) if "abandoned" in r["body"]],
+            "the abandoned turn",
+        )[0]
+        self.assertIn("cancelled it and keeps its session", said["body"])
+        self.assertEqual(self.answers(tid), [])  # the cancelled result closes nothing
+        self.assertEqual(len(self.invocations()), 1)  # no respawn
+        self.assertEqual(live.load_state("p")["turns"], 1)
+        self.assertEqual([r["rc"] for r in self.ledger_rows()], [143])
+
+    def test_a_second_timeout_in_a_row_is_cancelled_counted_and_recorded_before_it_stops(
+        self,
+    ):
+        live, tid, done = self.broker("slow", turn_timeout=1, idle=20)
+        boardlib.post(self.conn, tid, USER, "think hard")
+        self.wait_for(
+            lambda: [r for r in self.rows(tid) if "abandoned" in r["body"]],
+            "the first abandoned turn",
+        )
+        boardlib.post(self.conn, tid, USER, "think again")
+        self.assertTrue(done.wait(30))
+        self.assertIn("twice in a row", self.rows(tid)[-1]["body"])
+        self.assertEqual(live.load_state("p")["turns"], 2)
+        self.assertEqual([r["rc"] for r in self.ledger_rows()], [143, 143])
+        log = (self.home / "live" / "p" / "peer.jsonl").read_text()
+        self.assertEqual(
+            log.count('"stopReason": "cancelled"'), 2
+        )  # the peer answered both cancels
+
+    def test_an_errored_turn_is_a_failure_with_its_partial_text_never_an_answer(self):
+        _, tid, done = self.broker(
+            FAKEBIN_RESULT="half an answer [[DONE]]",
+            FAKEBIN_ACP_ERROR="model overloaded",
+        )
+        seq = boardlib.post(self.conn, tid, USER, "go")
+        failed = self.wait_for(
+            lambda: [r for r in self.rows(tid) if "failed" in r["body"]], "the failure"
+        )[0]
+        self.assertEqual((failed["kind"], failed["reply_to"]), ("system", seq))
+        self.assertIn("model overloaded", failed["body"])
+        self.assertIn("incomplete", failed["body"])
+        self.assertIn("half an answer", failed["body"])
+        self.assertTrue(done.wait(20))
+        self.assertEqual(self.answers(tid), [])
+        self.assertIn("not finished", self.rows(tid)[-1]["body"])
+
+    def test_quota_is_read_in_the_error_too(self):
+        live, tid, done = self.broker(
+            FAKEBIN_RESULT="partial", FAKEBIN_ACP_ERROR="You have hit your usage limit"
+        )
+        mark = mock.patch.object(
+            live, "quota_mark"
+        )  # the real one writes the user's state dir
+        marked = mark.start()
+        self.started.append(mark)
+        boardlib.post(self.conn, tid, USER, "go")
+        self.assertTrue(done.wait(20))
+        marked.assert_called_once()
+        self.assertIn("out of quota", self.rows(tid)[-1]["body"])
+
+    def test_a_turn_cut_short_says_so_and_never_counts_as_done(self):
+        _, tid, done = self.broker(
+            FAKEBIN_RESULT="the whole fix [[AGREE]] [[DONE]]",
+            FAKEBIN_ACP_STOP="max_tokens",
+        )
+        boardlib.post(self.conn, tid, USER, "go")
+        got = self.wait_for(lambda: self.answers(tid), "the answer")[0]
+        self.assertIn("stopped early: max_tokens", got["body"])
+        # no marker left for another live peer to count: an already-agreed broker drops an [[AGREE]] answer as echo
+        self.assertNotRegex(got["body"], r"\[\[(AGREE|DONE)\]\]")
+        self.assertIn("the whole fix [AGREE] [DONE]", got["body"])
+        self.assertTrue(done.wait(20))
+        self.assertIn("not finished", self.rows(tid)[-1]["body"])
+
+    def test_a_raw_input_that_is_no_object_is_refused_and_the_peer_carries_on(self):
+        _, tid, _ = self.broker(
+            "permission", ask_user=True, idle=20, FAKEBIN_ACP_RAW="text"
+        )
+        boardlib.post(self.conn, tid, USER, "run it")
+        got = self.wait_for(lambda: self.answers(tid), "the answer")[0]
+        self.assertEqual(got["body"], "the client chose reject_once")
+        self.assertEqual(self.cards(), [])
+        said = [
+            r["body"]
+            for r in self.rows(tid)
+            if r["kind"] == "system" and "refused" in r["body"]
+        ]
+        self.assertIn("only a shell command is asked about", said[0])
+
+    def test_a_shape_the_reader_cannot_read_leaves_as_a_protocol_error(self):
+        _, tid, done = self.broker("garbled", idle=20)
+        boardlib.post(self.conn, tid, USER, "go")
+        self.assertTrue(done.wait(20))
+        left = self.rows(tid)[-1]["body"]
+        self.assertIn("protocol error", left)
+        self.assertNotIn("peer exited", left)
+        self.assertEqual(
+            [r["rc"] for r in self.ledger_rows()], [143]
+        )  # the turn in flight, recorded once
+
+    def test_a_peer_that_exits_mid_turn_records_the_turn_once(self):
+        _, tid, done = self.broker("exit", idle=20)
+        boardlib.post(self.conn, tid, USER, "go")
+        self.assertTrue(done.wait(20))
+        self.assertIn("peer exited rc=3", self.rows(tid)[-1]["body"])
+        self.assertEqual([r["rc"] for r in self.ledger_rows()], [143])
 
     def test_start_refuses_what_an_acp_peer_cannot_be(self):
         live = _load("bridge-live")

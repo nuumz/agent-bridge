@@ -43,11 +43,23 @@ def acp() -> int:
     """`copilot --acp`: the Agent Client Protocol over stdio, in the message shapes of Copilot CLI 1.0.117 (measured
     2026-11-29). FAKEBIN_ACP scripts each `session/prompt`: `answer` (default — a CLI warning chunk, then the answer in
     two chunks), `permission` (asks to run FAKEBIN_ACP_COMMAND, default `touch probe.txt`, first and says what the client chose), `slow` (answers
-    only when cancelled). `session/load` replays one old turn as updates before it answers, as the real CLI does."""
+    only when cancelled), `deaf` (never answers, not even a cancel), `cancel-asks` (answers only when cancelled, and
+    asks a permission first then — what a cancel overtakes), `garbled` (a session/update whose params is a list),
+    `exit` (exits with rc 3 mid-turn).
+    In `answer` mode FAKEBIN_ACP_STOP is the stop reason (default end_turn) and FAKEBIN_ACP_ERROR, when set, answers
+    the prompt with a JSON-RPC error of that message after the chunks. FAKEBIN_ACP_RAW=text sends a permission's
+    rawInput as the bare command string, FAKEBIN_ACP_OPTIONS=bare its options without an optionId. `session/load` replays one old turn as updates before it answers, as the
+    real CLI does."""
     mode = os.environ.get("FAKEBIN_ACP", "answer")
     answer = os.environ.get("FAKEBIN_RESULT", ANSWER)
     sid = "acp-session-1"
     command = os.environ.get("FAKEBIN_ACP_COMMAND", "touch probe.txt")
+    raw = command if os.environ.get("FAKEBIN_ACP_RAW") == "text" else {"command": command}
+    options = [{"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
+               {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+               {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]
+    if os.environ.get("FAKEBIN_ACP_OPTIONS") == "bare":
+        options = [{k: v for k, v in o.items() if k != "optionId"} for o in options]
 
     def out(msg: dict) -> None:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
@@ -61,7 +73,13 @@ def acp() -> int:
         out({"id": rid, "result": {"stopReason": stop, "usage": {"inputTokens": 100, "outputTokens": 7,
                                                                "totalTokens": 107}}})
 
+    def ask() -> None:
+        out({"id": 0, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
+            "toolCallId": "call_1", "title": command, "kind": "execute", "status": "pending",
+            "rawInput": raw}, "options": options}})
+
     turn = None                                        # the prompt id waiting on a permission answer or a cancel
+    stop = "end_turn"                                  # how the turn ends once the permission is answered
     for line in sys.stdin:
         d = json.loads(line)
         method, rid = d.get("method"), d.get("id")
@@ -77,28 +95,33 @@ def acp() -> int:
             out({"id": rid, "result": {}})
         elif method == "session/prompt":
             if mode == "permission":
+                turn, stop = rid, "end_turn"
+                ask()
+            elif mode in ("slow", "deaf", "cancel-asks"):
                 turn = rid
-                out({"id": 0, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
-                    "toolCallId": "call_1", "title": command, "kind": "execute", "status": "pending",
-                    "rawInput": {"command": command}}, "options": [
-                        {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
-                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
-                        {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]}})
-            elif mode == "slow":
-                turn = rid
+            elif mode == "garbled":
+                out({"method": "session/update", "params": ["not", "an", "object"]})
+            elif mode == "exit":
+                return 3
             else:
                 chunk("Warning: Run /login again to use Connectors.")
                 chunk(answer[:10])
                 chunk(answer[10:])
-                done(rid)
+                if os.environ.get("FAKEBIN_ACP_ERROR"):
+                    out({"id": rid, "error": {"code": -32603, "message": os.environ["FAKEBIN_ACP_ERROR"]}})
+                else:
+                    done(rid, os.environ.get("FAKEBIN_ACP_STOP", "end_turn"))
         elif method == "session/cancel":
-            if turn is not None:
+            if turn is not None and mode == "cancel-asks":
+                stop = "cancelled"                     # ends once the client answers what the cancel overtook
+                ask()
+            elif turn is not None and mode != "deaf":
                 done(turn, "cancelled")
                 turn = None
         elif method is None and rid == 0 and turn is not None:     # the client's answer to the permission request
             outcome = (d.get("result") or {}).get("outcome") or {}
             chunk(f"the client chose {outcome.get('optionId') or outcome.get('outcome')}")
-            done(turn)
+            done(turn, stop)
             turn = None
     return 0
 

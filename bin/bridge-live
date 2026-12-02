@@ -56,10 +56,13 @@ from bridgelib import ledger  # noqa: E402
 from bridgelib.acp import AcpError, AcpPeer, AcpRefused  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, ROOT, STATE, bridge_owned, detach,  # noqa: E402
-                            err_summary, hop_active, peer_env, quota_block, quota_hit, quota_mark)
-from bridgelib.runner import AGREE_RE, USER_AUTHOR, kill_tree  # noqa: E402
+                            end_group, err_summary, hop_active, peer_env, quota_block, quota_hit, quota_mark)
+from bridgelib.runner import AGREE_RE, USER_AUTHOR  # noqa: E402
 
 LIVE = STATE / "live"
+# how long an ACP peer is given to answer its cancelled prompt at --turn-timeout before its process group is ended;
+# fixed from the cancel, so a peer that keeps streaming updates does not extend it
+CANCEL_WAIT = 20
 ROLES = ROOT / "roles"
 FED_KINDS = ("note", "question", "decision", "answer", "request", "handoff", "done", "blocked")
 EXTEND_RE = re.compile(r"\[\[EXTEND(?:\s+turns=(\d+))?\]\]")
@@ -289,7 +292,7 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 break
             except AcpError as exc:
                 print(f"[live] {peer}: {exc}", file=sys.stderr)
-                kill_tree(a.proc)
+                end_group(a.proc, 10)
                 # only a session the peer refused to load is replaced by a new one (and the intro again); a peer
                 # that did not start, or a load that only ran out of time, ends the start with its context kept
                 if not (sid and isinstance(exc, AcpRefused) and str(exc).startswith("session/load")):
@@ -332,6 +335,25 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
 
         threading.Thread(target=pump, daemon=True).start()
         return p, q
+
+    def cancel_turn() -> bool:
+        """Cancel an ACP peer's prompt in flight; True when that prompt's own answer arrives within CANCEL_WAIT. A
+        permission asked meanwhile is answered cancelled by the client and dropped here: its turn is over."""
+        try:
+            link["acp"].cancel()
+        except (OSError, ValueError):             # the peer is gone: nothing will answer
+            return False
+        deadline = time.time() + CANCEL_WAIT
+        while (left := deadline - time.time()) > 0:
+            try:
+                ev = results.get(timeout=left)
+            except queue.Empty:
+                break
+            if ev is None or ev.get("type") == "protocol_error":
+                return False
+            if ev.get("type") == "result":        # one prompt in flight at a time: this is the cancelled one
+                return True
+        return False
 
     def on_term(_signum, _frame) -> None:     # `bridge-live stop`: run the finally block, never orphan the peer
         raise SystemExit(143)
@@ -481,8 +503,11 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 ev = results.get(timeout=1)
             except queue.Empty:
                 ev = False
-            if ev is None:
-                reason = f"peer exited rc={proc.poll()}: {err_summary(err, 'no stderr')}"
+            if ev is None or ev and ev.get("type") == "protocol_error":
+                reason = (f"protocol error: {ev['error']}" if ev else
+                          f"peer exited rc={proc.poll()}: {err_summary(err, 'no stderr')}")
+                if acp and turn:                      # the turn in flight will never have a result: count it
+                    record_abandoned(room, st, turn, peer_log)
             elif ev and ev.get("type") == "permission":
                 what = ev.get("command") or ev.get("title")
                 # asked only about a shell command shown whole, one at a time, while its turn runs; the rest is refused
@@ -514,19 +539,33 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 st["after"], timed_out = turn["last"], False  # fed up to here; later ones are still queued
                 total = record_turn(peer, room, st, ev, turn, total, base, peer_log)
                 answer = ev.get("result") or "(the peer returned no text)"
-                agreed, work_done = bool(AGREE_RE.search(answer)), bool(DONE_RE.search(answer))
-                try:
-                    boardlib.post(conn, tid, me, answer, "answer", reply_to=turn["seq"], to=turn.get("to"))
-                except boardlib.BoardError as exc:     # the board refused the reply (wrong shape): one retry, then keep
-                    if not turn.get("retried"):         # the text as a note so nothing the peer wrote is lost
-                        pending.insert(0, retry_item(turn, me, str(exc)))
-                        print(f"[live] {peer}: reply refused — {exc}; asking once more", file=sys.stderr)
-                    else:
-                        boardlib.post(conn, tid, me, f"(refused as an answer: {exc})\n\n{answer}", "note",
-                                      to=turn.get("to"))
+                # ACP only (a Claude result carries neither): the JSON-RPC error the prompt was answered with, and why
+                # the turn stopped — a text cut short by max_tokens, a refusal or a cancel is not a finished answer
+                failed, stop = (ev.get("error"), ev.get("stop")) if acp else (None, None)
+                cut = acp and stop != "end_turn"
+                if failed:                            # a failure, never an answer that closes the request
+                    agreed, work_done = False, False
+                    boardlib.post(conn, tid, me, f"turn {st['turns']} failed: {failed}" + (
+                        f"\n\nincomplete — what it wrote before the error:\n\n{ev['result']}" if ev.get("result")
+                        else ""), "system", reply_to=turn["seq"])
+                else:
+                    if cut:                           # [[AGREE]] → [AGREE]: no peer reading the post may count it
+                        answer = AGREE_RE.sub(r"[\1]", answer) + (
+                            f"\n\n(the turn stopped early: {stop or 'no stop reason'} — this answer is incomplete)")
+                    agreed = not cut and bool(AGREE_RE.search(answer))
+                    work_done = not cut and bool(DONE_RE.search(answer))
+                    try:
+                        boardlib.post(conn, tid, me, answer, "answer", reply_to=turn["seq"], to=turn.get("to"))
+                    except boardlib.BoardError as exc:  # the board refused the reply (wrong shape): one retry, then
+                        if not turn.get("retried"):      # keep the text as a note so nothing the peer wrote is lost
+                            pending.insert(0, retry_item(turn, me, str(exc)))
+                            print(f"[live] {peer}: reply refused — {exc}; asking once more", file=sys.stderr)
+                        else:
+                            boardlib.post(conn, tid, me, f"(refused as an answer: {exc})\n\n{answer}", "note",
+                                          to=turn.get("to"))
                 print(f"[live] {peer}: turn {st['turns']} done in {time.time() - turn['t0']:.1f}s, "
                       f"${total - base:.3f} this start{' [[AGREE]]' if agreed else ''}")
-                quota = quota_hit(answer) if ev.get("is_error") else None
+                quota = quota_hit(failed, answer) if ev.get("is_error") else None
                 if quota:
                     quota_mark(family, quota)
                     reason = f"out of quota — {quota}"
@@ -535,28 +574,40 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 close_perm(f"nobody answered within {o.idle}s")
             elif turn and perm is None and time.time() - turn["t0"] > o.turn_timeout:
                 n = st["turns"] + 1
-                if timed_out:                         # the resumed peer hit the same wall again: stop, do not loop
+                again = timed_out                     # the resumed peer hit the same wall again: stop, do not loop
+                if again and not acp:
                     reason = f"turn {n} ran past --turn-timeout {o.turn_timeout}s twice in a row"
                     break
-                # stdin has no cancel message, so a late result would close the NEXT turn: kill, resume the session.
-                # The queue and the board cursor stay in this loop, so nothing posted meanwhile is lost.
-                kill_tree(proc)
+                # An ACP peer is cancelled first and keeps its process when that prompt's answer arrives in time.
+                # Claude's stdin has no cancel message, so a late result would close the NEXT turn: end the process
+                # group, resume the session — as for an ACP peer that does not answer its cancel (a new process, a new
+                # queue: its late result never reaches the next turn). The queue of board posts and the board cursor
+                # stay in this loop, so nothing posted meanwhile is lost.
+                cancelled = acp and cancel_turn()
+                if not cancelled:
+                    end_group(proc, 10)
                 timed_out, agreed, work_done = True, False, False
                 st["turns"] = n                       # an abandoned turn still counts against --max-turns
                 st["session"] = session["id"] or st.get("session")
                 record_abandoned(room, st, turn, peer_log)
+                if again:                             # ACP: cancelled, counted and recorded before it stops
+                    reason = f"turn {n} ran past --turn-timeout {o.turn_timeout}s twice in a row"
+                    break
                 boardlib.post(conn, tid, me, f"turn {n} abandoned after {o.turn_timeout}s (--turn-timeout); {peer} "
-                                             "restarted on its session — post again if it still matters", "system",
-                              reply_to=turn["last"])
-                boardlib.worker_unregister(conn, proc.pid)
-                proc, results = spawn()
-                if acp and session["id"] != st["session"]:
-                    first = True                      # a new session: the intro never reached it
-                else:
-                    first = not session["id"]         # no session yet = the intro never reached a transcript
+                                             + ("cancelled it and keeps its session" if cancelled else
+                                                "restarted on its session") + " — post again if it still matters",
+                              "system", reply_to=turn["last"])
+                if not cancelled:
+                    boardlib.worker_unregister(conn, proc.pid)
+                    proc, results = spawn()
+                    if acp and session["id"] != st["session"]:
+                        first = True                  # a new session: the intro never reached it
+                    else:
+                        first = not session["id"]     # no session yet = the intro never reached a transcript
                 st.update(status="ready", peer_pid=proc.pid)
                 turn, idle_since = None, time.time()
-                print(f"[live] {peer}: turn {n} abandoned (timeout), peer respawned pid={proc.pid}")
+                print(f"[live] {peer}: turn {n} abandoned (timeout), "
+                      + ("cancelled" if cancelled else f"peer respawned pid={proc.pid}"))
             elif card is not None and not turn and time.time() - idle_since > o.idle:
                 reason = f"hit the {o.max_turns}-turn cap and nobody extended within {o.idle}s"
             elif not turn and not pending and time.time() - idle_since > o.idle:
@@ -577,7 +628,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         try:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            kill_tree(proc)
+            pass
+        end_group(proc, 10)                       # also after a clean exit: a child deaf to SIGTERM outlives the peer
         unfinished = bool(pending) or turn is not None or card is not None   # work still queued at leave
         try:
             close_card(f"{peer} left before an extension")

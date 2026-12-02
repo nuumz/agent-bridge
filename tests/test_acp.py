@@ -63,6 +63,7 @@ class AcpPeerTest(unittest.TestCase):
             {
                 "type": "result",
                 "result": "src/retry.py:12 never backs off",
+                "error": None,
                 "is_error": False,
                 "stop": "end_turn",
                 "usage": {"output_tokens": 7},
@@ -118,6 +119,87 @@ class AcpPeerTest(unittest.TestCase):
             slow_events.get(timeout=0.5)
         slow.cancel()
         self.assertEqual(slow_events.get(timeout=10)["stop"], "cancelled")
+
+    def test_an_error_keeps_the_partial_text_and_the_error_apart(self):
+        p, events = self.peer(
+            FAKEBIN_RESULT="half an answer", FAKEBIN_ACP_ERROR="model overloaded"
+        )
+        p.start()
+        p.prompt("go")
+        ev = events.get(timeout=10)
+        self.assertEqual(
+            (ev["result"], ev["error"], ev["is_error"]),
+            ("half an answer", "model overloaded", True),
+        )
+
+    def test_a_raw_input_that_is_not_an_object_is_refused_and_the_reader_lives(self):
+        p, events = self.peer("permission", FAKEBIN_ACP_RAW="text")
+        p.start()
+        p.prompt("run it")
+        asked = events.get(timeout=10)
+        self.assertEqual(
+            (asked["type"], asked["command"], asked["answered"]),
+            ("permission", "", "rejected"),
+        )
+        self.assertEqual(
+            events.get(timeout=10)["result"], "the client chose reject_once"
+        )
+
+    def test_a_shape_the_reader_cannot_read_is_a_protocol_error_not_an_exit(self):
+        p, events = self.peer("garbled")
+        p.start()
+        p.prompt("go")
+        ev = events.get(timeout=10)
+        self.assertEqual(ev["type"], "protocol_error")
+        self.assertIn("AttributeError", ev["error"])
+        self.assertIsNone(p.proc.poll())  # the process is still alive
+
+    def test_any_exception_that_ends_the_reader_is_said_not_taken_for_an_exit(self):
+        p, events = self.peer(
+            "permission", FAKEBIN_ACP_OPTIONS="bare"
+        )  # the refusal has no optionId to pick
+        p.start()
+        p.prompt("run it")
+        ev = events.get(timeout=10)
+        self.assertEqual(ev["type"], "protocol_error")
+        self.assertIn("KeyError", ev["error"])
+        self.assertIsNone(p.proc.poll())
+
+    def test_cancel_takes_open_requests_before_the_notification_is_written(self):
+        p, events = self.peer("permission", ask=True)
+        p.start()
+        p.prompt("run touch probe.txt")
+        events.get(timeout=10)
+        open_at_cancel, write = [], p._write
+
+        def spy(
+            msg: dict,
+        ) -> (
+            None
+        ):  # what the reader could still answer when the cancel reaches the peer
+            if msg.get("method") == "session/cancel":
+                open_at_cancel.append(dict(p._asked))
+            write(msg)
+
+        p._write = spy
+        p.cancel()
+        self.assertEqual(open_at_cancel, [{}])
+        self.assertEqual(events.get(timeout=10)["stop"], "cancelled")
+
+    def test_a_request_arriving_while_a_cancel_is_pending_is_answered_cancelled(self):
+        p, events = self.peer("cancel-asks", ask=True)
+        p.start()
+        p.prompt("think for a long time")
+        p.cancel()
+        asked = events.get(timeout=10)
+        self.assertEqual(
+            (asked["type"], asked["id"], asked["answered"]),
+            ("permission", None, "cancelled"),
+        )
+        ev = events.get(timeout=10)
+        self.assertEqual(
+            (ev["result"], ev["stop"]), ("the client chose cancelled", "cancelled")
+        )
 
     def test_a_loaded_sessions_old_turns_never_reach_the_next_answer(self):
         p, events = self.peer(FAKEBIN_RESULT="fresh answer")

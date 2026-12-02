@@ -7,10 +7,13 @@ REQUEST the client must answer.
 
 `AcpPeer` turns that into the event shape the live broker already reads from Claude's stream, on one queue:
 
-    {"type": "result", "result": <the turn's text>, "is_error": bool, "stop": "end_turn" | "cancelled" | …,
-     "usage": {"output_tokens": N | None}, "session_id": <id>}
+    {"type": "result", "result": <the turn's text, partial when it failed>, "error": <JSON-RPC error message | None>,
+     "is_error": bool, "stop": "end_turn" | "cancelled" | … | None, "usage": {"output_tokens": N | None},
+     "session_id": <id>}
     {"type": "permission", "id": <serial for answer_permission | None>, "title": …, "kind": …, "command": …, "options": [{optionId, kind, name}],
-     "whole": bool, "answered": "rejected" | None}
+     "whole": bool, "answered": "rejected" | "cancelled" | None}
+    {"type": "protocol_error", "error": <cause>}          the reader stopped on a message it could not read; the process
+                                                          may still run, but nothing more is read from it
     None                                                  the process closed its stdout
 
 Standard library only. Nothing here decides policy beyond one rule that fails closed: with `ask=False` (the default)
@@ -78,6 +81,7 @@ class AcpPeer:
         # serial → (rpc id, options)
         self._asked: dict[int, tuple] = {}
         self._serial = 0
+        self._cancelling = False  # session/cancel sent, the prompt not answered yet: a new request is answered cancelled
         self._ask_lock = threading.Lock()
         threading.Thread(target=self._pump, args=(log,), daemon=True).start()
 
@@ -122,6 +126,7 @@ class AcpPeer:
         return d.get("result") or {}
 
     def _pump(self, log: Path) -> None:
+        end = None  # EOF; else the event that says why the reader stopped while the process may still run
         try:
             with open(log, "a") as f:
                 for line in self.proc.stdout:
@@ -133,12 +138,14 @@ class AcpPeer:
                         continue
                     if isinstance(d, dict):
                         self._on(d)
-        except (OSError, ValueError, AttributeError, TypeError):
-            pass  # the peer died mid-reply, or sent a shape this client does not read: it is gone to the broker
+        except Exception as exc:  # noqa: BLE001 — any cause, said: only EOF means the peer exited
+            # a shape this client does not read, a line it cannot decode, a broken pipe: nothing more is read, but the
+            # process is not known to be gone
+            end = {"type": "protocol_error", "error": f"{type(exc).__name__}: {exc}"}
         finally:  # whatever ended the stream, the broker hears it
             for w in list(self._waiters.values()):
                 w.put(None)
-            self.events.put(None)
+            self.events.put(end)
 
     def _on(self, d: dict) -> None:
         method, rid = d.get("method"), d.get("id")
@@ -171,8 +178,11 @@ class AcpPeer:
             self._finish(d)
 
     def _permission(self, rid, params: dict) -> None:
-        call = params.get("toolCall") or {}
-        command = str((call.get("rawInput") or {}).get("command") or "")
+        call = params.get("toolCall")
+        call = call if isinstance(call, dict) else {}
+        raw = call.get("rawInput")
+        # a rawInput that is not an object names no command: the broker refuses it as not a shell command
+        command = str(raw.get("command") or "") if isinstance(raw, dict) else ""
         options = [o for o in params.get("options") or [] if isinstance(o, dict)]
         ev = {
             "type": "permission",
@@ -185,15 +195,28 @@ class AcpPeer:
             "options": options,
             "answered": None,
         }
-        if not self.ask or self._turn is None:
-            # nobody to ask, or the turn is already over: fail closed, and never open to a later answer
-            self._reply(rid, options, allow=False)
-            ev["answered"] = "rejected"
-        else:
-            with self._ask_lock:
+        with self._ask_lock:
+            if self._cancelling:
+                ev["answered"] = "cancelled"
+            elif not self.ask or self._turn is None:
+                ev["answered"] = "rejected"
+            else:
                 self._serial += 1
                 ev["id"] = self._serial
                 self._asked[self._serial] = (rid, options)
+        if (
+            ev["answered"] == "cancelled"
+        ):  # the protocol's answer to a request a pending cancel overtook
+            self._write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {"outcome": {"outcome": "cancelled"}},
+                }
+            )
+        elif ev["answered"]:
+            # nobody to ask, or the turn is already over: fail closed, and never open to a later answer
+            self._reply(rid, options, allow=False)
         self.events.put(ev)
 
     def _finish(self, d: dict) -> None:
@@ -201,6 +224,8 @@ class AcpPeer:
         usage = res.get("usage") or {}
         text = "".join(self._chunks).strip()
         self._turn, self._chunks = None, []
+        with self._ask_lock:
+            self._cancelling = False
         for rid in list(
             self._asked
         ):  # a request the turn left open has nobody to answer it now
@@ -208,7 +233,12 @@ class AcpPeer:
         self.events.put(
             {
                 "type": "result",
-                "result": text or ((err or {}).get("message") if err else ""),
+                "result": text,  # kept when the turn failed: the broker shows it labelled incomplete
+                "error": (
+                    (err.get("message") if isinstance(err, dict) else None) or str(err)
+                )
+                if err
+                else None,
                 "is_error": bool(err),
                 "stop": res.get("stopReason"),
                 "usage": {"output_tokens": usage.get("outputTokens")},
@@ -273,6 +303,11 @@ class AcpPeer:
 
     def cancel(self) -> None:
         """Ask the peer to end the turn in flight (it answers the prompt with stopReason `cancelled`)."""
+        # taken before the notification is on the wire: else the reader may see the cancelled prompt first and answer an
+        # open request `reject`; until the prompt is answered, a new request is answered cancelled (_permission)
+        with self._ask_lock:
+            left, self._asked = list(self._asked.values()), {}
+            self._cancelling = self._turn is not None
         self._write(
             {
                 "jsonrpc": "2.0",
@@ -281,8 +316,6 @@ class AcpPeer:
             }
         )
         # the protocol's answer to a request a cancel overtook
-        with self._ask_lock:
-            left, self._asked = list(self._asked.values()), {}
         for rid, _options in left:
             self._write(
                 {
