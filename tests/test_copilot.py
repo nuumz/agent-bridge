@@ -56,27 +56,27 @@ class CopilotRunSurface(unittest.TestCase):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d, \
                     mock.patch.object(adapters, "HOME", Path(d)):                 # not the real ~/.copilot
                 argv = Copilot().argv(self.opts(mode=mode, board=True), "q")
-                config = json.loads(argv[argv.index("--additional-mcp-config") + 1])["mcpServers"]["bridge_board"]
+                config = json.loads(argv[argv.index("--additional-mcp-config") + 1])["mcpServers"]["bridge"]
                 self.assertEqual(config["args"], ["serve"])
                 self.assertTrue(config["command"].endswith("bin/bridge-board"))
                 self.assertEqual(config["env"], {"AGENT_BRIDGE_AGENT": "copilot", "AGENT_BRIDGE_HOP": "1"})
-                self.assertIn("--allow-tool=bridge_board", argv)
+                self.assertIn("--allow-tool=bridge", argv)
         argv = Copilot().argv(self.opts(board=False), "q")
         self.assertNotIn("--additional-mcp-config", argv)
-        self.assertNotIn("--allow-tool=bridge_board", argv)
+        self.assertNotIn("--allow-tool=bridge", argv)
 
     def test_no_mcp_server_but_the_board_loads(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(adapters, "HOME", Path(d)):
             (Path(d) / ".copilot").mkdir()
             (Path(d) / ".copilot/mcp-config.json").write_text(json.dumps({"mcpServers": {
-                "chrome-bot-mcp": {}, "microsoft/markitdown": {}, "bridge_board": {}}}))
+                "chrome-bot-mcp": {}, "microsoft/markitdown": {}, "bridge": {}}}))
             argv = Copilot().argv(self.opts(mode="write", board=True), "q")
             self.assertIn("--disable-builtin-mcps", argv)
             self.assertIn("--disable-mcp-server=chrome-bot-mcp", argv)
             self.assertIn("--disable-mcp-server=microsoft/markitdown", argv)
-            self.assertNotIn("--disable-mcp-server=bridge_board", argv)
+            self.assertNotIn("--disable-mcp-server=bridge", argv)
             argv = Copilot().argv(self.opts(board=False), "q")            # --no-board: the user's own entry goes too
-            self.assertIn("--disable-mcp-server=bridge_board", argv)
+            self.assertIn("--disable-mcp-server=bridge", argv)
             (Path(d) / ".copilot/mcp-config.json").write_text("{not json")       # unreadable: the built-ins still go
             argv = Copilot().argv(self.opts(), "q")
             self.assertIn("--disable-builtin-mcps", argv)

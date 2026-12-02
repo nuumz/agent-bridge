@@ -199,7 +199,7 @@ class BoardMcpRepair(unittest.TestCase):
     def test_cursor_entry_from_another_checkout_is_rewritten(self):
         (self.home / ".cursor").mkdir()
         mcp = self.home / ".cursor" / "mcp.json"
-        stale = {"mcpServers": {"bridge_board": {"type": "stdio", "command": "python3",
+        stale = {"mcpServers": {"bridge": {"type": "stdio", "command": "python3",
                                                   "args": ["/old/clone/bin/bridge-board", "serve"]},
                                 "mine": {"command": "x"}}}
         mcp.write_text(json.dumps(stale))
@@ -207,7 +207,7 @@ class BoardMcpRepair(unittest.TestCase):
              mock.patch.object(self.bs.shutil, "which", lambda name: None):
             self.bs.sync_mcp()
         data = json.loads(mcp.read_text())
-        self.assertEqual(data["mcpServers"]["bridge_board"]["args"], [str(self.bs.BOARD_BIN), "serve"])
+        self.assertEqual(data["mcpServers"]["bridge"]["args"], [str(self.bs.BOARD_BIN), "serve"])
         self.assertEqual(data["mcpServers"]["mine"], {"command": "x"})
 
     def test_claude_entry_from_another_checkout_is_removed_then_added(self):
@@ -216,15 +216,89 @@ class BoardMcpRepair(unittest.TestCase):
         (bindir / "claude").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
         (bindir / "claude").chmod(0o755)
         cj = self.home / ".claude.json"
-        cj.write_text(json.dumps({"mcpServers": {"bridge_board": {"command": "python3", "args": ["/old/bin/bridge-board", "serve"]}}}))
+        cj.write_text(json.dumps({"mcpServers": {"bridge": {"command": "python3", "args": ["/old/bin/bridge-board", "serve"]}}}))
         env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
         with mock.patch.object(self.bs, "CLAUDE_JSON", cj), mock.patch.object(self.bs, "DISABLED", {}), \
              mock.patch.object(self.bs, "CURSOR_MCP", self.home / "nocursor" / "mcp.json"), mock.patch.dict(os.environ, env):
             self.bs.sync_mcp()
         calls = log.read_text().splitlines()
-        self.assertEqual(calls[0], "mcp remove -s user bridge_board")
-        self.assertTrue(calls[1].startswith("mcp add -s user bridge_board -e AGENT_BRIDGE_AGENT=claude -- python3 "))
+        self.assertEqual(calls[0], "mcp remove -s user bridge")
+        self.assertTrue(calls[1].startswith("mcp add -s user bridge -e AGENT_BRIDGE_AGENT=claude -- python3 "))
         self.assertIn(str(self.bs.BOARD_BIN), calls[1])
+
+    def test_claude_board_under_its_former_name_is_removed(self):
+        bindir = self.home / "bin"; bindir.mkdir()
+        log = self.home / "calls.log"
+        (bindir / "claude").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
+        (bindir / "claude").chmod(0o755)
+        cj = self.home / ".claude.json"
+        cj.write_text(json.dumps({"mcpServers": {
+            "bridge_board": {"command": "python3", "args": [str(self.bs.BOARD_BIN), "serve"]},
+            "bridge": {"command": "python3", "args": [str(self.bs.BOARD_BIN), "serve"]}}}))
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+        with mock.patch.object(self.bs, "CLAUDE_JSON", cj), mock.patch.object(self.bs, "DISABLED", {}), \
+             mock.patch.object(self.bs, "CURSOR_MCP", self.home / "nocursor" / "mcp.json"), mock.patch.dict(os.environ, env):
+            self.bs.sync_mcp()
+        self.assertEqual(log.read_text().splitlines(), ["mcp remove -s user bridge_board"])
+
+    def test_cursor_board_under_its_former_name_is_dropped_but_a_users_own_is_kept(self):
+        (self.home / ".cursor").mkdir()
+        mcp = self.home / ".cursor" / "mcp.json"
+        ours = {"mcpServers": {"bridge_board": self.bs.board_entry("cursor"), "bridge": self.bs.board_entry("cursor")}}
+        mcp.write_text(json.dumps(ours))
+        with mock.patch.object(self.bs, "CURSOR_MCP", mcp), mock.patch.object(self.bs, "DISABLED", {}), \
+             mock.patch.object(self.bs.shutil, "which", lambda name: None):
+            self.bs.sync_mcp()
+        self.assertEqual(set(json.loads(mcp.read_text())["mcpServers"]), {"bridge"})
+        mine = {"mcpServers": {"bridge_board": {"command": "my-own-board"}}}
+        mcp.write_text(json.dumps(mine))
+        with mock.patch.object(self.bs, "CURSOR_MCP", mcp), mock.patch.object(self.bs, "DISABLED", {}), \
+             mock.patch.object(self.bs.shutil, "which", lambda name: None):
+            self.bs.sync_mcp()
+        servers = json.loads(mcp.read_text())["mcpServers"]
+        self.assertEqual(servers["bridge_board"], {"command": "my-own-board"})
+        self.assertEqual(servers["bridge"], self.bs.board_entry("cursor"))
+
+    def test_claude_keeps_the_former_board_when_the_new_one_fails_to_register(self):
+        bindir = self.home / "bin"; bindir.mkdir()
+        log = self.home / "calls.log"
+        (bindir / "claude").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n[ \"$2\" = add ] && exit 1\nexit 0\n")
+        (bindir / "claude").chmod(0o755)
+        cj = self.home / ".claude.json"
+        cj.write_text(json.dumps({"mcpServers": {
+            "bridge_board": {"command": "python3", "args": [str(self.bs.BOARD_BIN), "serve"]}}}))
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+        with mock.patch.object(self.bs, "CLAUDE_JSON", cj), mock.patch.object(self.bs, "DISABLED", {}), \
+             mock.patch.object(self.bs, "CURSOR_MCP", self.home / "nocursor" / "mcp.json"), mock.patch.dict(os.environ, env):
+            self.bs.sync_mcp()
+        calls = log.read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("mcp add -s user bridge "))
+
+    def test_cursor_keeps_the_former_board_when_bridge_is_a_users_own_server(self):
+        (self.home / ".cursor").mkdir()
+        mcp = self.home / ".cursor" / "mcp.json"
+        both = {"mcpServers": {"bridge_board": self.bs.board_entry("cursor"), "bridge": {"command": "someone-else"}}}
+        mcp.write_text(json.dumps(both))
+        with mock.patch.object(self.bs, "CURSOR_MCP", mcp), mock.patch.object(self.bs, "DISABLED", {}), \
+             mock.patch.object(self.bs.shutil, "which", lambda name: None):
+            self.bs.sync_mcp()
+        self.assertEqual(json.loads(mcp.read_text()), both)
+
+    def test_claude_leaves_a_users_own_bridge_server_and_the_former_board_alone(self):
+        bindir = self.home / "bin"; bindir.mkdir()
+        log = self.home / "calls.log"
+        (bindir / "claude").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
+        (bindir / "claude").chmod(0o755)
+        cj = self.home / ".claude.json"
+        cj.write_text(json.dumps({"mcpServers": {
+            "bridge_board": {"command": "python3", "args": [str(self.bs.BOARD_BIN), "serve"]},
+            "bridge": {"command": "someone-elses-bridge"}}}))
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+        with mock.patch.object(self.bs, "CLAUDE_JSON", cj), mock.patch.object(self.bs, "DISABLED", {}), \
+             mock.patch.object(self.bs, "CURSOR_MCP", self.home / "nocursor" / "mcp.json"), mock.patch.dict(os.environ, env):
+            self.bs.sync_mcp()
+        self.assertFalse(log.exists())
 
 
 if __name__ == "__main__":

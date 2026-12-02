@@ -259,7 +259,7 @@ def detach(log: Path) -> None:
 
 IDENTITY_VAR = "AGENT_BRIDGE_IDENTITY"
 TASK_VAR = "AGENT_BRIDGE_TASK"
-BOARD_TOOLS = "mcp__bridge_board"            # Claude Code permission rule: every tool of the bridge_board MCP server
+BOARD_TOOLS = "mcp__bridge"            # Claude Code permission rule: every tool of the bridge MCP server
 GIT_DENY = ("git commit", "git push", "git tag")
 # verbs that move or discard uncommitted work. SHARED-RULES §4 lets a write-mode peer share the caller's checkout for
 # files the caller is not touching, so in that checkout these are denied; a worktree the bridge owns (`-w`, or

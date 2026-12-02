@@ -107,10 +107,10 @@ class CodexArgv(unittest.TestCase):
         board = codex.argv(opts(board=True), "q")
         overrides = [board[i + 1] for i, v in enumerate(board) if v == "-c"]
         self.assertEqual(len(overrides), 3)
-        self.assertTrue(any(o.startswith("mcp_servers.bridge_board.command=\"") and o.endswith("bridge-board\"")
+        self.assertTrue(any(o.startswith("mcp_servers.bridge.command=\"") and o.endswith("bridge-board\"")
                             for o in overrides), overrides)
-        self.assertIn('mcp_servers.bridge_board.args=["serve"]', overrides)
-        env_override = next(o for o in overrides if o.startswith("mcp_servers.bridge_board.env="))
+        self.assertIn('mcp_servers.bridge.args=["serve"]', overrides)
+        env_override = next(o for o in overrides if o.startswith("mcp_servers.bridge.env="))
         table = tomllib.loads("env=" + env_override.split("=", 1)[1])["env"]       # what Codex parses it as
         self.assertEqual(table, {"AGENT_BRIDGE_AGENT": "codex", "AGENT_BRIDGE_HOP": "1"},
                          "the server knows its family and that it is one hop in — never the primary")

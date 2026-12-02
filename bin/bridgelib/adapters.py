@@ -28,7 +28,7 @@ class Parsed:
 
 
 # the board MCP server a run can carry on its own command line (Copilot, Codex); bridge-sync registers it for the rest
-BOARD_SERVER = "bridge_board"
+BOARD_SERVER = "bridge"
 BOARD_BIN = ROOT / "bin" / "bridge-board"
 
 
@@ -583,7 +583,7 @@ class Copilot(Adapter):
 
     @staticmethod
     def _user_mcp_servers(board: bool) -> list[str]:
-        """Every server of ~/.copilot/mcp-config.json — a user-registered bridge_board too when the run opts out."""
+        """Every server of ~/.copilot/mcp-config.json — a user-registered board server too when the run opts out."""
         try:
             servers = json.loads((HOME / ".copilot/mcp-config.json").read_text()).get("mcpServers") or {}
         except (OSError, ValueError, AttributeError):

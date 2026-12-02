@@ -93,7 +93,7 @@ leaves alone any peer file that does not carry its `GENERATED` marker. What it w
 | `~/.cursor/rules/`, `~/.copilot/instructions/` | the same rules, in each peer's format (Copilot's file carries the bridge note inline) |
 | `~/.cursor/skills-cursor/`, `~/.copilot/skills/` | symlinks to your `~/.claude/skills/*` |
 | `~/.claude/agents/` | symlinks to [`agents/`](agents) — `peer-ask`, `peer-panel`, `peer-work`, `peer-fix` subagents (skipped under a plugin install, which ships them itself) |
-| MCP `bridge_board` | registered for Claude (`claude mcp add -s user`) and Cursor (`~/.cursor/mcp.json`) |
+| MCP `bridge` | registered for Claude (`claude mcp add -s user`) and Cursor (`~/.cursor/mcp.json`) |
 
 ## Quick start
 

@@ -101,7 +101,7 @@ EXPECT = {
                "plan": dict(has=[("--sandbox", "read-only")], not_=[("--sandbox", "workspace-write")]),
                "write": dict(has=[("--sandbox", "workspace-write")],
                              not_=[("--sandbox", "read-only"), "--dangerously-bypass-approvals-and-sandbox"])},
-        board_ask=dict(has=[("--sandbox", "read-only"), ("-c", 'mcp_servers.bridge_board.args=["serve"]')],
+        board_ask=dict(has=[("--sandbox", "read-only"), ("-c", 'mcp_servers.bridge.args=["serve"]')],
                        not_=[("--sandbox", "workspace-write")]),
         git_deny=None, hold=None,
         no_commit="no deny flag: the workspace-write sandbox keeps .git/ read-only, so a commit cannot land; a dirty "
@@ -260,7 +260,7 @@ class Conformance(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
         self.assertNotIn("Headless", argv[-1], "no tools, so no Bash preamble")
-        self.assertNotIn("mcp__bridge_board", " ".join(argv), "--text implies --no-board")
+        self.assertNotIn("mcp__bridge", " ".join(argv), "--text implies --no-board")
         plain = self.dry("claude", "--no-board")
         self.assertNotIn("--tools", plain)
         for refused in (("copilot", "--text"), ("claude", "--text", "-m", "write"), ("claude", "--text", "--conv", "x"),
