@@ -275,7 +275,26 @@ class Conformance(unittest.TestCase):
     def resume(self, session: str, mode: str = "") -> str:
         # the dir the run ran in: Claude and Cursor keep sessions per working dir, so a line without it resumes nothing
         return (f"[bridge] resume: ask-agent claude -d {shlex.quote(str(self.work.resolve()))}"
-                f"{f' -m {mode}' if mode else ''} --session {session}")
+                f"{f' -m {mode}' if mode else ''} --depth deep --no-board --session {session}")   # PROMPT reviews: deep
+
+    def granted(self) -> tuple[Path, list[str], list[str]]:
+        """A run with every grant and restriction a resume must keep: (its dir, its options, the expected flags)."""
+        spaced, second = self.work / "my work", Path(self.tmp.name) / "spec two"
+        spaced.mkdir()
+        second.mkdir()
+        opts = ["-d", str(spaced), "-m", "plan", "--add-dir", str(self.extra), "--add-dir", str(second),
+                "--deny", "Bash(curl:*)", "-M", "model-x", "--no-board"]
+        return spaced, opts, ["-d", str(spaced.resolve()), "-m", "plan", "--add-dir", str(self.extra),
+                              "--add-dir", str(second), "--deny", "Bash(curl:*)", "-M", "model-x", "--no-board"]
+
+    def test_a_failed_run_resume_line_keeps_its_grants_and_restrictions(self):
+        spaced, opts, flags = self.granted()
+        p = self.ask("claude", *opts, PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=INIT_ONLY)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        [line] = self.resume_lines(p.stderr)
+        self.assertEqual(line, "[bridge] resume: " + shlex.join(["ask-agent", "claude", *flags,
+                                                                  "--session", "fb-claude-part"]))
+        self.assertIn(f"-d '{spaced.resolve()}'", line, "a dir with a space is quoted")
 
     def test_a_failed_run_with_a_partial_session_prints_the_resume_line(self):
         p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=INIT_ONLY)
@@ -465,9 +484,34 @@ class Conformance(unittest.TestCase):
                      FAKEBIN_RESULT="One fact is missing.\n[[ASK]] which environment showed the timeout?")
         self.assertEqual(p.returncode, 5, p.stderr)
         self.assertIn("[bridge] the peer asks back: which environment showed the timeout?", p.stderr)
-        self.assertIn(f"ask-agent {name} --session {agent.parse(_fakebin.fixture(agent.binary)).session}", p.stderr)
+        session = agent.parse(_fakebin.fixture(agent.binary)).session
+        self.assertIn(f"[bridge] answer with: ask-agent {name} -d {shlex.quote(str(self.work.resolve()))} --depth deep "
+                      f"--no-board --session {shlex.quote(session)} \"<answer>\"", p.stderr)
         row = json.loads((self.home / ".agent-bridge" / "state" / "ledger.jsonl").read_text().splitlines()[-1])
         self.assertEqual(row["ask"], "which environment showed the timeout?")    # what `learn --team` classifies
+
+    def answer_with(self, *args: str) -> str:
+        p = self.ask("claude", *args, PROMPT, FAKEBIN_RESULT="One fact is missing.\n[[ASK]] which environment?")
+        self.assertEqual(p.returncode, 5, p.stderr)
+        [line] = [ln for ln in p.stderr.splitlines() if ln.startswith("[bridge] answer with: ")]
+        self.assertTrue(line.endswith(' "<answer>" (to grant an access it names, add it to that run: --add-dir, '
+                                      "-m write)"), line)
+        return line.removeprefix("[bridge] answer with: ").split(' "<answer>"')[0]
+
+    def test_ask_back_answer_keeps_the_runs_grants_and_restrictions_and_adds_none(self):
+        session = ADAPTERS["claude"].parse(_fakebin.fixture("claude")).session
+        spaced, opts, flags = self.granted()
+        cmd = self.answer_with(*opts)
+        self.assertEqual(cmd, shlex.join(["ask-agent", "claude", *flags, "--session", session]))
+        self.assertIn(f"-d '{spaced.resolve()}'", cmd, "a dir with a space is quoted")
+        plain = self.answer_with("--depth", "standard", "-d", str(self.work))
+        self.assertEqual(plain, f"ask-agent claude -d {shlex.quote(str(self.work.resolve()))} --depth standard "
+                         f"--session {session}", "no mode, root, deny, model or board switch the run did not have")
+        thread = self.answer_with("--no-board", "-m", "write", "--conv", "th", "-d", str(self.work))
+        self.assertTrue(thread.endswith(" -m write --depth deep --no-board --conv th"), thread)
+        # the thread ran deep: an answer without this run's standard would resume it deep (resolve_depth)
+        lighter = self.answer_with("--no-board", "--depth", "standard", "--conv", "th", "-d", str(self.work))
+        self.assertTrue(lighter.endswith(" --depth standard --no-board --conv th"), lighter)
 
     @per_family
     def test_the_answers_citations_are_checked_against_the_files(self, name, agent, x):

@@ -242,6 +242,9 @@ def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | N
     rc, parsed, log, named = 2, None, None, {}
     try:
         rc, parsed, log = _execute(agent, o, prompt, session, conv, frm, named)
+        if parsed:   # print_parsed gets no options: an ask-back answer must run with this run's grants and restrictions
+            parsed.answer_cmd = (resume_cmd(agent.name, o, "--conv", conv.name) if conv
+                                 else resume_cmd(agent.name, o, "--session", parsed.session or "?"))
         return rc, parsed, log
     finally:
         agent.finish(o)                        # release per-run setup (Cursor's temporary Write(**) deny) on every path
@@ -311,13 +314,33 @@ def print_resume(agent: Adapter, o: argparse.Namespace, failed: Parsed | None) -
     ran it, in the dir and mode it ran in (Claude and Cursor keep sessions per working dir). A --text run saves no
     session, so it gets no line."""
     if failed and failed.session and not getattr(o, "text", False):
-        print(f"[bridge] resume: {resume_line(agent.name, o.dir, getattr(o, 'mode', 'ask'), failed.session)}",
-              file=sys.stderr)
+        print(f"[bridge] resume: {resume_cmd(agent.name, o, '--session', failed.session)}", file=sys.stderr)
 
 
 def resume_line(peer: str, d: object, mode: str, session: str) -> str:
-    """The command that resumes a failed run's session — what print_resume prints and a plan's evidence names."""
-    return f"ask-agent {peer} -d {shlex.quote(str(d))}{f' -m {mode}' if mode != 'ask' else ''} --session {session}"
+    """The resume command a plan's evidence names from a ledger row, which keeps only the dir and mode."""
+    return resume_cmd(peer, argparse.Namespace(dir=d, mode=mode), "--session", session)
+
+
+def resume_cmd(peer: str, o: argparse.Namespace, selector: str, target: str) -> str:
+    """The ask-agent command that continues a run: the grants it had (dir, mode, add-dir, model or depth) and the
+    restrictions (deny, no-board), so the next turn lands in the same workspace with no access gained or lost."""
+    a = ["ask-agent", peer, "-d", str(o.dir)]
+    if getattr(o, "mode", "ask") != "ask":
+        a += ["-m", o.mode]
+    for root in getattr(o, "add_dir", None) or []:
+        a += ["--add-dir", root]
+    for tool in getattr(o, "deny", None) or []:
+        a += ["--deny", tool]
+    if getattr(o, "model", ""):
+        a += ["-M", o.model]                   # -M overrides --depth, so a run with both needs only the model
+    elif getattr(o, "depth", ""):
+        # the effective depth, standard too: without it a deep thread (resolve_depth) or the answer's own playbook
+        # match could switch the answering run to another model or effort than this run had
+        a += ["--depth", o.depth]
+    if getattr(o, "board", True) is False:
+        a.append("--no-board")
+    return shlex.join(a + [selector, target])
 
 
 def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None, conv: Conv | None,
@@ -494,7 +517,8 @@ def print_parsed(agent: Adapter, p: Parsed, log: Path | None, conv: Conv | None)
         # the ask goes to the caller (the lead) alone, never as a card to the user: the lead answers it, or grants an
         # access by re-running the thread with it, under its own workspace rules, and asks the user only what those
         # rules keep for them (user ruling 2026-11-16)
-        how = f"ask-agent {agent.name} --conv {conv.name}" if conv else f"ask-agent {agent.name} --session {p.session}"
+        how = getattr(p, "answer_cmd", None) or (     # set by execute(); a Parsed built elsewhere has only the thread
+            f"ask-agent {agent.name} --conv {conv.name}" if conv else f"ask-agent {agent.name} --session {p.session}")
         print(f"[bridge] the peer asks back: {m.group(1)}\n[bridge] answer with: {how} \"<answer>\" (to grant an "
               f"access it names, add it to that run: --add-dir, -m write)", file=sys.stderr)
         return 5

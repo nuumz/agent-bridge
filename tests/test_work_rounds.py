@@ -423,5 +423,7 @@ class ResumeLine(unittest.TestCase):
         take = report.split("## How to take it", 1)[1]
         wt = re.search(r"worktree: `([^`]+)`", report).group(1)
         # the dir and mode the implementer ran in: a session is kept per working dir, and the user is not there
-        self.assertIn(f"ask-agent claude -d {shlex.quote(wt)} -m write --session fb-claude-part", take)
+        # the run's effective depth travels with it, so the resumed turn keeps its model and effort
+        self.assertIn(f"ask-agent claude -d {shlex.quote(wt)} -m write --depth standard --session fb-claude-part",
+                      take)
         self.assertNotIn("ask-agent copilot", take)
