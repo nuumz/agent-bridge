@@ -63,7 +63,7 @@ from bridgelib import a2a, evidence, ledger, policy  # noqa: E402
 from bridgelib.a2a import A2AError, RemotePeer  # noqa: E402
 from bridgelib.acp import AcpError, AcpPeer, AcpRefused  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
-from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, ROOT, STATE, bridge_owned, detach,  # noqa: E402
+from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, POLICY_DENIED_RC, ROOT, STATE, bridge_owned, detach,  # noqa: E402
                             end_group, err_summary, hop_active, peer_env, quota_block, quota_hit, quota_mark)
 from bridgelib.runner import AGREE_RE, USER_AUTHOR  # noqa: E402
 
@@ -334,7 +334,7 @@ def start(o) -> int:
     pol_ok, pol_why, _ = policy.evaluate(o.agent, o.dir, o.mode)
     if not pol_ok:
         print(f"[bridge] error: policy denied: {pol_why}", file=sys.stderr)
-        return 4
+        return POLICY_DENIED_RC
     o.room = o.room or o.peer
     same = (prev.get("dir") in (None, o.dir) and prev.get("agent", "claude") == o.agent
             and (o.agent != "a2a" or prev.get("remote") in (None, o.remote)))   # a session is one agent's (and remote's)

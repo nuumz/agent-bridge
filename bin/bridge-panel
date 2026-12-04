@@ -304,13 +304,17 @@ def parse_stances(specs: list[str] | None, roles: dict[str, dict]) -> dict[str, 
     return out
 
 
+# Only the self-introduction is removed ("As Claude, …", "I am Copilot."), never the rest of its line: the same line
+# often carries the evidence (`As Claude, I think app.py:1 is broken`), and a blind cross-exam that drops a citation is
+# worse than one that leaks a vendor name.
 _VENDOR_SELF_RE = re.compile(
-    r"(?im)^\s*(?:as (?:claude|copilot|cursor|codex|gemini|antigravity)|i am (?:claude|copilot|cursor|codex|gemini))[^\n]*\n?"
+    r"(?im)^([ \t]*)(?:as (?:an? )?|i am (?:an? )?)(?:claude|copilot|cursor|codex|gemini|antigravity)"
+    r"(?:[ \t]+(?:code|cli|agent|model))?\b[ \t]*[,:.;]?[ \t]*"
 )
 
 
 def strip_vendor_markers(text: str) -> str:
-    return _VENDOR_SELF_RE.sub("", text)
+    return _VENDOR_SELF_RE.sub(r"\1", text)
 
 
 def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str, case: str,

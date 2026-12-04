@@ -976,7 +976,7 @@ def main() -> int:
             if o.acmd == "put":
                 tid = B.topic_id(conn, o.topic, None if peer else me)
                 res = B.artifact_put(conn, tid, o.slug, me, content=o.content, file_path=o.file_path,
-                                     kind=o.kind, summary=o.summary, peer=peer)
+                                     kind=o.kind, summary=o.summary, peer=peer, external=not peer)
                 print(f"{res['handle']} path={res['path']} bytes={res['bytes']} sha256={res['sha256'][:12]}")
             elif o.acmd == "get":
                 tid = B.topic_id(conn, o.topic, None)

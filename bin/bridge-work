@@ -66,6 +66,8 @@ def ask(peer: str, mode: str, cwd: str, prompt: str, timeout: int, conv: str, ki
 
 
 FALLBACK_RC = (7, 127, 4)   # out of quota · binary missing · peer disabled: the peer is unavailable, not wrong
+# 9 (policy denied) is deliberately absent: the user's policy said no for this repo, and a silent switch to another
+# vendor would turn that rule into a re-route the user never sees.
 
 
 def close_threads(name: str) -> None:

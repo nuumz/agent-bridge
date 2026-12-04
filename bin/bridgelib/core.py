@@ -272,6 +272,9 @@ GIT_DISCARD = ("git restore", "git checkout", "git switch", "git stash", "git re
 BRIDGE_CMDS = ("ask-agent", "ask-claude", "ask-cursor", "ask-copilot", "ask-codex", "ask-agy", "bridge-a2a")
 # peers switched off on this machine (reason shown by --list and on any attempt); delete the entry to re-enable
 DISABLED: dict[str, str] = {}
+# The run's exit code when ~/.agent-bridge/policy.json denies it: not 4 (disabled), which pipelines read as "peer
+# unavailable" and fall back on — a policy deny is the user's rule, never a reason to re-route to another vendor.
+POLICY_DENIED_RC = 9
 # A peer that reports an exhausted plan/quota is marked here for QUOTA_TTL seconds; every later run of that peer fails
 # fast with exit 7 instead of paying the caller's set-up cost (a panel leader, a dialog) for a run that cannot start.
 QUOTA_DIR = STATE / "quota"

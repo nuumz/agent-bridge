@@ -20,7 +20,7 @@ BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 
 import boardlib
-from bridgelib import ledger, runner
+from bridgelib import ledger, policy, runner
 from bridgelib.adapters import ADAPTERS, Parsed
 from bridgelib.runner import BoardRun
 
@@ -45,6 +45,8 @@ class Turns(unittest.TestCase):
         self.patches = [mock.patch.object(boardlib, "BOARD_DIR", board_dir),
                         mock.patch.object(boardlib, "DB_PATH", board_dir / "board.db"),
                         mock.patch.object(ledger, "LEDGER", board_dir / "ledger.jsonl"),   # _score_reply logs here
+                        # _execute checks policy.json before anything else: never the user's real one
+                        mock.patch.object(policy, "POLICY_PATH", home / ".agent-bridge" / "policy.json"),
                         mock.patch.dict(os.environ, {"HOME": str(home), "USER": "tester"})]
         for p in self.patches:
             p.start()

@@ -1544,6 +1544,11 @@ def _artifacts_dir() -> Path:
     return BOARD_DIR.parent / "artifacts"
 
 
+def _inside_artifacts(p: Path) -> bool:
+    """`p` (already resolved) lies under the managed artifacts dir — the containment test of artifact_put."""
+    return p.is_relative_to(_artifacts_dir().resolve())
+
+
 def touch_wakeup() -> None:
     """Signal local `kqueue` / file-event waiters in <1ms without polling loops."""
     try:
@@ -1663,11 +1668,15 @@ def artifact_digest(text: str, max_lines: int = 15, max_chars: int = 1200) -> st
 
 def artifact_put(conn: sqlite3.Connection, tid: int, slug: str, author: str, *,
                  content: str | None = None, file_path: str | Path | None = None,
-                 kind: str = "report", summary: str = "", peer: bool = False) -> dict:
+                 kind: str = "report", summary: str = "", peer: bool = False, external: bool = False) -> dict:
     """Store or register a versioned file transfer manifest with `sha256` checksum and 15-line digest.
 
     Security boundary: a bridged peer (`peer=True`) may NEVER pass `file_path` (prevents arbitrary host file
     read/overwrite via `board_artifact`); peer artifacts are always stored under the managed `_artifacts_dir()`.
+    Anyone else's `file_path` must resolve (symlinks followed) under `_artifacts_dir()` too, unless the caller is the
+    user's own command (`external=True`: `ask-agent --out FILE`, `bridge-board artifact put --file` from a top-level
+    shell) — the MCP tool never sets it, so text on the board cannot steer even the user's session into writing or
+    registering ~/.zshrc or ~/.ssh.
     All disk I/O runs outside `BEGIN IMMEDIATE` so slow/large files never hold the SQLite write lock.
     """
     clean_slug = (slug or "").strip().lower()
@@ -1675,6 +1684,9 @@ def artifact_put(conn: sqlite3.Connection, tid: int, slug: str, author: str, *,
         raise BoardError(f"artifact slug must match {ARTIFACT_SLUG_RE.pattern} (got {slug!r})")
     if peer and file_path is not None:
         raise BoardError("a bridged peer may not pass file_path to board_artifact; pass `content` instead")
+    if file_path is not None and not external:
+        if not _inside_artifacts(Path(file_path).expanduser().resolve()):
+            raise BoardError(f"artifact file_path must be under {_artifacts_dir()}; pass `content` instead")
     t_row = conn.execute("SELECT name FROM topics WHERE id=?", (tid,)).fetchone()
     if t_row is None:
         raise BoardError(f"unknown topic id {tid}")
@@ -1767,8 +1779,8 @@ def _hydrate_artifact(row: sqlite3.Row, *, include_content: bool = False) -> dic
     if stale:
         d["warning"] = ("[STALE: artifact file missing on disk]" if not exists
                         else f"[STALE: disk sha256 {disk_sha[:12]} != manifest {d['sha256'][:12]}]")
-    if include_content and exists:
-        try:
+    if include_content and exists and not stale:   # content only of the bytes the manifest vouches for: a file
+        try:                                         # swapped (or re-linked) after registration is never read out
             d["content"] = p.read_text(encoding="utf-8", errors="replace")[:200_000]
         except OSError:
             d["content"] = None
@@ -1856,7 +1868,8 @@ def inbox_enqueue(conn: sqlite3.Connection, tid: int, recipient: str, sender: st
     recip = identity(recipient, "recipient")
     if delivery not in ("queue", "steer"):
         raise BoardError(f"delivery must be 'queue' or 'steer' (got {delivery!r})")
-    cap = max(1, int(max_hops))
+    # the caller may lower the loop guard, never raise it: a peer passing max_hops=10**6 would switch it off
+    cap = max(1, min(int(max_hops), DEFAULT_MAX_HOPS))
     server_hops = _server_hop_count(conn, tid, sender, msg_seq, cap)
     hops = 0 if sender.startswith("user:") else max(0, int(hop_count), server_hops)
     ts = now()

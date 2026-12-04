@@ -23,7 +23,7 @@ import boardlib
 
 from . import core as _core, evidence, policy
 from .adapters import ADAPTERS, Adapter, Parsed
-from .core import (BOARD_PROTOCOL, DISABLED, STATE, HOP_VAR, IDENTITY_VAR, QUOTA_TTL, ROOT, RUNS, TASK_VAR,
+from .core import (BOARD_PROTOCOL, DISABLED, POLICY_DENIED_RC, STATE, HOP_VAR, IDENTITY_VAR, QUOTA_TTL, ROOT, RUNS, TASK_VAR,
                    end_group, err_summary, kill_tree, peer_env, quota_block, quota_clear, quota_hit,
                    quota_mark)
 
@@ -228,8 +228,11 @@ class Conv:
         n = self.state["turns"]
         if not self.transcript.is_file():
             self.transcript.write_text(f"# conversation `{self.name}`\n\n")
-        with open(self.transcript, "a") as f:
-            f.write(f"### {n}. {frm} → {to}\n\n{text.strip()}\n\n")
+        # under the compaction lock: a turn appended while compact_if_needed rewrites the transcript would be lost
+        with open(self.dir / ".compact.lock", "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            with open(self.transcript, "a") as f:
+                f.write(f"### {n}. {frm} → {to}\n\n{text.strip()}\n\n")
         self.state_path.write_text(json.dumps(self.state, indent=2))
         if self.topic is not None and author and not self._already_posted(author, text):
             # the caller's message is a new turn, never an answer to a card left on the thread: a run withdraws its
@@ -661,7 +664,7 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         named["policy"] = {"allowed": pol_ok, "reason": pol_why, **pol_meta}
     if not pol_ok:
         print(f"[bridge] error: policy denied: {pol_why}", file=sys.stderr)
-        return 4, None, None
+        return POLICY_DENIED_RC, None, None
     binary = agent.resolve()
     if not binary:
         hint = {"copilot": "npm install -g @github/copilot  (or: brew install copilot-cli)",
@@ -789,7 +792,7 @@ def text_argv(prompt: str, tag: str) -> list[str]:
 def text_call(prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | None, float | None]:
     """One text-only claude call for a prompt that carries all its data (the planner, the judge): returns
     (rc, text, log, cost). Unlike execute() it appends no PROTOCOL (nobody resumes it), writes no `type: run` ledger
-    row, and runs in an empty temp dir, so no project settings load. 4 = claude disabled / policy denied and 7 = out of
+    row, and runs in an empty temp dir, so no project settings load. 4 = claude disabled, 9 = policy denied and 7 = out of
     quota, both without an invocation (text = the reason). The log is RUNS/<stamp>-claude.<tag>.json, a name the ledger
     backfill does not read as a run. The caller checks the hop guard first."""
     agent = ADAPTERS["claude"]
@@ -797,7 +800,7 @@ def text_call(prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | Non
         return 4, f"{agent.name} is disabled on this machine — {DISABLED[agent.name]}", None, None
     pol_ok, pol_why, _ = policy.evaluate(agent.name, os.getcwd(), "ask", prompt_bytes=len(prompt.encode("utf-8")))
     if not pol_ok:
-        return 4, f"policy denied: {pol_why}", None, None
+        return POLICY_DENIED_RC, f"policy denied: {pol_why}", None, None
     if blocked := quota_block(agent.name):
         return 7, blocked, None, None
     binary = agent.resolve()

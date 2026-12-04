@@ -176,7 +176,7 @@ class PolicyEngineTests(OpenBotTestBase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             rc, parsed, _ = runner.execute(runner.ADAPTERS["agy"], o, "hello", None, None)
-        self.assertEqual(rc, 4)
+        self.assertEqual(rc, core.POLICY_DENIED_RC)
         self.assertIsNone(parsed)
         self.assertIn("policy denied", err.getvalue())
         rows = [json.loads(ln) for ln in self.ledger_path.read_text().splitlines() if ln.strip()]
@@ -207,7 +207,9 @@ class AntiSycophancyAndWitnessTests(OpenBotTestBase):
         )
         self.assertIn("### design-critic [Voice 1 · stance=against]", cp)
         self.assertNotIn("As Claude", cp)
+        self.assertIn("I think app.py:1 is broken.", cp)      # the evidence on the self-introduction's line stays
         self.assertIn("Real finding at app.py:2.", cp)
+        self.assertEqual(bp.strip_vendor_markers("I am Copilot.\n  as claude code: see b.py:3\n"), "\n  see b.py:3\n")
 
     def test_live_vendor_blind_label_loop_hash_and_evidence_gated_agree(self) -> None:
         bl = _load_script("bridge_live_ob", "bridge-live")
@@ -513,14 +515,17 @@ class CliSubprocessEndToEndTests(unittest.TestCase):
                     archived = (conv.dir / "transcript.archive.md").read_text(encoding="utf-8")
                     self.assertIn("Original Turn 1 Framing: keep full audit trail " + ("A" * 200), archived)
 
-                # Policy edge cases: boolean max_prompt_bytes ignored, additive defaults.deny_peers preserved
+                # Policy edge cases: additive defaults.deny_peers preserved; a mistyped field denies (fail closed)
                 (root / "policy.json").write_text(json.dumps({
-                    "defaults": {"deny_peers": ["cursor"], "max_prompt_bytes": True},
+                    "defaults": {"deny_peers": ["cursor"]},
                     "repos": {str(root): {"deny_peers": ["copilot"]}},
                 }), encoding="utf-8")
                 self.assertFalse(policy.evaluate("cursor", str(root), "ask")[0])
                 self.assertFalse(policy.evaluate("copilot", str(root), "ask")[0])
                 self.assertTrue(policy.evaluate("claude", str(root), "ask", prompt_bytes=5000)[0])
+                (root / "policy.json").write_text(json.dumps({"defaults": {"max_prompt_bytes": True}}),
+                                                  encoding="utf-8")
+                self.assertFalse(policy.evaluate("claude", str(root), "ask")[0])
 
 
 if __name__ == "__main__":

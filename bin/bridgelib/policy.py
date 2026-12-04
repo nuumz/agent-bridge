@@ -43,15 +43,53 @@ def policy_file() -> Path:
 def load_policy() -> dict[str, Any] | None:
     """Load `policy.json` if present. Raises ValueError if malformed JSON (fail-closed on corrupt policy)."""
     p = policy_file()
-    if not p.is_file():
+    if not p.exists() and not p.is_symlink():
         return None
+    if not p.is_file():                  # a directory, a dangling link, a fifo: present but unreadable — fail closed
+        raise ValueError(f"invalid policy file {p}: not a regular file")
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"invalid policy file {p}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"invalid policy file {p}: top-level JSON value must be an object")
+    problem = _shape_error(data)
+    if problem:                          # a mistyped rule is ignored by nothing: it denies until it is fixed
+        raise ValueError(f"invalid policy file {p}: {problem}")
     return data
+
+
+_LIST_KEYS = ("allow_peers", "deny_peers", "allow_modes", "deny_modes")
+_BOOL_KEYS = ("allow_fetch", "deny_fetch")
+
+
+def _rule_error(where: str, rule: Any) -> str:
+    if not isinstance(rule, dict):
+        return f"{where} must be an object"
+    for k in _LIST_KEYS:
+        if k in rule and not (isinstance(rule[k], list) and all(isinstance(x, str) for x in rule[k])):
+            return f"{where}.{k} must be a list of strings (got {rule[k]!r})"
+    for k in _BOOL_KEYS:
+        if k in rule and not isinstance(rule[k], bool):
+            return f"{where}.{k} must be true or false (got {rule[k]!r})"
+    if "max_prompt_bytes" in rule:
+        v = rule["max_prompt_bytes"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return f"{where}.max_prompt_bytes must be a non-negative integer (got {v!r})"
+    return ""
+
+
+def _shape_error(data: dict[str, Any]) -> str:
+    """The first type error in the policy, or "" — fields this module does not know are left alone."""
+    if "defaults" in data and (err := _rule_error("defaults", data["defaults"])):
+        return err
+    repos = data.get("repos", {})
+    if not isinstance(repos, dict):
+        return "repos must be an object of path → rule"
+    for pat, rule in repos.items():
+        if err := _rule_error(f"repos[{pat!r}]", rule):
+            return err
+    return ""
 
 
 def _canon_glob_pattern(pat: str) -> str:
@@ -73,7 +111,9 @@ def _match_repo_rule(repos: dict[str, Any], workdir: str) -> tuple[str, dict[str
     """Return `(matched_pattern, rule_dict)` with longest canonical prefix or fnmatch match."""
     if not workdir or not isinstance(repos, dict):
         return "", {}
-    canon = os.path.realpath(os.path.expanduser(workdir))
+    # Case-folded on purpose: macOS and Windows volumes are case-insensitive, so `-d …/REPO` reaches the same files as
+    # `…/repo`; every rule only restricts, so matching both spellings is the side that never leaks.
+    canon = os.path.realpath(os.path.expanduser(workdir)).casefold()
     best_key = ""
     best_rule: dict[str, Any] = {}
     best_len = -1
@@ -83,11 +123,11 @@ def _match_repo_rule(repos: dict[str, Any], workdir: str) -> tuple[str, dict[str
         expanded = os.path.expanduser(str(pat))
         if any(ch in expanded for ch in "*?["):
             cglob = _canon_glob_pattern(expanded)
-            if fnmatch.fnmatch(canon, cglob) or fnmatch.fnmatch(canon, expanded):
+            if fnmatch.fnmatchcase(canon, cglob.casefold()) or fnmatch.fnmatchcase(canon, expanded.casefold()):
                 if len(cglob) > best_len:
                     best_key, best_rule, best_len = pat, rule, len(cglob)
         else:
-            rpat = os.path.realpath(expanded)
+            rpat = os.path.realpath(expanded).casefold()
             if canon == rpat or canon.startswith(rpat.rstrip(os.sep) + os.sep):
                 if len(rpat) > best_len:
                     best_key, best_rule, best_len = pat, rule, len(rpat)
