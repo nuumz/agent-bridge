@@ -1,6 +1,11 @@
 ---
 name: simplicity-advocate
 peer: copilot
+stance: against
+tier: deep
+max_budget_usd: 0.60
+allowed_modes: ask,plan
+outputs: findings
 summary: argues the opposite side of the chosen option — steelmans the rejected alternative and names what the chosen one will cost in code, tests and moving parts
 fallback_peer: claude
 ---

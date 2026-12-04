@@ -28,7 +28,7 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 
 ```bash
 ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--role ROLE] [--allow-fetch] [--add-dir p]... [--deny tool]... [-c | --session id]
+          [--role ROLE] [--allow-fetch] [--out FILE] [--memory] [--add-dir p]... [--deny tool]... [-c | --session id]
           [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
 ```
@@ -38,7 +38,12 @@ and records `role` in the ledger and `Conv` state. `--allow-fetch` is explicit o
 `agy` (`read_url(*)` removed from `permissions.deny`; denied by default everywhere, and refused with `-m write`,
 `--text`, or untrusted dispatched runs). `--conv-auto` resumes a prior `conv/<name>` thread only on an unambiguous
 high-confidence match in the same directory and role/kind (printing `[bridge] auto-resuming conv: <name>`; ambiguous or
-low-confidence starts fresh).
+low-confidence starts fresh). `--out FILE` writes the full peer output to `FILE`, records a versioned `sha256` transfer
+manifest (`artifacts` table + MCP `board_artifact`), and prints a compact 15-line digest + handle so callers avoid
+context bloat and detect `[STALE]` disk edits automatically. `--memory` opts into per-repo scoped memory outside the
+checkout (`~/.agent-bridge/state/memory/<repo>.md`), injecting prior durable notes and saving `[[REMEMBER]]` lines.
+Optional `~/.agent-bridge/policy.json` (`bridgelib/policy.py`) enforces per-repo vendor egress (`allow_peers`,
+`deny_peers`, `deny_modes`, `allow_fetch`, `max_prompt_bytes`) before spawning (`exit 4` on denial).
 
 `--text` (claude, `-m ask|plan`): a text-only one-shot for a prompt that carries all its data — no tools, no user
 settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved session, no preamble (implies `--no-board`;

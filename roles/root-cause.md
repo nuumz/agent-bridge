@@ -1,6 +1,11 @@
 ---
 name: root-cause
 peer: copilot
+stance: neutral
+tier: deep
+max_budget_usd: 0.60
+allowed_modes: ask,plan
+outputs: findings
 summary: works backwards from the symptom to the first wrong assumption (5-whys with evidence), separating trigger, contributing factors and root cause
 fallback_peer: claude
 ---

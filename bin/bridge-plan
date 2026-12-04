@@ -72,12 +72,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Installed as a Claude Code plugin, the subagents in agents/ are namespaced `agent-bridge:peer-*`
 SUBAGENT = "agent-bridge:" if "/.claude/plugins/" in str(Path(__file__).resolve()) else ""
 import boardlib  # noqa: E402
-from bridgelib import evidence, judge, ledger, runner, sessions, workskills  # noqa: E402
+from bridgelib import evidence, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
 from bridgelib import grill as grill_plan  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (  # noqa: E402
-    DISABLED, PANELS, PLAN, ROOT, WORK, detach, find_session_card, guarded_rc, hop_active, quota_block, run_tool,
-    session_card_form_home, session_card_path,
+    CITED_PATH_RE, DISABLED, PANELS, PLAN, ROOT, WORK, detach, find_session_card, guarded_rc, hop_active, quota_block,
+    run_tool, session_card_form_home, session_card_path,
 )
 
 def doc_roots(rows: list[dict]) -> list[Path]:
@@ -203,11 +203,12 @@ def _role_meta(name: str) -> dict[str, str]:
         return {}
 
 
-def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None) -> dict:
+def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None, workdir: str = "") -> dict:
     """Resolve (peer, model, role, specialties, avoid, allow_fetch, reason, warnings) for a direct playbook."""
     blocked = blocked or quota_block
     role_name = book.get("role", "").strip()
     rmeta = _role_meta(role_name) if role_name else {}
+    eff_mode = rmeta.get("mode") or book.get("mode") or "ask"
     raw_peers = explicit_peers or book.get("peers") or rmeta.get("peer") or "claude"
     candidates = [p.strip() for p in raw_peers.split(",") if p.strip()]
     for extra in (rmeta.get("fallback_peer", ""), *(book.get("alt_peers") or "").split(",")):
@@ -225,9 +226,13 @@ def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None
             return False, f"disabled ({DISABLED[p]})"
         if p not in ADAPTERS:
             return False, "unknown peer"
+        if workdir:
+            pol_ok, pol_why, _ = policy.evaluate(p, workdir, eff_mode)
+            if not pol_ok:
+                return False, f"policy denied ({pol_why})"
         if blocked(p):
             return False, "out of quota"
-        if not ADAPTERS[p].resolve():
+        if not ADAPTERS[p].remote and not ADAPTERS[p].resolve():
             return False, "binary not installed"
         return True, "ready"
 
@@ -261,12 +266,102 @@ def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None
         "peer": picked,
         "model": model,
         "role": role_name,
-        "mode": rmeta.get("mode") or book.get("mode") or "ask",
+        "stance": rmeta.get("stance", "neutral"),
+        "role_tier": rmeta.get("tier", ""),
+        "max_budget_usd": float(rmeta["max_budget_usd"]) if rmeta.get("max_budget_usd") else None,
+        "mode": eff_mode,
         "allow_fetch": allow_fetch and picked == "agy",
         "specialties": rmeta.get("specialties", ""),
         "avoid": rmeta.get("avoid", ""),
         "reason": why,
         "warnings": warnings,
+    }
+
+
+_REL_FILE_RE = re.compile(r"(?<![\w/.-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,8})(?::\d+(?:-\d+)?)?")
+_ESCALATE_RE = re.compile(
+    r"\b(review|audit|second[- ]opinion|debate|panel|cross[- ]check|architect|security|deadlock|race[- ]condition|"
+    r"consensus|trade[- ]?off|โต้วาที|รีวิว|หลายค่าย|ถกกัน|สถาปัตยกรรม)\b",
+    re.I,
+)
+
+
+def estimate_preflight(request: str, workdir: str, max_budget_usd: float | None = None) -> dict:
+    """Estimate input bytes, tokens, and USD cost from `request` and any readable cited files before spawning."""
+    prompt_bytes = len((request or "").encode("utf-8"))
+    cited_files: list[str] = []
+    file_bytes = 0
+    seen: set[Path] = set()
+    wdir = Path(workdir).resolve() if workdir and Path(workdir).is_dir() else None
+
+    for m in CITED_PATH_RE.finditer(request or ""):
+        raw = re.sub(r"(:\d+(-\d+)?)+$", "", (m.group("quoted") or m.group("bare")).rstrip(".:"))
+        p = Path(raw).expanduser()
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                cited_files.append(str(rp))
+                file_bytes += min(rp.stat().st_size, 200_000)
+
+    if wdir is not None:
+        for m in _REL_FILE_RE.finditer(request or ""):
+            rel = m.group(1)
+            cand = (wdir / rel).resolve()
+            if cand not in seen and cand.is_relative_to(wdir) and cand.is_file():
+                seen.add(cand)
+                cited_files.append(rel)
+                file_bytes += min(cand.stat().st_size, 200_000)
+
+    # Include ~16 KB baseline system/protocol rules per peer call
+    total_bytes = prompt_bytes + file_bytes + 16_384
+    est_tokens = max(1, total_bytes // 4)
+    est_usd = round(est_tokens * 3.0e-6, 4)
+    over_budget = bool(max_budget_usd is not None and est_usd > max_budget_usd)
+    return {
+        "prompt_bytes": prompt_bytes,
+        "cited_files": cited_files,
+        "cited_file_bytes": file_bytes,
+        "est_input_tokens": est_tokens,
+        "est_cost_usd": est_usd,
+        "max_budget_usd": max_budget_usd,
+        "over_budget": over_budget,
+    }
+
+
+def classify_tier(request: str, chosen_kind: str, form: str, preflight: dict,
+                  explicit_peers: str | None = None) -> dict:
+    """RouteLLM / Chief-of-Staff tiered escalation classifier:
+      - Tier 0 (`solo`): localized <=2 files, no web/cross-vendor need -> handle in primary session ($0 extra cost)
+      - Tier 1 (`specialist`): focused single specialist (`web-research`, single-peer review/implement)
+      - Tier 2 (`deliberate`): multi-role panel, fix-flow, multi-peer pipeline, or high-ambiguity architectural debate
+    """
+    peer_list = [p.strip() for p in (explicit_peers or "").split(",") if p.strip()]
+    wants_escalation = bool(_ESCALATE_RE.search(request or ""))
+    if form in ("panel", "fix-flow") or len(peer_list) > 1 or chosen_kind in ("design-decision", "spec-vs-code"):
+        return {
+            "tier": 2,
+            "name": "deliberate",
+            "reason": f"{form} workflow ({chosen_kind}) benefits from multi-perspective cross-examination",
+        }
+    if form == "pipeline":
+        return {
+            "tier": 1,
+            "name": "specialist",
+            "reason": "isolated worktree implementation + verification pipeline",
+        }
+    if chosen_kind == "web-research" or wants_escalation or explicit_peers or len(preflight.get("cited_files", [])) > 2 or len(request or "") >= 320:
+        why = ("live external web/doc research specialist" if chosen_kind == "web-research"
+               else "explicit second-opinion / multi-file scope warrants a dedicated specialist")
+        return {
+            "tier": 1,
+            "name": "specialist",
+            "reason": why,
+        }
+    return {
+        "tier": 0,
+        "name": "solo",
+        "reason": "localized request (<=2 cited files, no cross-vendor/web trigger) — primary agent can answer directly at $0 extra cost; specialist command below is optional",
     }
 
 
@@ -329,6 +424,7 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
             rm = _role_meta(rname)
             role_details.append({
                 "role": rname, "peer": rpeer,
+                "stance": rm.get("stance", "neutral"),
                 "model": rm.get("model", "") if rpeer == rm.get("peer") else "",
                 "specialties": rm.get("specialties", ""),
                 "why": rwhy,
@@ -351,9 +447,19 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
         plist = [p.strip() for p in eff_peers.split(",") if p.strip()]
         specialist = {"form": "fix-flow", "peers": eff_peers, "lead": plist[0] if plist else "claude"}
     else:
-        specialist = _pick_direct_specialist(book, peers)
+        specialist = _pick_direct_specialist(book, peers, workdir=workdir)
         specialist["form"] = "direct"
         warnings.extend(specialist.pop("warnings", []))
+
+    role_budget = specialist.get("max_budget_usd") if isinstance(specialist, dict) else None
+    preflight = estimate_preflight(request, workdir, max_budget_usd=role_budget)
+    if preflight["over_budget"]:
+        warnings.append(
+            f"preflight estimate (${preflight['est_cost_usd']:.4f}, ~{preflight['est_input_tokens']} tok) "
+            f"exceeds role max_budget_usd (${role_budget:.2f}) — consider passing an artifact digest instead of raw files"
+        )
+    tier_info = classify_tier(request, chosen_kind, form, preflight, explicit_peers=peers)
+    providers = {k: v["ready"] for k, v in policy.provider_fingerprint(workdir).items()}
 
     primary_peer = specialist.get("peer") or specialist.get("implementer") or eff_peers.split(",")[0].strip()
     primary_role = specialist.get("role") or ""
@@ -393,6 +499,9 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
         "alternatives": [n for n, _ in ranked[1:3] if n != chosen_kind],
         "level": book.get("level", "confirm"),
         "form": form,
+        "tier": tier_info,
+        "preflight": preflight,
+        "providers": providers,
         "specialist": specialist,
         "continuity": {
             "matching_convs": convs,
@@ -412,6 +521,10 @@ def route_cmd(o) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     sp = res["specialist"]
+    ti = res["tier"]
+    pf = res["preflight"]
+    print(f"tier       Tier {ti['tier']} ({ti['name']}) — {ti['reason']}")
+    print(f"preflight  ~{pf['est_input_tokens']} est tokens (${pf['est_cost_usd']:.4f}), cited_files={len(pf['cited_files'])}")
     print(f"playbook   {res['playbook']} ({res['form']}, {res['level'].upper()}) — {res['summary']}")
     if res["alternatives"]:
         print(f"also fits  {', '.join(res['alternatives'])}")
@@ -511,7 +624,7 @@ def plan(o) -> int:
                "   # without --files + --verify it stops with a session card under work/<name>/")
         via = f'Agent(subagent_type="{SUBAGENT}peer-work", prompt="name={name} dir={o.dir} peers={peers} files=<globs> verify=<cmd> — <task>")'
     else:
-        route_info = _pick_direct_specialist(book, o.peers)
+        route_info = _pick_direct_specialist(book, o.peers, workdir=o.dir)
         peer = route_info["peer"]
         parts = ["ask-agent", peer, "-m", route_info["mode"], "-d", o.dir, "-t", "420"]
         if route_info.get("role"):
@@ -2003,6 +2116,12 @@ def wake_once(o, conn, tid: int, name: str, rows: list[dict], meta: dict) -> tup
     items_of = card_items(wk)
     cards = [{"seq": seq, "item": items_of.get(seq, 1), "question": q} for seq, q in plan_cards(conn, tid)]
     prompt = wake_prompt(name, n, meta, rows, derived, diff, cards, rulings(conn, tid, wk, snap), settle)
+    pol_ok, pol_why, _ = policy.evaluate(
+        "claude", str(meta.get("dir") or ""), "ask", prompt_bytes=len(prompt.encode("utf-8"))
+    )
+    if not pol_ok:
+        print(f"bridge-plan: the planner failed (policy denied: {pol_why}) — nothing applied", file=sys.stderr)
+        return 1, False
     rc, text, _log, cost = runner.text_call(prompt, "plan", o.timeout)
     if rc != 0:
         print(f"bridge-plan: the planner failed (rc {rc}): {(text or '').strip()[:240]} — nothing applied",

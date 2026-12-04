@@ -51,7 +51,7 @@ from bridgelib import judge  # noqa: E402
 from bridgelib.adapters import ADAPTERS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
                             TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
-from bridgelib.runner import (AGREE_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, execute, find_matching_convs,  # noqa: E402
+from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, execute, find_matching_convs,  # noqa: E402
                               list_convs, load_role, print_parsed, protocol, resolve_depth)
 
 # a prompt that leans on an earlier turn; sent with no --conv/--session it reaches a fresh session that has none of
@@ -191,6 +191,10 @@ def main() -> int:
     ap.add_argument("--role", default="", help="specialist persona from roles/<name>.md (also sets default model if -M omitted)")
     ap.add_argument("--allow-fetch", action="store_true",
                     help="opt-in web URL reading (read_url_content) for read-only research runs on peers that support it (agy)")
+    ap.add_argument("--out", default="", metavar="FILE",
+                    help="write full peer answer to FILE, record a sha256 transfer manifest, and print a 15-line digest")
+    ap.add_argument("--memory", action="store_true",
+                    help="opt-in scoped project memory (~/.agent-bridge/state/memory/<repo>.md): inject saved notes and record [[REMEMBER]] lines")
     ap.add_argument("--show", action="store_true", help="with --conv: print the transcript and exit")
     ap.add_argument("-p", "--peers", default="claude,cursor", help="dialog: the two peers, e.g. claude,cursor")
     ap.add_argument("-r", "--rounds", type=int, default=3, help="dialog: max rounds (default 3)")
@@ -357,6 +361,38 @@ def main() -> int:
     if o.json:
         print(log.read_text(encoding="utf-8", errors="replace"))
         return rc
+    if o.out:
+        full_text = parsed.result or ""
+        out_path = Path(o.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(full_text, encoding="utf-8")
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", out_path.stem.lower()).strip("-") or "output"
+        if o.board:
+            with contextlib.closing(boardlib.connect()) as bconn:
+                tname = f"conv:{conv.name}" if conv else "artifacts"
+                tid = boardlib.topic_id(bconn, tname, boardlib.user_identity())
+                manifest = boardlib.artifact_put(
+                    bconn, tid, slug, f"{agent.name}@ask",
+                    content=full_text, file_path=out_path, kind=o.kind or "report", peer=False,
+                )
+        else:
+            import hashlib
+            raw_b = full_text.encode("utf-8")
+            sha = hashlib.sha256(raw_b).hexdigest()
+            manifest = {
+                "handle": f"artifact:{slug}@v1#{sha[:8]}",
+                "bytes": len(raw_b),
+                "sha256": sha,
+                "summary": boardlib.artifact_digest(full_text),
+            }
+        # Route through print_parsed with the 15-line digest so session/tokens/log/citations lines stay identical
+        parsed.result = manifest["summary"]
+        ask_rc = print_parsed(agent, parsed, log, conv)
+        print(f"[bridge] artifact={manifest['handle']} path={out_path} bytes={manifest['bytes']} "
+              f"sha256={manifest['sha256'][:12]}")
+        parsed.result = full_text
+        ask_hit = ASK_RE.search(full_text)
+        return rc or ask_rc or (5 if ask_hit else 0)
     ask_rc = print_parsed(agent, parsed, log, conv)
     return rc or ask_rc
 

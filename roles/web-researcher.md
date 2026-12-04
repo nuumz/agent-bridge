@@ -4,6 +4,12 @@ peer: agy
 model: gemini-4-neon-high
 fallback_peer: claude
 mode: ask
+stance: neutral
+tier: fast
+max_budget_usd: 0.50
+allowed_modes: ask
+allow_fetch: true
+outputs: artifact:research
 specialties: web research, external documentation, API & protocol specs, latest release verification, comparative tool evaluation
 avoid: modifying local code files, git mutations, offline-only codebase refactoring
 summary: searches the live web and reads primary docs/specs via Antigravity to produce cited, date-stamped research findings
