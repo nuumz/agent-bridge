@@ -52,7 +52,9 @@ refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k to
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task** · 127 not installed · 143 killed at `-t`
 (SIGTERM to the run's process group, then SIGKILL for whatever in it ignored that). Every failure prints one `[bridge]
-error: <the peer's own first stderr line>` before the raw dump — scripts (`bridge-panel`) read that line, never the
+error: <reason>` before the raw dump — a non-zero exit: `killed after Ns` at -t, else the peer's own first stderr line
+that is not a `Warning:` (Copilot prints its untrusted-folder warning before the error), else the error its stream reported; an exit 0 the peer reported as an error: that error (stderr there is warnings) —
+and the run's ledger row keeps that reason as `error` — scripts (`bridge-panel`) read that line, never the
 dump. A failed run whose output named a session (a crash, a quota stop, a kill at `-t`, an exit 0 the peer reported as
 an error, a failed narration recovery) also prints `[bridge] resume: ask-agent <peer> -d <dir> [-m <mode>] --session
 <id>`, built by code from that output: always `--session`, never `--conv`, because a thread records a session only on
@@ -113,7 +115,7 @@ How the common options map onto each CLI:
 
 | Option | claude | cursor | copilot | codex |
 |---|---|---|---|---|
-| `-m ask` / `plan` | `--permission-mode plan` | default agent mode + temporary global `Write(**)` + `Shell(git commit)`/`push`/`tag` deny (decision 2026-09-12; `-m write` refuses with exit 6 while held) / `--mode plan` | `--deny-tool=write` + `--deny-tool=shell(git commit)` … and no shell deny: the CLI's own read-only check runs `git log`/`show`/`diff`/`grep -n`/`status`/`blame`, `cat`, `sed -n`, and with `--no-ask-user` refuses what it would ask about — `git log --output=`, `git grep -O`, `rg --pre`, `find -exec`, `git -c`, `git -C`, a redirect (measured on 1.0.112, 2026-11-16). No allow rule: `shell(git log)` would let `--output=` write | `exec --sandbox read-only` (no file writes, no network; read-only shell works) |
+| `-m ask` / `plan` | `--permission-mode plan` | default agent mode + temporary global `Write(**)` + `Shell(git commit)`/`push`/`tag` deny (decision 2026-09-12; `-m write` refuses with exit 6 while held) / `--mode plan` | `--deny-tool=write` + `--deny-tool=shell(git commit)` … and no shell deny: the CLI's own read-only check runs `git log`/`show`/`diff`/`grep -n`/`status`/`blame`, `cat`, `sed -n`, and with `--no-ask-user` refuses what it would ask about — `git log --output=`, `git grep -O`, `rg --pre`, `find -exec`, `git -c`, `git -C`, a redirect (measured on 1.0.112, 2026-11-16). No allow rule: `shell(git log)` would let `--output=` write; `--excluded-tools=task`: its built-in sub-agents outlived the caller's `-t` (measured on 1.0.119, 2026-12-03) | `exec --sandbox read-only` (no file writes, no network; read-only shell works) |
 | `-m write` | `--permission-mode acceptEdits` (+ `--disallowed-tools Bash(git restore:*)…` outside a bridge-owned worktree) | `--force` + a temporary global deny `Shell(git commit)`/`push`/`tag` (+ `restore`/`checkout`/… outside a bridge-owned worktree) | `--allow-all-tools` + `--deny-tool=shell(git commit)` … (+ `shell(git restore)`… outside a bridge-owned worktree) | `exec --sandbox workspace-write` (no network; `restore`/`checkout`/… are prompt-only outside a bridge-owned worktree — no deny flag) |
 | git commit/push/tag denied by | `--disallowed-tools Bash(git commit:*)…` + PreToolUse hook | `permissions.deny` in `~/.cursor/cli-config.json` (an ask, plan or write run holds the three entries and their `git -C` / `-c` / `--git-dir` / `--work-tree` forms for its duration) | `--deny-tool=shell(git …)` in every mode; a write run also denies the `git -C` / `-c` / `--git-dir` / `--work-tree` forms, in a bridge-owned worktree too (a read-only run leaves `git -C` to the read-only check, which refuses it even for a read; the preamble says so) | the sandbox: Codex keeps `<root>/.git` of every writable root read-only in `workspace-write` (protected metadata paths `.git`, `.agents`, `.codex`, `.aws` in codex-rs `protocol/src/permissions.rs`), so a commit cannot land; `push` has no network |
 | `-M model` | `--model` | `--model` (always passed: `auto` unless `-M`, so the app's last pick in cli-config.json never leaks in) | `--model=` | `--model` |
@@ -166,7 +168,11 @@ the real binary on loopback.
 `.git` file), existing `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.github/copilot-instructions.md` files from root
 to cwd, access roots and mode limits. It points to native instruction/skill discovery rather than copying rules or
 creating a context tree. This is an inventory, not proof of loaded instructions. It does not enable `--trust-folder`,
-`--allow-all-paths` or extra roots; a read-only run's shell is what the CLI's own read-only check allows (table above). Supply external evidence explicitly or grant a specific root with
+`--allow-all-paths` or extra roots, but one: an `ask`/`plan` run also gets `--add-dir=` the real path of
+`~/.copilot/instructions`, because the CLI names its `applyTo` files by that path and refused each read without it
+(2026-12-03). A `write` run does not: under `--allow-all-tools` its shell writes into any added root, and
+`--deny-tool=write(<dir>/**)` binds the file tools only (measured on 1.0.119, 2026-12-04). A read-only run's shell is
+what the CLI's own read-only check allows (table above). Supply external evidence explicitly or grant a specific root with
 `--add-dir`; the peer must not retry a denied tool or bypass a denied path. Essential missing access uses `[[ASK]]`.
 Because the bootstrap leads every prompt, a new Copilot or Claude session gets `--name "bridge · <conv>: <task's first
 line>"` (80 chars max) — unnamed, the session lists title every run after the preamble (`(Bridge workspace bootstrap`,
@@ -227,7 +233,7 @@ Since 2026-10-24 the **adapter conformance kit** (`tests/test_adapter_conformanc
 `tests/fakebin/`) runs every adapter through one suite: the flags per mode in the CLI's own syntax, `--add-dir` /
 `-M` / `--session` / `-c` pass-through, parse of a fixture, and the whole `ask-agent` run — the `[bridge]` line, argv
 identical to `--dry-run`, the peer's environment (hop marker, identity, no caller session), crash → exit 1 with the
-peer's own first stderr line, quota → exit 7 + fail-fast + `--ignore-quota`, timeout → exit 143 with the whole process
+peer's own first stderr line that is not a warning, quota → exit 7 + fail-fast + `--ignore-quota`, timeout → exit 143 with the whole process
 group gone, `[[ASK]]` → exit 5, and the `--list` version probe (a CLI whose `--version` says nothing shows
 `unknown version`). A renamed flag fails there, not in a run log. The kit's first run found that the Cursor read-only
 hold crashed on a machine with no `~/.cursor/` yet: the hold now creates the file and the last holder removes it again.
@@ -791,7 +797,7 @@ roots, a shell or an MCP its mode denies — read from the row's `ask` text), `m
 much the run did), `cites` (file:line citations in the answer that resolve / made, counted only from rows whose
 `citations_rev` is the resolver's current `evidence.RESOLVER_REV` — bumped with any resolver change, because an older
 resolver's misses were not the peer's; every run row carries `citations_ok/total`, `citations_rev`, `tool_calls`,
-`tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`), `miss` (replies refused for
+`tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`, `error`), `miss` (replies refused for
 missing the requested shape), `blk` (blocked replies), `decl` (the same request missed twice), `kept` (verdicts).
 Board rows carry a peer family, no role, so they sit under `board`. Suggestions name the better peer in the same row
 (≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3), two shape misses, asked back in
@@ -911,7 +917,9 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    run is the one the branch was cut from, not today's HEAD.
 2. **Write** — the implementer (first of `-p`, or `--implementer`) runs `ask-agent -m write` in the worktree with the
    task + agreement + an optional **work-skill** addendum (`work-skills/*.md`, auto-picked from task/files/verify or
-   `--skill`; `--skill none` disables). Write mode pre-approves the build/test runners
+   `--skill`; `--skill none` disables). The prompt names the run's `-t` limit and keeps the implementer's own test runs
+   to `--verify` or narrower, whatever the repo's notes ask: a run killed at `-t` loses its round. Write mode
+   pre-approves the build/test runners
    (`CLAUDE_WRITE_BASH`: mvn/gradle/bun/npm/npx/tsc/pytest/ruff/go/cargo/make + `git add/restore`); commit/push/tag
    stay denied.
 3. **Verify** — the `--verify` command runs in the worktree by the script, not by a model; touched files (diff + untracked)

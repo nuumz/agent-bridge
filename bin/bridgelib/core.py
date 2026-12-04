@@ -365,13 +365,14 @@ def dirty_paths(path: str) -> list[str]:
 
 
 def err_summary(err: Path, fallback: str = "") -> str:
-    """First informative stderr line of a run (the peer's own message, not the bridge's dump)."""
+    """First informative stderr line of a run (the peer's own message, not the bridge's dump). A warning is not one:
+    Copilot prints its untrusted-folder warning first and the error that ended the run after it (2026-12-04)."""
     try:
         lines = [ln.strip() for ln in err.read_text(errors="replace").splitlines()]
     except OSError:
         return fallback
     for ln in lines:
-        if ln and not ln.startswith(("[bridge]", "ask-agent:", "{", "(node:")):
+        if ln and not ln.startswith(("[bridge]", "ask-agent:", "{", "(node:", "Warning:")):
             return ln[:240]
     return fallback
 
