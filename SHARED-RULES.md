@@ -873,7 +873,9 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    run is the one the branch was cut from, not today's HEAD.
 2. **Write** — the implementer (first of `-p`, or `--implementer`) runs `ask-agent -m write` in the worktree with the
    task + agreement + an optional **work-skill** addendum (`work-skills/*.md`, auto-picked from task/files/verify or
-   `--skill`; `--skill none` disables). Write mode pre-approves the build/test runners
+   `--skill`; `--skill none` disables). The prompt names the run's `-t` limit and keeps the implementer's own test runs
+   to `--verify` or narrower, whatever the repo's notes ask: a run killed at `-t` loses its round. Write mode
+   pre-approves the build/test runners
    (`CLAUDE_WRITE_BASH`: mvn/gradle/bun/npm/npx/tsc/pytest/ruff/go/cargo/make + `git add/restore`); commit/push/tag
    stay denied.
 3. **Verify** — the `--verify` command runs in the worktree by the script, not by a model; touched files (diff + untracked)

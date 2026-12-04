@@ -189,6 +189,13 @@ class EarlierAttempt(unittest.TestCase):
         report = d / "work" / "w" / "report.md"
         return prompts[0] if prompts else "", report.read_text() if report.is_file() else "", wt, rc
 
+    def test_the_implementer_is_told_its_time_limit_and_to_test_no_wider_than_verify(self):
+        # a run killed at -t loses its work: the implementer must not spend it on a suite wider than --verify
+        o = argparse.Namespace(name="w", task="t", verify="pytest -q tests/test_x.py", timeout=900)
+        prompt = _load().write_prompt(o, ["src/x.py"], 1, "")
+        self.assertIn("stopped at 900s", prompt)
+        self.assertIn("never a broader suite", prompt)
+
     def test_the_implementer_is_told_what_the_worktree_carries(self):
         with tempfile.TemporaryDirectory() as d:
             prompt, report, wt, _ = self.start(Path(d), fresh=False)
