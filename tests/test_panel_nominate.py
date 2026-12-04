@@ -231,6 +231,8 @@ class Run(unittest.TestCase):
     def run_panel(self, roles, peers, peer_fn, *flags, bp=None):
         bp = bp or _load("bridge-panel")
         calls = []
+        # the role files as they are, on the peers ROLES names: a test must not move when a role file does
+        pinned = {n: {**r, **ROLES.get(n, {})} for n, r in bp.load_roles().items()}
 
         def ask(peer, conv, prompt, o, *a, **k):
             calls.append((peer, conv))
@@ -257,6 +259,7 @@ class Run(unittest.TestCase):
             ]
             with (
                 mock.patch.object(bp, "PANELS", root / "panel"),
+                mock.patch.object(bp, "load_roles", return_value=pinned),
                 mock.patch.object(sys, "argv", argv),
                 mock.patch.object(bp, "hop_active", return_value=False),
                 mock.patch.object(bp, "ask", side_effect=ask),
