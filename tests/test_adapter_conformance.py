@@ -38,10 +38,24 @@ class Within(tuple):
     """(flag, entry): `entry` is one of the comma-joined values that follows `flag` — how Claude lists tools."""
 
 
+class InSetting(tuple):
+    """(path, want): inside the JSON object after `--settings`, `want` is in the list (or equals the scalar) at `path`."""
+
+
 def present(argv: list[str], item) -> bool:
     if isinstance(item, Within):
         flag, entry = item
         return flag in argv and entry in argv[argv.index(flag) + 1].split(",")
+    if isinstance(item, InSetting):
+        path, want = item
+        if "--settings" not in argv:
+            return False
+        cur = json.loads(argv[argv.index("--settings") + 1])
+        for k in path.split("."):
+            if not isinstance(cur, dict) or k not in cur:
+                return False
+            cur = cur[k]
+        return (want in cur) if isinstance(cur, list) else (cur == want)
     if isinstance(item, tuple):                            # a contiguous subsequence of argv
         n = len(item)
         return any(tuple(argv[i:i + n]) == item for i in range(len(argv) - n + 1))
@@ -110,6 +124,37 @@ EXPECT = {
         resume=lambda s: ("resume", s), cont=("resume", "--last"),
         quota="You've hit your usage limit. Try again in 3 hours.",
     ),
+    "agy": dict(
+        output=("--output-format", "stream-json"), prompt_flag="--print=",
+        modes={"ask": dict(has=["--sandbox", InSetting(("agentMode", "")), InSetting(("toolPermission", "request-review")),
+                                InSetting(("allowNonWorkspaceAccess", False)),
+                                InSetting(("permissions.deny", "write_file(*)")),
+                                InSetting(("permissions.deny", "mcp(*)"))],
+                           not_=[("--mode", "accept-edits"), ("--mode", "plan"), "--dangerously-skip-permissions"]),
+               "plan": dict(has=[("--mode", "plan"), "--sandbox", InSetting(("agentMode", "plan")),
+                                 InSetting(("toolPermission", "request-review")),
+                                 InSetting(("allowNonWorkspaceAccess", False)),
+                                 InSetting(("permissions.deny", "write_file(*)")),
+                                 InSetting(("permissions.deny", "mcp(*)"))],
+                            not_=[("--mode", "accept-edits"), "--dangerously-skip-permissions"]),
+               "write": dict(has=[("--mode", "accept-edits"), "--sandbox", InSetting(("agentMode", "accept-edits")),
+                                  InSetting(("toolPermission", "proceed-in-sandbox")),
+                                  InSetting(("allowNonWorkspaceAccess", False)),
+                                  InSetting(("permissions.deny", "mcp(*)"))],
+                             not_=[("--mode", "plan"), "--dangerously-skip-permissions",
+                                   InSetting(("permissions.deny", "write_file(*)"))])},
+        board_ask=dict(has=["--sandbox", InSetting(("toolPermission", "request-review")),
+                            InSetting(("allowNonWorkspaceAccess", False)),
+                            InSetting(("permissions.deny", "write_file(*)")),
+                            InSetting(("permissions.allow", "mcp(bridge/*)"))],
+                       not_=[("--mode", "accept-edits"), "--dangerously-skip-permissions",
+                             InSetting(("permissions.deny", "mcp(*)"))]),
+        git_deny=lambda c: InSetting(("permissions.deny", f"command({c})")), hold=None,
+        add_dir=lambda d: ("--add-dir", d), model=lambda m: ("--model", m),
+        resume=lambda s: ("--resume", s), cont="--continue",
+        # unverified live: exact agy 1.5.22 quota wording not yet captured
+        quota="RESOURCE_EXHAUSTED: quota exceeded for this model",
+    ),
     "a2a": dict(
         output="send", prompt_flag="--",
         modes={"ask": dict(has=[("--mode", "ask")], not_=[("--mode", "write")]),
@@ -166,7 +211,8 @@ class Conformance(unittest.TestCase):
 
     def env(self, **extra: str) -> dict[str, str]:
         # the outer shell's bridge, stub and Codex-home variables would script the run from outside the test
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_BRIDGE_", "FAKEBIN_", "CODEX_HOME"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("AGENT_BRIDGE_", "FAKEBIN_", "CODEX_HOME", "ANTIGRAVITY_HOME"))}
         env.update({"PATH": f"{self.bindir}{os.pathsep}{env.get('PATH', '')}", "HOME": str(self.home),
                     "USER": "tester", "FAKEBIN_LOG": str(self.log)})
         env.update(extra)
@@ -212,7 +258,11 @@ class Conformance(unittest.TestCase):
                 self.assertTrue(present(argv, item), (mode, item, argv))
             for item in rule["not_"]:
                 self.assertFalse(present(argv, item), (mode, item, argv))
-            self.assertEqual(argv[-2], x["prompt_flag"], "the prompt is the last argument, after its flag")
+            if x["prompt_flag"].endswith("="):
+                self.assertTrue(argv[-1].startswith(x["prompt_flag"]),
+                                "the prompt is the last argument, attached to its flag")
+            else:
+                self.assertEqual(argv[-2], x["prompt_flag"], "the prompt is the last argument, after its flag")
             self.assertIn(PROMPT, argv[-1])
             self.assertIn("Bridge protocol", argv[-1], "the protocol suffix rides on the prompt")
             if agent.supports_deny:

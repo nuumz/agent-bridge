@@ -16,6 +16,7 @@ Owner-facing docs are in English; user-facing replies follow each agent's own la
 | Cursor Agent | `cursor-agent` | `ask-cursor` | Second opinion from another model family (the bridge starts it on `auto`; `-M` picks a model), isolated worktree runs |
 | Copilot CLI | `copilot` (`@github/copilot`) | `ask-copilot` | Bounded analysis/review, targeted implementation and improvements via `bridge-work`, GitHub-native tasks |
 | Codex CLI | `codex` (`@openai/codex`) | `ask-codex` | A third model family for a second opinion; sandboxed read-only analysis (`codex exec --sandbox read-only`, no network); not yet verified on a real CLI (§2) |
+| Antigravity CLI | `agy` (Google Antigravity) | `ask-agy` | Google Gemini/Antigravity model family; `--sandbox` + per-run `--settings` (`toolPermission: request-review`, `allowNonWorkspaceAccess: false`, `permissions.deny` verified on `agy 1.5.22`; `-m write` refuses dirty checkout exit 6; `bridge-sync` registers `bridge` MCP via `agy mcp add`) |
 | A2A remote | `bridge-a2a` (the bridge's own client, to any Agent2Agent server — another bridge, or anything that serves an agent card) | `ask-agent a2a` | An agent on another machine: a second bridge's peers, or a non-bridge A2A agent; its own rails apply there (`docs/PROTOCOL.md` §10.4, SECURITY.md) |
 
 `ask-agent --list` shows which peers are installed and logged in (version column: what `--version` says, or
@@ -26,16 +27,24 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 ## 2. Bridge command
 
 ```bash
-ask-agent <claude|cursor|copilot|codex|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--add-dir p]... [--deny tool]... [-c | --session id] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
+ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
+          [--role ROLE] [--allow-fetch] [--add-dir p]... [--deny tool]... [-c | --session id]
+          [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
 ```
+
+`--role ROLE` injects the persona prompt and default model (`-M` overrides) from `~/.agent-bridge/roles/<ROLE>.md`
+and records `role` in the ledger and `Conv` state. `--allow-fetch` is explicit opt-in for read-only web research on
+`agy` (`read_url(*)` removed from `permissions.deny`; denied by default everywhere, and refused with `-m write`,
+`--text`, or untrusted dispatched runs). `--conv-auto` resumes a prior `conv/<name>` thread only on an unambiguous
+high-confidence match in the same directory and role/kind (printing `[bridge] auto-resuming conv: <name>`; ambiguous or
+low-confidence starts fresh).
 
 `--text` (claude, `-m ask|plan`): a text-only one-shot for a prompt that carries all its data — no tools, no user
 settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved session, no preamble (implies `--no-board`;
 refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
-Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex write refused ·
+Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task** · 127 not installed · 143 killed at `-t`
 (SIGTERM to the run's process group, then SIGKILL for whatever in it ignored that). Every failure prints one `[bridge]
 error: <the peer's own first stderr line>` before the raw dump — scripts (`bridge-panel`) read that line, never the
@@ -185,6 +194,11 @@ unknown. Reported premium usage is not dollars or a quality score and is not ass
 Backfill keeps the exit status a live row recorded for the same log (`rc_source: live`) instead of re-deriving it.
 A playbook may list `alt_peers` (e.g. `implement`: `cursor,copilot`); `bridge-plan plan` prints them when `-p` is not
 given — a suggestion only, `-p` stays the egress gate.
+**Specialist routing & session continuity** (`bridge-plan route "<request>" [-d DIR] [-p PEERS] [--json]`): resolves the
+matching playbook, specialist agent, model (`-M`), role (`--role`), work skill (`--skill`), `--allow-fetch` need, live
+room peers (`boardlib.peers_list`), matching saved `Conv` threads in the same directory/role/kind, and warnings for
+off-specialty picks (such as running web research on an offline sandbox or a panel lacking cross-model diversity).
+`bridge-plan` also includes these continuity hints (`--conv <name>` / `bridge-live send`) directly in `plan` output.
 Use verified findings (`bridge-plan mark`) and work verify/review results for quality.
 
 Cursor read-only detail: `-m ask` holds `Write(**)` plus denials for write-capable Shell commands (`printf`/`tee`/`cp`/`mv`/`rm`/…)
@@ -250,6 +264,11 @@ It prints one target with its evidence and exits 0, or prints `spawn fresh` (sta
 several sessions claim, match or relate to the topic, or when no live session owns a claim and a claim names a session
 that is not live. A transcript that is missing or unreadable makes the session `OCCUPIED`. `--json` returns the same
 data.
+
+**Audience, contracts & closure** (`boardlib.py`, `bridge-board`, `bridge-live`):
+- `board_post` requires `to=` for both `request` (plus `shape:`) and `handoff`, rejects `@role` targets with no active holder in topics that have members, and returns `delivered_to` plus warnings when an explicit target is unreachable or `reply_to` answers another peer's open obligation.
+- `board_status` reports active topic `listeners`, `obligations_to_me` (`request` + `handoff`), `awaiting_from_others`, and per-topic `closure` readiness (`owners`, `next_action`, `open_tasks`, `open_obligations`, `needs_summary`). `close_topic_as` refuses while `queued`/`claimed` tasks remain open on the topic.
+- `bridge-board dispatch` routes `assignee="any"` tasks to idle non-quota specialists by `role:` header and `ledger.classify()` (e.g. `web-research` → `agy`/`claude` before offline `codex`) and includes topic listeners + close instructions in dispatched prompts. `bridge-live` injects the room's listener roster into turn-1 framing and notifies running peers when listeners join or leave.
 
 **Data egress.** Every bridged call sends the prompt and the files the peer reads to that vendor's cloud.
 Which vendors may see which code is the machine owner's policy — keep it in your own rules (`CLAUDE.md`, the
@@ -461,9 +480,10 @@ whatever its env says.
   and a one-shot dispatch names on stderr each queued task it did not start and why; a dead worker fails its task,
   an expired lease (1500 s) re-queues a claimed task that has no live worker.
 - **Turns — a peer that is not running joins a room by the request.** A `request` with
-  `to=claude|cursor|copilot|codex|a2a` (a family, not a running identity) is queued as a task in that topic for that family (`request_seq` links them;
+  `to=claude|cursor|copilot|codex|agy|a2a` (a family, not a running identity) is queued as a task in that topic for that family (`request_seq` links them;
   optional header lines `dir:` for the workspace and `mode: ask|plan|write`), and starts when a human runs
-  `bridge-board dispatch` (every enabled family by default, `a2a` when `AGENT_BRIDGE_A2A_URL` is set; `--agents`
+  `bridge-board dispatch` (every enabled family by default except `agy`, which runs only when `--agents` names it;
+  `a2a` when `AGENT_BRIDGE_A2A_URL` is set; `--agents`
   narrows it and must name known families) — one run, identity `<family>:task<N>`, told it is answering request seq
   N from whom, in
   which shape. Only the user, the primary or the topic's leader may call a turn (each is a full run; a member's
@@ -516,10 +536,10 @@ whatever its env says.
 ~/.agent-bridge/                 the checkout — source only
   bin/ask-agent       the bridge (python3); one adapter per peer CLI
   bin/ask-claude      = ask-agent claude        bin/ask-cursor  = ask-agent cursor
-  bin/ask-copilot     = ask-agent copilot       bin/ask-codex   = ask-agent codex
+  bin/ask-copilot     = ask-agent copilot       bin/ask-codex   = ask-agent codex       bin/ask-agy = ask-agent agy
   bin/bridge-a2a      A2A transport: `serve` (the bridge as an Agent2Agent agent over HTTP, loopback + bearer tokens),
                       `send` (the client `ask-agent a2a` runs), `client add|list|remove`, `card`, `stop`, `status`
-  bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/A2A)
+  bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)
                       · a2a.py (the A2A ↔ board mapping, server handler and client)
                       · runner.py (process group + timeout, board registration, threads, execute) · grill.py (grill-plan
                       recommend/card section for bridge-plan) · protocol.py (the message envelope of docs/PROTOCOL.md:
@@ -532,7 +552,8 @@ whatever its env says.
   bin/bridge-board    shared board: MCP server (`serve`), human CLI (status/post/read/tail/task), `dispatch`, `gc`
   bin/boardlib.py     SQLite schema + operations shared by bridge-board and ask-agent
   agents/             Claude Code subagent wrappers peer-ask.md / peer-panel.md / peer-work.md / peer-fix.md (linked into
-                      ~/.claude/agents/ by bridge-sync): a bridged call spawned like any other subagent
+                      ~/.claude/agents/ by bridge-sync): a bridged call spawned like any other subagent; peer-board.md
+                      answers the board posts waiting for the session (answer/note/blocked only, no turns, no commands)
   roles/              panel personas (§9)
   playbooks/          playbook catalog (kind · session depth · roles) — core catalog, not a per-job card
   work-skills/        capability packs for bridge-work (impl-test · impl-mapper · …) — policy on the write/review prompts
@@ -581,7 +602,7 @@ With the board on (default) every thread is also a board topic `conv:<name>`; wi
 | Live, both agents running at once, outside a thread | §6 shared board (`bridge` MCP) | post / read / wait on any topic; identity is server-derived |
 | Bring Cursor or Copilot into a live room for one turn | `bridge-live send <room> "shape: …\n<ask>" -k request --to cursor` (returns at once, exit 0; or `board_post` the same), then `bridge-board dispatch --agents cursor` | The request is queued as that family's task in the room (§6 turns), with the room's `dir:` added when the message has none; `dispatch` starts one `ask-agent cursor` run that reads the room as its family, answers `reply_to` the request in its shape — closing request and task together — and ends. The live Claude peers see the answer like any post addressed to the requester |
 | One peer talks to one other agent (or the user) in private, while both run | `board_open dm:<me>+<them>` then post with `to=<them>` / `board_wait` (mention) | A 1:1 topic with exactly those two as members; a peer may open it only with the user or an agent it already shares a topic with (§6). A `request` there carries `shape:` and stays open until the other side replies `answer`/`done`/`blocked` to its seq |
-| Talk to **persistent** peers over time — with you, and with each other in a room (Claude; Copilot with `--agent copilot`: read-only, posts as `copilot@live:<peer>`, every permission refused unless `--ask-user` turns one shell command at a time into a card the user answers `[[ALLOW]]` / `[[DENY]]`) | `bridge-live start <peer> [--agent claude\|copilot] [--room R] [--role ROLE] -d DIR` · `bridge-live send <room> "…" [--to X] [-k note\|question\|request\|decision] [--until-quiet]` · `stop <peer\|room>` · `ls` | A detached broker per peer holds one `claude -p --input-format stream-json` process, so turn 2+ reads the rules from a warm cache. Room `live:<R>` (default R = peer name) has the caller as leader and each peer as a member under its `--role`, so `--to @design-critic` reaches it. A peer is fed what reaches it (§6 addressing: to it, its role, everyone, or a reply to its post) — your notes, `user:*` decisions as *Moderator*, the other peers' answers labelled `[author · kind · seq N → to]` — batched into one turn when several queued; replies go back as kind=answer `reply_to=<last seq fed>`, addressed to that post's author unless it is the user. An answer to posts from several authors (or from the user) goes to everyone, and a `request` in the batch is what the answer replies to. Two peers in one room therefore argue between themselves without waking a third; a `send --to` waits only for the peers it reaches (`@<role>` = the holders of that role); `--role leader` loads the persona but never the board role; a `[[STOP]]` decision ends the peers it reaches (`send -k decision "[[STOP]]"` to all, `--to X` for one); a peer that ended on `[[AGREE]]` is not woken by agreement echoes, which is how a room goes quiet. `--role` loads a `roles/*.md` persona. `start` again resumes the peer's session (`--fresh` opts out) and delivers what the room said while it was away; a backlog `[[STOP]]` is ignored. Guards per peer: `--max-turns 20` · `--idle 3600` · `--turn-timeout 600` (kills the stuck turn, resumes the session once, stops on a second timeout) · `--budget USD` only when given (API list price — an estimate on a subscription login, so never a default stop) · a `user:*` `[[STOP]]` decision ends the room. A peer at its turn cap with work still queued does not leave: it posts a decision card to the user (kind=request, `to=user:*`) and pauses (`status: paused`, still in the room); a `user:*` decision with `[[EXTEND]]` (+`--extend 10` turns) or `[[EXTEND turns=N]]` raises its cap (a system line `reply_to` the decision, the card closed `done`) and the queued turn runs — a grant that replies to one peer's card extends that peer only, and any other user reply that closes the card (answer, decision, done, blocked) re-posts it (a note or question to it is fed as usual); nobody answering within `--idle` ends it. A reply ending with `[[DONE]]` marks the work done; every `left:` reason ends `; work done` (last reply `[[DONE]]`, nothing queued) or `; not finished`, and a `left:` line caused by a `[[STOP]]` replies to it, so `send "[[STOP]]" -k decision` returns once each peer it reached has left. One ledger row per turn (conv `live:<R>`; an abandoned turn is rc 143, cost null). Cursor/Copilot have no streaming-stdin mode — use `--conv` |
+| Talk to **persistent** peers over time — with you, and with each other in a room (Claude; Copilot with `--agent copilot` and Antigravity with `--agent agy`: read-only over ACP, posts as `<agent>@live:<peer>`, every permission refused unless `--ask-user` turns one shell command at a time into a card the user answers `[[ALLOW]]` / `[[DENY]]`; remote A2A peer with `--agent a2a --remote URL [--remote-to agy] [--pin]`: advisor-only, SSE + polling fallback, Agent Card HMAC/TOFU verification, local dir never sent, untrusted framing + `[[ALLOW]]`/`[[STOP]]` scrubbing + cross-node `[mesh origin=... id=...]` dedupe) | `bridge-live start <peer> [--agent claude\|copilot\|agy\|a2a] [--remote URL] [--pin] [--room R] [--role ROLE] -d DIR` · `bridge-live send <room> "…" [--to X] [-k note\|question\|request\|decision] [--until-quiet]` · `stop <peer\|room>` · `ls` | A detached broker per peer holds one `claude -p --input-format stream-json` process, so turn 2+ reads the rules from a warm cache. Room `live:<R>` (default R = peer name) has the caller as leader and each peer as a member under its `--role`, so `--to @design-critic` reaches it. A peer is fed what reaches it (§6 addressing: to it, its role, everyone, or a reply to its post) — your notes, `user:*` decisions as *Moderator*, the other peers' answers labelled `[author · kind · seq N → to]` — batched into one turn when several queued; replies go back as kind=answer `reply_to=<last seq fed>`, addressed to that post's author unless it is the user. An answer to posts from several authors (or from the user) goes to everyone, and a `request` in the batch is what the answer replies to. Two peers in one room therefore argue between themselves without waking a third; a `send --to` waits only for the peers it reaches (`@<role>` = the holders of that role); `--role leader` loads the persona but never the board role; a `[[STOP]]` decision ends the peers it reaches (`send -k decision "[[STOP]]"` to all, `--to X` for one); a peer that ended on `[[AGREE]]` is not woken by agreement echoes, which is how a room goes quiet. `--role` loads a `roles/*.md` persona. `start` again resumes the peer's session (`--fresh` opts out) and delivers what the room said while it was away; a backlog `[[STOP]]` is ignored. Guards per peer: `--max-turns 20` · `--idle 3600` · `--turn-timeout 600` (kills the stuck turn, resumes the session once, stops on a second timeout) · `--budget USD` only when given (API list price — an estimate on a subscription login, so never a default stop) · a `user:*` `[[STOP]]` decision ends the room. A peer at its turn cap with work still queued does not leave: it posts a decision card to the user (kind=request, `to=user:*`) and pauses (`status: paused`, still in the room); a `user:*` decision with `[[EXTEND]]` (+`--extend 10` turns) or `[[EXTEND turns=N]]` raises its cap (a system line `reply_to` the decision, the card closed `done`) and the queued turn runs — a grant that replies to one peer's card extends that peer only, and any other user reply that closes the card (answer, decision, done, blocked) re-posts it (a note or question to it is fed as usual); nobody answering within `--idle` ends it. A reply ending with `[[DONE]]` marks the work done; every `left:` reason ends `; work done` (last reply `[[DONE]]`, nothing queued) or `; not finished`, and a `left:` line caused by a `[[STOP]]` replies to it, so `send "[[STOP]]" -k decision` returns once each peer it reached has left. One ledger row per turn (conv `live:<R>`; an abandoned turn is rc 143, cost null). Cursor/Copilot have no streaming-stdin mode — use `--conv` |
 
 Rules: a dialog is 2 × rounds peer calls — background only; each side is a normal bridged run (same egress rule, same deny
 lists). Measured 2026-09-12 (probe repo, real CLIs): 13–28 s and ~22 k Cursor input tokens per turn, Claude $0.10–0.52
@@ -618,6 +639,7 @@ board topic `conv:panel-<name>-<role>`; the plan and the report are posted to `p
 | `as-built-realist` | claude · session default | what the code on the named branches has today; per option, the work a developer must do first and what it silently assumes has landed |
 | `reliability-critic` | copilot · account default | timeouts, retries, partial failure, idempotency, hot-path cost when a dependency, cache or session is unavailable |
 | `simplicity-advocate` | copilot · account default | argues against the chosen option: steelmans the rejected one and counts what the chosen one costs in classes, calls, tests |
+| `web-researcher` | agy · `gemini-4-neon-high` | current docs, release notes, CVEs and live URL lookups (explicit `--allow-fetch`; fallback `claude`) |
 | `implementer` | cursor · `auto` | smallest change, real callers, the test that fails without the fix |
 
 Cursor and Copilot roles carry `fallback_peer: claude`: when the role's own peer fails (exit 7 quota, crash) and `claude`

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Stub `agy` for tests — validates `agy 1.5.22` print-mode flag rules before delegating to _fakebin.py."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _fakebin  # noqa: E402
+
+BOOL_FLAGS = {
+    "--sandbox", "--continue", "-c", "--dangerously-skip-permissions",
+    "--disable-slash-commands", "--new-project", "--remote-agent", "--remote-control",
+}
+VALUE_FLAGS = {
+    "--output-format", "--input-format", "--mode", "--model", "--add-dir",
+    "--resume", "--conversation", "-r", "--settings", "--effort", "--agent",
+    "--json-schema", "--print-timeout", "--project", "--log-file",
+}
+PROMPT_FLAGS = {"-p", "--print", "--prompt"}
+
+
+ACP_BOOL_FLAGS = {
+    "--sandbox", "--process-per-session", "--stdio", "--dangerously-skip-permissions",
+    "--disable-telemetry", "--include-default-customizations", "--login",
+}
+ACP_VALUE_FLAGS = {
+    "--add-dir", "--agent", "--log-file", "--cli_log_file", "--app-data-dir",
+    "--gemini-dir", "--ide-mcp-port",
+}
+
+
+def _validate_acp(argv: list[str]) -> str | None:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        flag, eq, _ = arg.partition("=")
+        if flag in ACP_BOOL_FLAGS:
+            pass
+        elif flag in ACP_VALUE_FLAGS:
+            if not eq:
+                if i + 1 >= len(argv):
+                    return f"Error: flag {flag} requires a value"
+                i += 1
+        else:
+            return f'Error: unknown acp flag "{arg}"'
+        i += 1
+    return None
+
+
+def _validate(argv: list[str]) -> str | None:
+    if argv == ["--version"]:
+        return None
+    if argv and argv[0] == "acp":
+        return _validate_acp(argv[1:])
+    i = 0
+    saw_prompt = False
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            extra = argv[i + 1] if i + 1 < len(argv) else "--"
+            return f'Error: unexpected argument "{extra}"'
+        if not arg.startswith("-"):
+            return f'Error: unexpected argument "{arg}"'
+        flag, eq, val = arg.partition("=")
+        if flag in PROMPT_FLAGS:
+            if eq:
+                prompt = val
+            else:
+                if i + 1 >= len(argv) or argv[i + 1] == "--":
+                    bad = argv[i + 2] if i + 2 < len(argv) else (argv[i + 1] if i + 1 < len(argv) else flag)
+                    return f'Error: unexpected argument "{bad}"' if i + 1 < len(argv) else f"Error: flag {flag} requires a value"
+                i += 1
+                prompt = argv[i]
+            if not prompt:
+                return f"Error: flag {flag} requires a non-empty prompt"
+            saw_prompt = True
+        elif flag in VALUE_FLAGS:
+            if not eq:
+                if i + 1 >= len(argv):
+                    return f"Error: flag {flag} requires a value"
+                i += 1
+                val = argv[i]
+            if flag == "--settings":
+                try:
+                    parsed = json.loads(val)
+                except json.JSONDecodeError as e:
+                    return f"Error: invalid --settings JSON: {e}"
+                if not isinstance(parsed, dict):
+                    return "Error: --settings must be a JSON object"
+        elif flag in BOOL_FLAGS:
+            pass
+        else:
+            return f'Error: unknown flag "{flag}"'
+        i += 1
+    if not saw_prompt:
+        return "Error: missing --print prompt"
+    return None
+
+
+err = _validate(sys.argv[1:])
+if err:
+    print(err, file=sys.stderr)
+    raise SystemExit(2)
+
+raise SystemExit(_fakebin.main("agy"))

@@ -14,7 +14,7 @@ is not a new runtime.
 > How it compares with other multi-agent tools: [docs/landscape.md](docs/landscape.md).
 > Changing the code: [CONTRIBUTING.md](CONTRIBUTING.md) (agents: [AGENTS.md](AGENTS.md)).
 
-- `ask-agent claude|cursor|copilot|codex|a2a` — one command, one set of options (mode, model, dir, session, worktree, timeout)
+- `ask-agent claude|cursor|copilot|codex|agy|a2a` — one command, one set of options (mode, model, dir, session, worktree, timeout)
   mapped onto each CLI's own flags; the answer comes back as text plus a `[bridge]` line (session id, tokens, log path).
 - `bridge-panel` — a leader plus role peers (root-cause, contract-checker, design-critic, …) answer in parallel,
   cross-examine each other's citations, and the leader writes one report.
@@ -92,7 +92,7 @@ leaves alone any peer file that does not carry its `GENERATED` marker. What it w
 | `~/.cursor/rules/00-agent-bridge.mdc` | the bridge note for Cursor (how to reach a peer, one hop, board pull); written even without a `CLAUDE.md` |
 | `~/.cursor/rules/`, `~/.copilot/instructions/` | the same rules, in each peer's format (Copilot's file carries the bridge note inline) |
 | `~/.cursor/skills-cursor/`, `~/.copilot/skills/` | symlinks to your `~/.claude/skills/*` |
-| `~/.claude/agents/` | symlinks to [`agents/`](agents) — `peer-ask`, `peer-panel`, `peer-work`, `peer-fix` subagents (skipped under a plugin install, which ships them itself) |
+| `~/.claude/agents/` | symlinks to [`agents/`](agents) — `peer-ask`, `peer-panel`, `peer-work`, `peer-fix`, `peer-board` subagents (skipped under a plugin install, which ships them itself) |
 | MCP `bridge` | registered for Claude (`claude mcp add -s user`) and Cursor (`~/.cursor/mcp.json`) |
 
 ## Quick start
@@ -214,7 +214,7 @@ A client sees only its own topic, never chooses the directory, and gets `write` 
 
 | Command | Purpose |
 |---|---|
-| `ask-agent`, `ask-claude`, `ask-cursor`, `ask-copilot`, `ask-codex` | run one task on a peer; `--conv` threads, `-w` worktree, `--dry-run` |
+| `ask-agent`, `ask-claude`, `ask-cursor`, `ask-copilot`, `ask-codex`, `ask-agy` | run one task on a peer; `--conv` threads, `-w` worktree, `--dry-run` |
 | `bridge-plan` | pick a playbook for a request, prepare its session card, learn from the outcome ledger; `target`: which live session a handoff goes to, by topic; `goal`/`item`/`accept`/`wake`: a goal worked in wakes — a stateless planner over a checklist in `board.db` that prints the next runs, or with `wake --run [--loop] [--detach]` starts them, waits and wakes again until done or stuck ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)) |
 | `bridge-panel` | role-based multi-peer review with a leader and cross-examination |
 | `bridge-work` | implement → verify → review → fix loop in an isolated worktree; the reviewer's `BRIDGE_VERDICT=APPROVE\|REVISE` line decides the loop; `--settle` keeps a read-only round that records what is done and what remains |

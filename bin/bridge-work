@@ -35,10 +35,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boardlib  # noqa: E402
 from bridgelib import evidence, grill as grill_plan, ledger, workskills  # noqa: E402
 from bridgelib.core import (ROOT, STATE, detach, guarded_rc, hop_active, lang_rule, run_tool,  # noqa: E402
                             share_add_dirs)
@@ -421,6 +423,73 @@ def run(o) -> int:
         print(f"bridge-work: -p must include the implementer ({implementer}) and the reviewer ({reviewer}) — it is the egress gate",
               file=sys.stderr)
         return 2
+    # `detach()` already ran in main() before run(), so this executes inside the live worker process.
+    # WORK.parent / "board" / "board.db" resolves to STATE/board/board.db (== boardlib.DB_PATH) in production
+    # while staying isolated inside temp dirs when unit tests patch WORK.
+    lease_holder = f"bridge-work:{o.name}@{os.getpid()}"
+    lease_db = WORK.parent / "board" / "board.db"
+    lease_conn = None
+    lease_ttl = min(boardlib.PATH_LEASE_MAX_S, max(boardlib.PATH_LEASE_DEFAULT_S, int(o.timeout) * 2 + 120))
+    try:
+        lease_conn = boardlib.connect(lease_db)
+        boardlib.lease_acquire(lease_conn, str(repo), allowed, holder=lease_holder, ttl=lease_ttl,
+                               exclusive=True, reason=f"bridge-work {o.name}")
+    except boardlib.BoardError as exc:
+        print(f"bridge-work: refused — {exc}", file=sys.stderr)
+        if lease_conn is not None:
+            lease_conn.close()
+        return 3
+
+    hb_stop = threading.Event()
+    lease_lost: list[str] = []
+
+    def _lease_heartbeat() -> None:
+        interval = max(10, min(300, lease_ttl // 3))
+        while not hb_stop.wait(interval):
+            c = None
+            try:
+                c = boardlib.connect(lease_db)
+                boardlib.lease_acquire(c, str(repo), allowed, holder=lease_holder, ttl=lease_ttl,
+                                       exclusive=True, reason=f"bridge-work {o.name}")
+            except boardlib.BoardError as exc:
+                lease_lost.append(str(exc))
+                print(f"[work] lease lost during run: {exc}", file=sys.stderr)
+                return
+            except Exception:  # noqa: BLE001 — transient SQLite busy: retry on next tick
+                pass
+            finally:
+                if c is not None:
+                    c.close()
+
+    hb_thread = threading.Thread(target=_lease_heartbeat, name="work-lease-hb", daemon=True)
+    hb_thread.start()
+
+    def renew_lease() -> None:
+        if lease_lost:
+            raise boardlib.BoardError(lease_lost[0])
+        boardlib.lease_acquire(lease_conn, str(repo), allowed, holder=lease_holder, ttl=lease_ttl,
+                               exclusive=True, reason=f"bridge-work {o.name}")
+
+    try:
+        return _run_leased(o, repo, allowed, skill, impl_add, rev_add, peers, implementer, reviewer, settle, reserve,
+                           renew_lease)
+    except boardlib.BoardError as exc:
+        print(f"bridge-work: stopped — lease lost: {exc}", file=sys.stderr)
+        return 3
+    finally:
+        hb_stop.set()
+        hb_thread.join(timeout=2)
+        try:
+            boardlib.lease_release(lease_conn, lease_holder, repo=str(repo))
+        except Exception:  # noqa: BLE001
+            pass
+        if lease_conn is not None:
+            lease_conn.close()
+
+
+def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add: str,
+                peers: list[str], implementer: str, reviewer: str, settle: bool, reserve: int,
+                renew_lease=lambda: None) -> int:
     base = o.base or git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
     base_sha = git(repo, "rev-parse", base).stdout.strip()
     wt = repo / ".claude" / "worktrees" / f"bridge-{o.name}"
@@ -475,6 +544,8 @@ def run(o) -> int:
     rounds_max, n = o.rounds - reserve, 0
     while n < rounds_max:
         n += 1
+        if n > 1:
+            renew_lease()
         print(f"[work] round {n}/{rounds_max}: {implementer} writes …", file=sys.stderr)
         prompt = write_prompt(o, allowed, n, feedback, impl_add, carried if n == 1 else "")
         rc, answer, notes, impl_used = ask_with_fallback(implementer, "write", str(wt), prompt,

@@ -2,6 +2,8 @@
 """bridge-plan — before a peer runs: which playbook, what session depth, what the run needs, what it will return.
 
     bridge-plan "<request>" [-k kind] [-n name] [-p peers] [-d DIR]   classify → playbook card → session card / command
+    bridge-plan route "<request>" [-k kind] [-p peers] [-d DIR] [--json]
+                                                                     specialist routing (agent, model, role, skill, continuity)
     bridge-plan kinds                                                the playbooks (~/.agent-bridge/playbooks/*.md)
     bridge-plan agree <name>                                         check a session card: exit 0 = no TODO left, else exit 3
     bridge-plan learn [--backfill] [--days N] [--team]               what the ledger says per kind, with suggestions;
@@ -70,10 +72,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Installed as a Claude Code plugin, the subagents in agents/ are namespaced `agent-bridge:peer-*`
 SUBAGENT = "agent-bridge:" if "/.claude/plugins/" in str(Path(__file__).resolve()) else ""
 import boardlib  # noqa: E402
-from bridgelib import evidence, judge, ledger, runner, sessions  # noqa: E402
+from bridgelib import evidence, judge, ledger, runner, sessions, workskills  # noqa: E402
 from bridgelib import grill as grill_plan  # noqa: E402
+from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (  # noqa: E402
-    PANELS, PLAN, ROOT, WORK, detach, find_session_card, guarded_rc, hop_active, quota_block, run_tool,
+    DISABLED, PANELS, PLAN, ROOT, WORK, detach, find_session_card, guarded_rc, hop_active, quota_block, run_tool,
     session_card_form_home, session_card_path,
 )
 
@@ -193,6 +196,260 @@ TODO: {gap}. Replace this line with `accepted` to run without one, or plan again
 
 
 
+def _role_meta(name: str) -> dict[str, str]:
+    try:
+        return runner.load_role(name)
+    except FileNotFoundError:
+        return {}
+
+
+def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None) -> dict:
+    """Resolve (peer, model, role, specialties, avoid, allow_fetch, reason, warnings) for a direct playbook."""
+    blocked = blocked or quota_block
+    role_name = book.get("role", "").strip()
+    rmeta = _role_meta(role_name) if role_name else {}
+    raw_peers = explicit_peers or book.get("peers") or rmeta.get("peer") or "claude"
+    candidates = [p.strip() for p in raw_peers.split(",") if p.strip()]
+    for extra in (rmeta.get("fallback_peer", ""), *(book.get("alt_peers") or "").split(",")):
+        e = extra.strip()
+        if e and e not in candidates:
+            candidates.append(e)
+
+    primary = candidates[0] if candidates else "claude"
+    picked = primary
+    why = "playbook/role specialist"
+    warnings: list[str] = []
+
+    def available(p: str) -> tuple[bool, str]:
+        if p in DISABLED:
+            return False, f"disabled ({DISABLED[p]})"
+        if p not in ADAPTERS:
+            return False, "unknown peer"
+        if blocked(p):
+            return False, "out of quota"
+        if not ADAPTERS[p].resolve():
+            return False, "binary not installed"
+        return True, "ready"
+
+    ok, status = available(primary)
+    if not ok and not explicit_peers:
+        # Only peers the playbook or role named (peers, fallback_peer, alt_peers): a vendor they did not clear never
+        # sees the repo, and agy runs only when named (SHARED-RULES.md, bridge-board dispatch).
+        for alt in candidates[1:]:
+            alt_ok, _ = available(alt)
+            if alt_ok:
+                picked = alt
+                why = f"fallback from {primary} ({status})"
+                warnings.append(f"preferred peer {primary} is {status}; fell back to {alt}")
+                break
+        else:
+            why = f"{primary} unavailable ({status})"
+    elif not ok:
+        warnings.append(f"selected peer {primary} is {status}")
+
+    allow_fetch = str(book.get("allow_fetch", "")).lower() == "true"
+    if allow_fetch and picked == "codex":
+        warnings.append("off-specialty mismatch: web-research requires live network, but `codex` runs offline in sandbox (use `agy --allow-fetch` or `claude`)")
+    if book.get("not_for"):
+        warnings.append(f"not_for: {book['not_for']}")
+
+    model = ""
+    if picked == (rmeta.get("peer") or book.get("peers", "").split(",")[0].strip()):
+        model = rmeta.get("model") or book.get("model") or ""
+
+    return {
+        "peer": picked,
+        "model": model,
+        "role": role_name,
+        "mode": rmeta.get("mode") or book.get("mode") or "ask",
+        "allow_fetch": allow_fetch and picked == "agy",
+        "specialties": rmeta.get("specialties", ""),
+        "avoid": rmeta.get("avoid", ""),
+        "reason": why,
+        "warnings": warnings,
+    }
+
+
+def _live_peers_matching(workdir: str, role: str = "", family_name: str = "") -> list[dict]:
+    try:
+        with contextlib.closing(boardlib.connect()) as conn:
+            rows = boardlib.peers_list(conn)
+    except Exception:  # noqa: BLE001
+        return []
+    target_dir = os.path.realpath(workdir) if workdir else ""
+    out = []
+    for p in rows:
+        pdir = os.path.realpath(p["workdir"]) if p.get("workdir") else ""
+        if target_dir and pdir and pdir != target_dir and not target_dir.startswith(pdir + os.sep):
+            continue
+        if role and p.get("role") == role:
+            p = {**p, "match": f"same role ({role})"}
+        elif family_name and p.get("family") == family_name:
+            p = {**p, "match": f"same family ({family_name})"}
+        elif target_dir and pdir == target_dir:
+            p = {**p, "match": "same workspace"}
+        else:
+            continue
+        out.append(p)
+    return out
+
+
+def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = None,
+               name: str | None = None) -> dict:
+    """Resolve best (playbook, specialist peer/model/role/skill, continuity threads, command) for `request`."""
+    books = ledger.load_playbooks()
+    if not books:
+        return {"error": "no playbooks under ~/.agent-bridge/playbooks/", "rc": 2}
+    ranked = ledger.classify(request, books)
+    chosen_kind = kind or (ranked[0][0] if ranked else None)
+    if not chosen_kind:
+        return {"error": "no playbook matched — name one with -k: " + ", ".join(books), "rc": 3}
+    if chosen_kind not in books:
+        return {"error": f"unknown kind {chosen_kind}; see `bridge-plan kinds`", "rc": 2}
+
+    book = books[chosen_kind]
+    form = book.get("form", "direct")
+    eff_peers = peers or book.get("peers", "claude")
+    slug_name = name or slug(request[:60])
+    skill_picked = None
+    specialist: dict = {}
+    picks: list[tuple[str, str | None, str]] = []
+    warnings: list[str] = []
+
+    if form == "panel":
+        cutoff = time.time() - ROSTER_DAYS * 86400
+        picks = roster([r.strip() for r in book.get("panel_roles", "").split(",") if r.strip()],
+                       [p.strip() for p in eff_peers.split(",") if p.strip()],
+                       [r for r in ledger.rows() if r.get("ts", 0) >= cutoff])
+        gap = cross_model_gap(picks)
+        if gap:
+            warnings.append(gap)
+        role_details = []
+        for rname, rpeer, rwhy in picks:
+            rm = _role_meta(rname)
+            role_details.append({
+                "role": rname, "peer": rpeer,
+                "model": rm.get("model", "") if rpeer == rm.get("peer") else "",
+                "specialties": rm.get("specialties", ""),
+                "why": rwhy,
+            })
+        specialist = {"form": "panel", "peers": eff_peers, "roles": role_details}
+    elif form == "pipeline":
+        sk = workskills.pick(request, [], "")
+        skill_picked = sk["name"] if sk else (book.get("skill") or "none")
+        plist = [p.strip() for p in eff_peers.split(",") if p.strip()]
+        specialist = {
+            "form": "pipeline",
+            "implementer": plist[0] if plist else "claude",
+            "reviewer": plist[1] if len(plist) > 1 else (plist[0] if plist else "claude"),
+            "skill": skill_picked,
+            "mode": "write",
+        }
+        if len(plist) == 1:
+            warnings.append("single-family pipeline: pass -p claude,agy (or claude,copilot) for an independent reviewer")
+    elif form == "fix-flow":
+        plist = [p.strip() for p in eff_peers.split(",") if p.strip()]
+        specialist = {"form": "fix-flow", "peers": eff_peers, "lead": plist[0] if plist else "claude"}
+    else:
+        specialist = _pick_direct_specialist(book, peers)
+        specialist["form"] = "direct"
+        warnings.extend(specialist.pop("warnings", []))
+
+    primary_peer = specialist.get("peer") or specialist.get("implementer") or eff_peers.split(",")[0].strip()
+    primary_role = specialist.get("role") or ""
+    convs = runner.find_matching_convs(workdir, kind=chosen_kind, peer=primary_peer, role=primary_role,
+                                       query=request, limit=3)
+    live_matches = _live_peers_matching(workdir, role=primary_role, family_name=primary_peer)
+
+    # Build ready-to-run command carrying specialist model, role, skill, fetch, and matched continuity conv
+    top_conv = convs[0] if (convs and convs[0]["same_dir"] and convs[0]["sessions"].get(primary_peer)) else None
+    if form == "direct":
+        parts = ["ask-agent", primary_peer, "-m", specialist.get("mode", "ask"), "-d", workdir]
+        if specialist.get("role"):
+            parts += ["--role", specialist["role"]]
+        if specialist.get("model"):
+            parts += ["-M", specialist["model"]]
+        if specialist.get("allow_fetch"):
+            parts.append("--allow-fetch")
+        parts += ["--kind", chosen_kind]
+        if top_conv:
+            parts += ["--conv", top_conv["conv"]]
+        else:
+            parts.append("--conv-auto")
+        cmd = shlex.join(parts) + ' "<prompt>"'
+    elif form == "panel":
+        roles_arg = ",".join(f"{r}={p}" for r, p, _ in picks if p) or book.get("panel_roles", "")
+        cmd = f"bridge-panel run {slug_name} -p {eff_peers} -r {roles_arg} -d {workdir} -t 420 --kind {chosen_kind} \"<problem>\""
+    elif form == "pipeline":
+        sk_flag = f" --skill {skill_picked}" if skill_picked and skill_picked != "none" else ""
+        cmd = f"bridge-work run {slug_name} -d {workdir} -p {eff_peers}{sk_flag} --files '<globs>' --verify '<cmd>' \"<task>\""
+    else:
+        cmd = f"bridge-fix run {slug_name} -d {workdir} -p {eff_peers} \"<symptom · expected vs actual · files · verify>\""
+
+    return {
+        "rc": 0,
+        "playbook": chosen_kind,
+        "summary": book.get("summary", ""),
+        "alternatives": [n for n, _ in ranked[1:3] if n != chosen_kind],
+        "level": book.get("level", "confirm"),
+        "form": form,
+        "specialist": specialist,
+        "continuity": {
+            "matching_convs": convs,
+            "live_peers": live_matches,
+        },
+        "warnings": warnings,
+        "command": cmd,
+    }
+
+
+def route_cmd(o) -> int:
+    res = route_plan(o.request, o.dir, kind=o.kind or "", peers=o.peers, name=getattr(o, "name", None))
+    if res.get("rc", 0) != 0:
+        print(f"bridge-plan: {res['error']}", file=sys.stderr)
+        return res["rc"]
+    if o.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    sp = res["specialist"]
+    print(f"playbook   {res['playbook']} ({res['form']}, {res['level'].upper()}) — {res['summary']}")
+    if res["alternatives"]:
+        print(f"also fits  {', '.join(res['alternatives'])}")
+    if res["form"] == "direct":
+        mods = " ".join(p for p in (
+            f"peer={sp['peer']}",
+            f"model={sp['model']}" if sp.get("model") else "",
+            f"role={sp['role']}" if sp.get("role") else "",
+            f"mode={sp['mode']}",
+            "allow_fetch=true" if sp.get("allow_fetch") else "",
+        ) if p)
+        print(f"specialist {mods} ({sp.get('reason', '')})")
+        if sp.get("specialties"):
+            print(f"  strength {sp['specialties']}")
+        if sp.get("avoid"):
+            print(f"  avoid    {sp['avoid']}")
+    elif res["form"] == "panel":
+        print(f"specialist panel on {sp['peers']}")
+        for r in sp["roles"]:
+            m_str = f" model={r['model']}" if r.get("model") else ""
+            print(f"  role     {r['role']} -> {r['peer'] or '(dropped)'}{m_str} — {r['why']}")
+    elif res["form"] == "pipeline":
+        print(f"specialist implementer={sp['implementer']} reviewer={sp['reviewer']} skill={sp['skill']}")
+    convs = res["continuity"]["matching_convs"]
+    if convs:
+        for c in convs:
+            sess = ",".join(f"{k}:{str(v)[:8]}" for k, v in c["sessions"].items())
+            print(f"reuse conv {c['conv']} (turns={c['turns']}, sessions={sess}, {', '.join(c['reasons'])})")
+    else:
+        print("reuse conv (none matching in this workspace — `--conv-auto` will start a fresh named thread)")
+    for lp in res["continuity"]["live_peers"]:
+        print(f"live peer  {lp['identity']} room={lp['room']} role={lp['role']} status={lp['status']} ({lp['match']})")
+    for w in res["warnings"]:
+        print(f"WARNING    {w}")
+    print(f"command    {res['command']}")
+    return 0
+
+
 def plan(o) -> int:
     books = ledger.load_playbooks()
     if not books:
@@ -254,9 +511,22 @@ def plan(o) -> int:
                "   # without --files + --verify it stops with a session card under work/<name>/")
         via = f'Agent(subagent_type="{SUBAGENT}peer-work", prompt="name={name} dir={o.dir} peers={peers} files=<globs> verify=<cmd> — <task>")'
     else:
-        peer = peers.split(",")[0]
-        cmd = f"ask-agent {peer} -m {book.get('mode', 'ask')} -d {o.dir} -t 420 --kind {kind} \"<prompt>\""
-        via = f'Agent(subagent_type="{SUBAGENT}peer-ask", prompt="peer={peer} mode={book.get("mode", "ask")} dir={o.dir} timeout=420 — <prompt>")'
+        route_info = _pick_direct_specialist(book, o.peers)
+        peer = route_info["peer"]
+        parts = ["ask-agent", peer, "-m", route_info["mode"], "-d", o.dir, "-t", "420"]
+        if route_info.get("role"):
+            parts += ["--role", route_info["role"]]
+        if route_info.get("model"):
+            parts += ["-M", route_info["model"]]
+        if route_info.get("allow_fetch"):
+            parts.append("--allow-fetch")
+        parts += ["--kind", kind]
+        matched = runner.find_matching_convs(o.dir, kind=kind, peer=peer, role=route_info.get("role", ""),
+                                             query=o.request, limit=1)
+        if matched and matched[0]["same_dir"] and matched[0]["sessions"].get(peer):
+            parts += ["--conv", matched[0]["conv"]]
+        cmd = shlex.join(parts) + ' "<prompt>"'
+        via = f'Agent(subagent_type="{SUBAGENT}peer-ask", prompt="peer={peer} mode={route_info["mode"]} dir={o.dir} timeout=420 — <prompt>")'
     print(f"playbook   {kind} — {book.get('summary', '')}")
     if alt:
         print(f"also fits  {', '.join(alt)}  (override with -k)")
@@ -282,6 +552,11 @@ def plan(o) -> int:
     print(f"budget     {book.get('budget', '')}")
     print(f"command    {cmd}")
     print(f"from claude {via}")
+    if form == "direct":
+        convs = runner.find_matching_convs(o.dir, kind=kind, peer=peer, role=book.get("role", ""),
+                                           query=o.request, limit=2)
+        for c in convs:
+            print(f"reuse conv {c['conv']} (turns={c['turns']}, {', '.join(c['reasons'])})")
     if form == "fix-flow":
         print(f"agreement  written by bridge-fix at decide → {card} — rule with `bridge-fix decide {name}`")
     elif level != "routine" and session_card_form_home(form):
@@ -351,13 +626,29 @@ def citations(roots: list[Path]) -> dict[str, int]:
     for root in roots:
         if not root.is_dir():
             continue
-        r = subprocess.run(["rg", "-o", "-I", "--no-heading", "-g", "*.md",
-                            r"peer review:\s*(panel\s+`?[\w.-]+`?|claude|cursor|copilot|codex|a2a|ask-\w+)", str(root)],
-                           capture_output=True, text=True)
-        for line in r.stdout.splitlines():
-            key = " ".join(re.sub(r"^peer review:\s*", "", line.strip()).replace("`", "").split())
-            out[key] = out.get(key, 0) + 1
+        for doc in _markdown_under(root):
+            try:
+                lines = doc.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:                   # one line at a time: a row never spans a line break
+                for m in CITATION_RE.finditer(line):
+                    key = " ".join(m.group(1).replace("`", "").split())
+                    out[key] = out.get(key, 0) + 1
     return out
+
+
+CITATION_RE = re.compile(r"peer review:\s*(panel\s+`?[\w.-]+`?|claude|cursor|copilot|codex|agy|a2a|ask-\w+)")
+
+
+def _markdown_under(root: Path):
+    """The *.md files under `root`, hidden files and directories left out (what ripgrep read here before; the
+    standard library keeps this free of a binary that may not be installed)."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if name.endswith(".md") and not name.startswith("."):
+                yield Path(dirpath) / name
 
 
 def family(identity: str | None) -> str:
@@ -581,7 +872,7 @@ def role_of(r: dict) -> str | None:
     conv, panel = r.get("conv") or "", r.get("panel")
     if not panel or not conv.startswith(f"panel-{panel}-"):
         return None
-    return re.sub(r"-(claude|cursor|copilot|codex|a2a)$", "", conv[len(f"panel-{panel}-"):])
+    return re.sub(r"-(claude|cursor|copilot|codex|agy|a2a)$", "", conv[len(f"panel-{panel}-"):])
 
 
 def mark(o) -> int:
@@ -1788,6 +2079,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-p", "--peers")
     p.add_argument("-d", "--dir", default=os.getcwd())
     p.add_argument("--force", action="store_true")
+    rt = sub.add_parser("route", help="recommend specialist agent, model, role, skill, and reusable session/conv")
+    rt.add_argument("request")
+    rt.add_argument("-k", "--kind")
+    rt.add_argument("-n", "--name")
+    rt.add_argument("-p", "--peers")
+    rt.add_argument("-d", "--dir", default=os.getcwd())
+    rt.add_argument("--json", action="store_true")
     sub.add_parser("kinds")
     a = sub.add_parser("agree")
     a.add_argument("name")
@@ -1855,8 +2153,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="raise the wake cap by N (default 10) and close the cap card; no planner call")
     wk.add_argument("-t", "--timeout", type=int, default=600, help="seconds for the planner call (default 600)")
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] not in ("plan", "kinds", "agree", "learn", "mark", "target", "goal", "item", "accept", "wake",
-                                "-h", "--help"):
+    if argv and argv[0] not in ("plan", "route", "kinds", "agree", "learn", "mark", "target", "goal", "item",
+                                "accept", "wake", "-h", "--help"):
         argv = ["plan", *argv]
     o = ap.parse_args(argv)
     if o.cmd in ("goal", "item", "accept", "wake"):
@@ -1883,6 +2181,8 @@ def main(argv: list[str] | None = None) -> int:
         return mark(o)
     if o.cmd == "plan":
         return plan(o)
+    if o.cmd == "route":
+        return route_cmd(o)
     ap.print_help()
     return 2
 

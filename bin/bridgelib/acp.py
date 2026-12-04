@@ -42,6 +42,10 @@ class AcpError(RuntimeError):
 class AcpRefused(AcpError):
     """The peer answered a request with a JSON-RPC error — it is alive and said no (a session it cannot load)."""
 
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.code = code
+
 
 class AcpPeer:
     def __init__(
@@ -56,6 +60,7 @@ class AcpPeer:
     ):
         self.events, self.ask, self.cwd = events, ask, cwd
         self.session: str | None = None
+        self._enforced_mode: str | None = None
         self._err = open(err, "a")
         self.proc = subprocess.Popen(
             argv,
@@ -120,8 +125,11 @@ class AcpPeer:
         if d is None:
             raise AcpError(f"{method}: the peer exited before answering")
         if "error" in d:
+            err_obj = d["error"]
+            code = err_obj.get("code") if isinstance(err_obj, dict) else None
             raise AcpRefused(
-                f"{method}: {(d['error'] or {}).get('message') or d['error']}"
+                f"{method}: {(err_obj.get('message') if isinstance(err_obj, dict) else None) or err_obj}",
+                code=code,
             )
         return d.get("result") or {}
 
@@ -151,8 +159,18 @@ class AcpPeer:
         method, rid = d.get("method"), d.get("id")
         if method == "session/update":
             u = (d.get("params") or {}).get("update") or {}
+            kind = u.get("sessionUpdate")
             if (
-                u.get("sessionUpdate") == "agent_message_chunk"
+                kind == "current_mode_update"
+                and self._enforced_mode is not None
+                and u.get("currentModeId") != self._enforced_mode
+            ):
+                raise AcpError(
+                    f"session mode drifted to {u.get('currentModeId')!r} "
+                    f"(expected {self._enforced_mode!r})"
+                )
+            if (
+                kind == "agent_message_chunk"
                 and self._turn is not None
                 and not self._loading
             ):
@@ -181,8 +199,13 @@ class AcpPeer:
         call = params.get("toolCall")
         call = call if isinstance(call, dict) else {}
         raw = call.get("rawInput")
-        # a rawInput that is not an object names no command: the broker refuses it as not a shell command
-        command = str(raw.get("command") or "") if isinstance(raw, dict) else ""
+        # a rawInput that is not an object names no command: the broker refuses it as not a shell command;
+        # Copilot sends `command`, Antigravity (`agy acp`) sends `CommandLine`; if both exist and disagree, fail closed
+        if isinstance(raw, dict):
+            c1, c2 = str(raw.get("command") or ""), str(raw.get("CommandLine") or "")
+            command = "" if (c1 and c2 and c1 != c2) else (c1 or c2)
+        else:
+            command = ""
         options = [o for o in params.get("options") or [] if isinstance(o, dict)]
         ev = {
             "type": "permission",
@@ -247,8 +270,16 @@ class AcpPeer:
         )
 
     # ------------------------------------------------------------------ the broker's calls
-    def start(self, session: str | None = None, timeout: float = 60) -> str:
-        """Handshake, then a new session or — given an id — that session loaded. Returns the session id."""
+    def start(
+        self,
+        session: str | None = None,
+        timeout: float = 60,
+        mode: str | None = None,
+        model: str | None = None,
+    ) -> str:
+        """Handshake, then a new session or — given an id — that session loaded. Returns the session id.
+        When `mode` is given (e.g. `default` for `agy acp`), enforces it via `session/set_mode` (fail closed);
+        when `model` is given, sets it via `session/set_model` (falling back to `session/set_config_option`)."""
         self._call(
             "initialize",
             {
@@ -277,6 +308,28 @@ class AcpPeer:
             ).get("sessionId")
             if not self.session:
                 raise AcpError("session/new: no sessionId in the answer")
+        if mode:
+            self._call(
+                "session/set_mode",
+                {"sessionId": self.session, "modeId": mode},
+                timeout,
+            )
+            self._enforced_mode = mode
+        if model:
+            try:
+                self._call(
+                    "session/set_model",
+                    {"sessionId": self.session, "modelId": model},
+                    timeout,
+                )
+            except AcpRefused as exc:
+                if exc.code != -32601:
+                    raise
+                self._call(
+                    "session/set_config_option",
+                    {"sessionId": self.session, "configId": "model", "value": model},
+                    timeout,
+                )
         return self.session
 
     def prompt(self, text: str) -> None:

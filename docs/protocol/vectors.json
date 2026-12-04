@@ -261,6 +261,12 @@
       "why": "§6.5: a mode: write turn needs a dir: header line (the board refuses it)",
       "envelope": {"v": 1, "topic": "t", "seq": 1, "author": "user:alice", "kind": "request", "to": "cursor",
                    "body": "shape: diff\nmode: write\n\nFix the retry loop."}
+    },
+    {
+      "name": "handoff without to",
+      "why": "§6.6: a handoff without an owner drops work",
+      "envelope": {"v": 1, "topic": "t", "seq": 1, "author": "claude@primary", "kind": "handoff",
+                   "body": "Take over parser tests."}
     }
   ]
 }

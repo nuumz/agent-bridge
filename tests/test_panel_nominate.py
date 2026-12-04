@@ -317,19 +317,19 @@ class Run(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertIn(
-            ("claude", "panel-p-design-critic-claude"), calls
-        )  # its fallback: cursor is not in -p
+            ("copilot", "panel-p-design-critic"), calls
+        )  # its bench peer (copilot since ad1c519), allowed by -p
         self.assertFalse([c for c in calls if c[0] not in ("claude", "copilot")])
         self.assertEqual(status["requested"], {"design-critic": "why design-critic"})
         self.assertEqual(
             status["answered"],
-            {"as-built-realist": "claude", "design-critic": "claude"},
+            {"as-built-realist": "claude", "design-critic": "copilot"},
         )
         self.assertIn(
-            "> Roles the leader added (not in -r):\n> - design-critic (claude): why design-critic",
+            "> Roles the leader added (not in -r):\n> - design-critic (copilot): why design-critic",
             report,
         )
-        self.assertIn("design-critic (claude, added)", report)
+        self.assertIn("design-critic (copilot, added)", report)
         self.assertEqual(row.call_args.args[11], {"design-critic": "why design-critic"})
         self.assertEqual(
             close.call_args.args[1], ["as-built-realist", "design-critic"]

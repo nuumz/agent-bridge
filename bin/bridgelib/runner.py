@@ -21,9 +21,12 @@ import boardlib
 
 from . import evidence
 from .adapters import ADAPTERS, Adapter, Parsed
-from .core import (BOARD_PROTOCOL, DISABLED, STATE, HOP_VAR, IDENTITY_VAR, QUOTA_TTL, RUNS, TASK_VAR, end_group,
-                   err_summary, kill_tree, peer_env, quota_block, quota_clear, quota_hit,   # kill_tree: bridge-live's
+from .core import (BOARD_PROTOCOL, DISABLED, STATE, HOP_VAR, IDENTITY_VAR, QUOTA_TTL, ROOT, RUNS, TASK_VAR,
+                   end_group, err_summary, kill_tree, peer_env, quota_block, quota_clear, quota_hit,
                    quota_mark)
+
+ROLES_DIR = ROOT / "roles"
+_CONV_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,}")
 
 CONV_DIR = STATE / "conv"
 ASK_RE = re.compile(r"^\s*\[\[ASK\]\]\s*(.+?)\s*$", re.M)
@@ -157,8 +160,13 @@ class BoardRun:
         if self.board.execute(f"SELECT 1 FROM messages m WHERE m.topic_id=? AND m.seq=? AND {boardlib.OPEN_REQUEST}",
                               (tid, seq)).fetchone() is None:
             return                           # answered by the run, or withdrawn by the requester: nothing to add
-        text = text or "(the run returned no text)"
-        why = f"an answer — the run ended with exit {status}" if status else "an answer — the run reported an error"
+        raw_text = (text or "").strip()
+        if not raw_text:
+            ok = False
+        text = raw_text or "(the run returned no text)"
+        why = (f"an answer — the run returned no text (exit {status})" if not raw_text
+               else f"an answer — the run ended with exit {status}" if status
+               else "an answer — the run reported an error")
         if ok:
             try:
                 boardlib.post(self.board, tid, self.identity, text, "answer", reply_to=seq, to=to)
@@ -199,11 +207,16 @@ class Conv:
         return self.state["sessions"].get(peer)
 
     def record(self, frm: str, to: str, text: str, session: str | None = None, peer: str | None = None,
-               author: str | None = None) -> None:
+               author: str | None = None, meta: dict[str, Any] | None = None) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         if session and peer:                 # the session id belongs to the peer that produced the reply, never to `to`
             self.state["sessions"][peer] = session
         self.state["turns"] += 1
+        self.state["updated"] = int(time.time())
+        if meta:
+            for k in ("dir", "kind", "role", "model", "last_prompt"):
+                if meta.get(k):
+                    self.state[k] = meta[k]
         n = self.state["turns"]
         if not self.transcript.is_file():
             self.transcript.write_text(f"# conversation `{self.name}`\n\n")
@@ -233,6 +246,114 @@ class Conv:
         self.seen = self.board.execute("SELECT COALESCE(MAX(seq),0) FROM messages WHERE topic_id=?", (self.topic,)).fetchone()[0]
         return "\n".join(f"Moderator ({r['author']}):\n" + "\n".join("    " + ln for ln in r["body"].splitlines())
                          for r in rows)
+
+
+def load_role(name: str) -> dict[str, str]:
+    """Load `roles/<name>.md` frontmatter + prompt body. Raises FileNotFoundError if missing."""
+    slug = str(name or "").strip()
+    if not slug or "/" in slug or "\\" in slug or ".." in slug:
+        raise FileNotFoundError(f"invalid role name: {name!r}")
+    path = ROLES_DIR / f"{slug}.md"
+    if not path.is_file():
+        raise FileNotFoundError(f"unknown role {slug!r} (available: {', '.join(p.stem for p in sorted(ROLES_DIR.glob('*.md')))})")
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
+    meta: dict[str, str] = {"name": slug, "prompt": text.strip()}
+    if m:
+        meta["prompt"] = m.group(2).strip()
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip()] = v.strip()
+    return meta
+
+
+def list_convs() -> list[dict[str, Any]]:
+    """Return saved named conversations under CONV_DIR, most recently updated first."""
+    if not CONV_DIR.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for d in CONV_DIR.iterdir():
+        st_path = d / "state.json"
+        if not st_path.is_file():
+            continue
+        try:
+            st = json.loads(st_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(st, dict):
+            continue
+        st.setdefault("name", d.name)
+        st["mtime"] = int(st.get("updated") or st_path.stat().st_mtime)
+        out.append(st)
+    out.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+    return out
+
+
+def find_matching_convs(workdir: str | None = None, kind: str = "", peer: str = "",
+                        role: str = "", query: str = "", limit: int = 3,
+                        include_internal: bool = False) -> list[dict[str, Any]]:
+    """Rank saved Conv threads that match `workdir` / `kind` / `role` / `peer` / `query` for session continuity."""
+    target_dir = os.path.realpath(workdir) if workdir else ""
+    q_tokens = {t.lower() for t in _CONV_TOKEN_RE.findall(query or "")}
+    scored: list[dict[str, Any]] = []
+    for st in list_convs():
+        cname = str(st.get("name") or "")
+        if not include_internal and (cname.startswith("panel-") or cname.startswith("work-") or cname.startswith("fix-")):
+            continue
+        sessions = st.get("sessions") or {}
+        if not sessions and not st.get("turns"):
+            continue
+        score = 0
+        reasons: list[str] = []
+        cdir_raw = str(st.get("dir") or "")
+        cdir = os.path.realpath(cdir_raw) if cdir_raw else ""
+        same_dir = False
+        if target_dir and cdir:
+            if cdir == target_dir:
+                score += 50
+                same_dir = True
+                reasons.append("same dir")
+            elif target_dir.startswith(cdir + os.sep) or cdir.startswith(target_dir + os.sep):
+                score += 20
+                reasons.append("related dir")
+            else:
+                continue  # never cross-suggest a conversation from an unrelated repository
+        if kind and st.get("kind") == kind:
+            score += 25
+            reasons.append(f"kind={kind}")
+        if role and st.get("role") == role:
+            score += 15
+            reasons.append(f"role={role}")
+        if peer and sessions.get(peer):
+            score += 20
+            reasons.append(f"has {peer} session")
+        text_hay = f"{cname} {st.get('last_prompt') or ''}"
+        c_tokens = {t.lower() for t in _CONV_TOKEN_RE.findall(text_hay)}
+        shared = sorted(q_tokens & c_tokens)
+        if shared:
+            score += min(30, 6 * len(shared))
+            reasons.append(f"topic match ({', '.join(shared[:3])})")
+        if score <= 0:
+            continue
+        if not (same_dir or len(shared) >= 2):
+            continue
+        scored.append({
+            "conv": cname,
+            "score": score,
+            "same_dir": same_dir,
+            "dir": cdir_raw,
+            "kind": st.get("kind") or "",
+            "role": st.get("role") or "",
+            "model": st.get("model") or "",
+            "sessions": dict(sessions),
+            "turns": int(st.get("turns") or 0),
+            "updated": st.get("mtime", 0),
+            "last_prompt": str(st.get("last_prompt") or "")[:120],
+            "reasons": reasons,
+        })
+    scored.sort(key=lambda x: (-x["score"], -x["updated"], x["conv"]))
+    return scored[:max(1, limit)]
 
 
 def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None,
@@ -271,6 +392,7 @@ def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | N
                 parsed.citations = cites               # print_parsed names the ones that did not resolve
             ledger.record({"type": "run", "peer": agent.name, "mode": o.mode,
                            "kind": getattr(o, "kind", "") or (ranked[0][0] if ranked else "other"),
+                           "role": getattr(o, "role", "") or None,
                            "panel": panel.group(1) if panel else None, "conv": getattr(o, "conv", "") or None,
                            "rc": rc, "duration_s": round(time.time() - t0),
                            "session": session, "cost_session": cost_session,
@@ -354,13 +476,21 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
     for n in agent.prepare(o, False):
         print(f"[bridge] {n}", file=sys.stderr)
     resolve_depth(o, prompt, conv)
-    full_prompt = agent.preamble(o) + prompt + protocol(conv, agent.remote)
+    role_name = getattr(o, "role", "")
+    role_prefix = ""
+    if role_name:
+        rmeta = load_role(role_name)
+        role_prefix = f"(Specialist role `{role_name}`: {rmeta['prompt']})\n\n"
+        if not getattr(o, "model", "") and rmeta.get("model") and rmeta.get("peer") == agent.name:
+            o.model = rmeta["model"]
+    full_prompt = agent.preamble(o) + role_prefix + prompt + protocol(conv, agent.remote)
     binary = agent.resolve()
     if not binary:
         hint = {"copilot": "npm install -g @github/copilot  (or: brew install copilot-cli)",
                 "cursor": "curl https://cursor.com/install -fsS | bash",
                 "claude": "see https://claude.com/claude-code",
-                "codex": "npm install -g @openai/codex  (or: brew install --cask codex)"}.get(
+                "codex": "npm install -g @openai/codex  (or: brew install --cask codex)",
+                "agy": "see https://antigravity.google/docs/getting-started"}.get(
             agent.name, f"install the {agent.binary} CLI")
         print(f"ask-agent: {agent.binary} not on PATH — install: {hint}", file=sys.stderr)
         return 127, None, None
@@ -373,7 +503,14 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
     if named is not None:
         named["log"] = log                     # execute's ledger row names it even if the run raises from here on
     if conv:                                   # dialog relays (frm = the other peer) are already on the board as replies
-        conv.record(frm, agent.name, prompt, author=USER_AUTHOR if frm == "caller" else None)
+        conv_meta = {
+            "dir": getattr(o, "dir", ""),
+            "kind": getattr(o, "kind", ""),
+            "role": getattr(o, "role", ""),
+            "model": getattr(o, "model", ""),
+            "last_prompt": prompt[:240],
+        }
+        conv.record(frm, agent.name, prompt, author=USER_AUTHOR if frm == "caller" else None, meta=conv_meta)
 
     board = BoardRun(agent, o.board, log, o.timeout)
 

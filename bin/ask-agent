@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ask-agent — run a task on a peer coding agent from any shell (or from another agent).
 
-    ask-agent <agent> [options] "<prompt>"        agent = claude | cursor | copilot | codex | a2a
+    ask-agent <agent> [options] "<prompt>"        agent = claude | cursor | copilot | codex | agy | a2a
     ask-agent --list                              show which peers are installed / configured
 
 One adapter per CLI turns the common options (mode, model, dir, session, worktree, timeout) into
@@ -18,7 +18,7 @@ Hard rules baked in (see ~/.agent-bridge/SHARED-RULES.md):
     (exit 7, `[bridge] error:` line on stderr) for QUOTA_TTL; `--ignore-quota` overrides, `--list` shows the mark.
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back ([[ASK]]) · 6 write refused
-(cursor: a read-only run holds the deny; codex: uncommitted changes in a checkout the bridge does not own) · 7 peer out
+(cursor: a read-only run holds the deny; codex, agy: uncommitted changes in a checkout the bridge does not own) · 7 peer out
 of quota · 8 the judge denied a dispatched write task (the task is closed `failed`; a human edits or re-queues it) ·
 127 binary missing · 143 killed at timeout (the run's process group, SIGKILL for what ignored SIGTERM).
 Every failure prints one `[bridge] error: <peer's own first stderr line>` before the raw dump — callers parse that line.
@@ -51,8 +51,8 @@ from bridgelib import judge  # noqa: E402
 from bridgelib.adapters import ADAPTERS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
                             TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
-from bridgelib.runner import (AGREE_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, execute, print_parsed,  # noqa: E402
-                              protocol, resolve_depth)
+from bridgelib.runner import (AGREE_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, execute, find_matching_convs,  # noqa: E402
+                              list_convs, load_role, print_parsed, protocol, resolve_depth)
 
 # a prompt that leans on an earlier turn; sent with no --conv/--session it reaches a fresh session that has none of
 # it (the 2026-11-15 stale card began as such a follow-up)
@@ -82,10 +82,15 @@ def list_agents() -> int:
         blocked = quota_block(a.name)
         print(f"{a.name:<8} {(b or 'NOT INSTALLED'):<52} {ver:<18} {auth}{'  ⚠ ' + blocked if blocked else ''}")
         print(f"{'':<8} rules mirror: {a.rules_mirror}")
-    if CONV_DIR.is_dir():
-        convs = sorted(d.name for d in CONV_DIR.iterdir() if (d / "state.json").is_file())
-        if convs:
-            print(f"\nconversations ({CONV_DIR}): {', '.join(convs)}")
+    convs = list_convs()
+    if convs:
+        print(f"\nconversations ({CONV_DIR}):")
+        for st in convs[:15]:
+            peers_s = ",".join(f"{k}:{str(v)[:8]}" for k, v in (st.get("sessions") or {}).items()) or "-"
+            tags = " ".join(p for p in (st.get("kind") or "", st.get("role") or "") if p)
+            tag_s = f" [{tags}]" if tags else ""
+            dir_s = f" dir={st['dir']}" if st.get("dir") else ""
+            print(f"  {st['name']:<24} turns={st.get('turns', 0):<3} sessions={peers_s}{tag_s}{dir_s}")
     return 0
 
 
@@ -181,6 +186,11 @@ def main() -> int:
     ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="continue the peer's latest session")
     ap.add_argument("--session", "--chat", dest="session", default="", help="resume a specific peer session id")
     ap.add_argument("--conv", default="", help="named thread: remembers the peer session and appends a transcript")
+    ap.add_argument("--conv-auto", action="store_true",
+                    help="continue a matching saved --conv for this dir/kind/peer when confidence is high, else start a new thread")
+    ap.add_argument("--role", default="", help="specialist persona from roles/<name>.md (also sets default model if -M omitted)")
+    ap.add_argument("--allow-fetch", action="store_true",
+                    help="opt-in web URL reading (read_url_content) for read-only research runs on peers that support it (agy)")
     ap.add_argument("--show", action="store_true", help="with --conv: print the transcript and exit")
     ap.add_argument("-p", "--peers", default="claude,cursor", help="dialog: the two peers, e.g. claude,cursor")
     ap.add_argument("-r", "--rounds", type=int, default=3, help="dialog: max rounds (default 3)")
@@ -265,11 +275,43 @@ def main() -> int:
         return 2
     if o.text:
         # a text-only run saves no session, reads nothing and writes nothing: one prompt in, one answer out
-        if agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.session or o.cont:
-            print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session or -c",
+        if agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.conv_auto or o.session or o.cont or o.allow_fetch:
+            print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session, -c or --allow-fetch",
                   file=sys.stderr)
             return 2
         o.board = False
+
+    if o.allow_fetch and o.mode == "write":
+        print("ask-agent: --allow-fetch is read-only only — refused with -m write", file=sys.stderr)
+        return 2
+
+    if o.role:
+        try:
+            rmeta = load_role(o.role)
+        except FileNotFoundError as exc:
+            print(f"ask-agent: {exc}", file=sys.stderr)
+            return 2
+        if not o.model and rmeta.get("model") and rmeta.get("peer") == agent.name:
+            o.model = rmeta["model"]
+
+    judged = dispatch_judged(o, prompt)
+    if o.allow_fetch and judged:
+        print("ask-agent: --allow-fetch is refused on untrusted dispatched tasks", file=sys.stderr)
+        return 2
+
+    if o.conv_auto and not o.conv and not o.session:
+        matches = find_matching_convs(o.dir, kind=o.kind, peer=agent.name, role=o.role, query=prompt, limit=1)
+        top = matches[0] if matches else None
+        # High-confidence reuse guard: must share exact dir AND have a saved session for this peer AND match kind or >=70 score
+        if top and top["same_dir"] and top["sessions"].get(agent.name) and (
+            (o.kind and top["kind"] == o.kind) or top["score"] >= 70
+        ):
+            o.conv = top["conv"]
+            print(f"[bridge] conv=auto → resuming '{o.conv}' ({', '.join(top['reasons'])})", file=sys.stderr)
+        else:
+            slug = re.sub(r"[^a-z0-9]+", "-", (o.kind or o.role or prompt[:32]).lower()).strip("-") or "thread"
+            o.conv = f"{slug}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"
+            print(f"[bridge] conv=auto → starting new thread '{o.conv}'", file=sys.stderr)
 
     conv = Conv(o.conv, boardlib.connect() if o.board else None) if o.conv else None
     session = o.session or (conv.session_for(agent.name) if conv else None)
@@ -277,16 +319,17 @@ def main() -> int:
         print(f"[bridge] the prompt reads like a follow-up (\"{hit.group(0)}\") but starts a new {agent.name} "
               "session that has none of it — continue a thread this peer is on with --conv <name> or --session "
               "<id>; a self-contained prompt can ignore this", file=sys.stderr)
-    judged = dispatch_judged(o, prompt)
     if o.dry_run:
         o.session = session or ""
         resolve_depth(o, prompt, conv)
         notes = agent.prepare(o, True)
         o.usage_file = "<run log>.usage.json"           # a real run names it after its log
+        role_prefix = f"(Specialist role `{o.role}`: {load_role(o.role)['prompt']})\n\n" if o.role else ""
         print(json.dumps({"agent": agent.name, "binary": agent.resolve() or "NOT INSTALLED", "cwd": o.dir,
-                          "argv": agent.argv(o, agent.preamble(o) + prompt + protocol(conv, agent.remote)),
+                          "argv": agent.argv(o, agent.preamble(o) + role_prefix + prompt + protocol(conv, agent.remote)),
                           "env": {HOP_VAR: "1", **BoardRun(agent, False, Path("-")).env},
                           "prepare": notes, "conv": o.conv or None, "session": session,
+                          "role": o.role or None, "model": o.model or None, "allow_fetch": o.allow_fetch,
                           "judge": {"argv": judge.argv(judged[1]), "data": judged[1]} if judged else None},
                          ensure_ascii=False, indent=2))
         return 0

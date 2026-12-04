@@ -186,8 +186,17 @@ def card(o) -> int:
     if not url:
         print(f"bridge-a2a: no URL (--url, {a2a.URL_VAR}, or a running local server)", file=sys.stderr)
         return 2
+    if getattr(o, "unpin", False):
+        removed = a2a.unpin_card(url)
+        print(f"unpinned {url.rstrip('/')}" if removed else f"no pin saved for {url.rstrip('/')}")
+        return 0
+    card_key = os.environ.get(a2a.CARD_KEY_VAR)
+    pin_tofu = getattr(o, "pin", False)
     try:
-        print(json.dumps(a2a.Client(url, os.environ.get(a2a.TOKEN_VAR)).card(), indent=2, ensure_ascii=False))
+        c = a2a.Client(url, os.environ.get(a2a.TOKEN_VAR)).card()
+        fp = a2a.verify_card(c, url=url, card_key=card_key, pin_tofu=pin_tofu)
+        c = {**c, "fingerprint": fp, "verified": bool(card_key or pin_tofu)}
+        print(json.dumps(c, indent=2, ensure_ascii=False))
     except a2a.A2AError as exc:
         print(f"bridge-a2a: {exc}", file=sys.stderr)
         return 1
@@ -228,9 +237,13 @@ def send(o) -> int:
     deadline = time.time() + o.timeout
     cli = a2a.Client(url, os.environ.get(a2a.TOKEN_VAR), timeout=max(5.0, min(30.0, float(o.timeout))),
                      deadline=deadline)
+    norm_url = url.rstrip("/")
+    card_key = os.environ.get(a2a.CARD_KEY_VAR)
+    pin_tofu = getattr(o, "pin", False)
     context = o.context
     if context == "last":
-        context = a2a.last_context().get(url)
+        last = a2a.last_context()
+        context = last.get(norm_url) or last.get(url)
 
     def on_signal(signum, _frame):
         raise _Killed(signum)
@@ -243,30 +256,64 @@ def send(o) -> int:
     try:
         try:
             info = cli.card()
-        except a2a.A2AError as exc:              # a card is a courtesy: the endpoint is what we were given
+            a2a.verify_card(info, url=norm_url, card_key=card_key, pin_tofu=pin_tofu)
+        except a2a.CardTrustError:
+            raise
+        except a2a.A2AError as exc:
+            # Fail closed if explicit card trust verification (HMAC key or TOFU pin) is configured.
+            if card_key or pin_tofu:
+                raise a2a.CardTrustError(f"{norm_url}: cannot fetch agent card for verification ({exc})") from exc
             print(f"[a2a] no agent card at {url} ({exc}) — sending anyway", file=sys.stderr)
         emit({"type": "card", "agent": info.get("name"), "url": url, "protocolVersion": info.get("protocolVersion")})
-        task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir)
-        if task.get("kind") == "message":        # the answer itself, no task to poll (A2A allows it)
-            emit({"type": "result", "state": "completed", "text": a2a.text_parts(task), "task_id": task.get("taskId"),
-                  "context_id": task.get("contextId"), "agent": info.get("name"), "url": url})
-            return 0
-        tid, ctx = task.get("id"), task.get("contextId")
-        a2a.remember_context(url, ctx)
-        state = (task.get("status") or {}).get("state")
-        emit({"type": "task", "id": tid, "context_id": ctx, "state": state})
-        final = task
-        if state not in a2a.STOP_STATES:
+        use_stream = getattr(o, "stream", False) or bool((info.get("capabilities") or {}).get("streaming"))
+        if use_stream:
             try:
-                for final in cli.wait(tid, deadline, o.poll):
-                    state = (final.get("status") or {}).get("state")
-                    emit({"type": "task", "id": tid, "context_id": ctx, "state": state})
+                for ev_kind, payload in cli.stream_send(text, deadline, to=o.to, mode=o.mode, shape=o.shape,
+                                                        context=context, model=o.model, add_dirs=o.add_dir, poll=o.poll):
+                    if ev_kind == "chunk":
+                        emit({"type": "chunk", "text": payload})
+                    elif ev_kind == "task":
+                        if payload.get("kind") == "message":
+                            emit({"type": "result", "state": "completed", "text": a2a.text_parts(payload),
+                                  "task_id": payload.get("taskId"), "context_id": payload.get("contextId"),
+                                  "agent": info.get("name"), "url": url})
+                            return 0
+                        tid = payload.get("id") or tid
+                        ctx = payload.get("contextId") or ctx
+                        a2a.remember_context(norm_url, ctx)
+                        state = (payload.get("status") or {}).get("state")
+                        emit({"type": "task", "id": tid, "context_id": ctx, "state": state})
+                        final = payload
             except a2a.A2AError as exc:
-                if time.time() < deadline - 0.5:   # a failure of its own, not the clock running out on a poll
+                if not tid or time.time() < deadline - 0.5:
                     raise
-                print(f"[a2a] the last poll did not return in time: {exc}", file=sys.stderr)
-        if state not in a2a.STOP_STATES:         # out of time: withdraw, so the remote does not work for nobody
-            final, state = _withdraw(cli, tid, ctx, final)
+                print(f"[a2a] stream poll near deadline did not finish: {exc}", file=sys.stderr)
+            if state not in a2a.STOP_STATES and tid:
+                final, state = _withdraw(cli, tid, ctx, final)
+            elif state not in a2a.STOP_STATES:
+                state = "timeout"
+        else:
+            task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir)
+            if task.get("kind") == "message":        # the answer itself, no task to poll (A2A allows it)
+                emit({"type": "result", "state": "completed", "text": a2a.text_parts(task), "task_id": task.get("taskId"),
+                      "context_id": task.get("contextId"), "agent": info.get("name"), "url": url})
+                return 0
+            tid, ctx = task.get("id"), task.get("contextId")
+            a2a.remember_context(url, ctx)
+            state = (task.get("status") or {}).get("state")
+            emit({"type": "task", "id": tid, "context_id": ctx, "state": state})
+            final = task
+            if state not in a2a.STOP_STATES:
+                try:
+                    for final in cli.wait(tid, deadline, o.poll):
+                        state = (final.get("status") or {}).get("state")
+                        emit({"type": "task", "id": tid, "context_id": ctx, "state": state})
+                except a2a.A2AError as exc:
+                    if time.time() < deadline - 0.5:   # a failure of its own, not the clock running out on a poll
+                        raise
+                    print(f"[a2a] the last poll did not return in time: {exc}", file=sys.stderr)
+            if state not in a2a.STOP_STATES:         # out of time: withdraw, so the remote does not work for nobody
+                final, state = _withdraw(cli, tid, ctx, final)
     except _Killed as k:
         if tid and state not in a2a.STOP_STATES:
             _cancel(cli, tid)
@@ -341,12 +388,16 @@ def main() -> int:
     c = sub.add_parser("client").add_subparsers(dest="ccmd", required=True)
     c.add_parser("add").add_argument("name"); c.add_parser("list"); c.add_parser("remove").add_argument("name")
     p = sub.add_parser("card"); p.add_argument("--url")
+    p.add_argument("--pin", action="store_true", help="TOFU-pin the card SHA-256 fingerprint in state/a2a/card-pins.json")
+    p.add_argument("--unpin", action="store_true", help="remove the saved TOFU pin for --url")
     p = sub.add_parser("send")
     p.add_argument("prompt", nargs="*"); p.add_argument("--url")
     p.add_argument("--to", help="family on the remote (its card lists them)"); p.add_argument("--mode", default="ask", choices=["ask", "plan", "write"])
     p.add_argument("--shape", help="what the answer must look like (table, file:line, json, diff, decision, command)")
     p.add_argument("--context", help="an A2A contextId to continue, or `last`"); p.add_argument("--model")
     p.add_argument("--add-dir", action="append", default=[], help="a hint for the remote; it grants nothing here")
+    p.add_argument("--stream", action="store_true", help="use A2A message/stream SSE (auto-used when card advertises streaming)")
+    p.add_argument("--pin", action="store_true", help="TOFU-pin the remote card fingerprint")
     p.add_argument("--timeout", type=float, default=900); p.add_argument("--poll", type=float, default=2.0)
     o = ap.parse_args()          # options before `--`, the prompt after it (what the a2a adapter sends)
     return {"serve": serve, "stop": stop, "status": status, "client": client, "card": card, "send": send}[o.cmd](o)
