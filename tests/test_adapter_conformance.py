@@ -454,6 +454,28 @@ class Conformance(unittest.TestCase):
                      FAKEBIN_STDERR="Error: config.json is not valid JSON\n    at parse (cli.js:10)")
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("[bridge] error: Error: config.json is not valid JSON", p.stderr)
+        self.assertEqual(self.last_row()["error"], "Error: config.json is not valid JSON")   # what learn can count
+
+    def last_row(self) -> dict:
+        return json.loads((self.home / ".agent-bridge" / "state" / "ledger.jsonl").read_text().splitlines()[-1])
+
+    def test_an_error_only_the_stream_reports_is_the_error_line_and_the_rows_error(self):
+        # stderr empty, exit 1: Claude's API error and Copilot's session.error are in the stream, not on stderr
+        streams = {"claude": ('{"type":"result","subtype":"success","is_error":true,"session_id":"s1",'
+                              '"result":"API Error: Can\'t reach the API server (ENOTFOUND)"}',
+                              "API Error: Can't reach the API server (ENOTFOUND)"),
+                   "copilot": ('{"type":"session.error","data":{"errorType":"query",'
+                               '"message":"Execution failed: Model \\"m-1\\" is not available."}}\n'
+                               '{"type":"result","exitCode":1}',
+                               'Execution failed: Model "m-1" is not available.'),
+                   "copilot, no result event": ('{"type":"session.error","data":{"message":"boom"}}', "boom")}
+        for case, (stream, said) in streams.items():
+            name = case.split(",")[0]
+            with self.subTest(case):
+                p = self.ask(name, "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=stream)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn(f"[bridge] error: {said}", p.stderr)
+                self.assertEqual(self.last_row()["error"], said)
 
     @per_family
     def test_quota_exit_7_fail_fast_and_ignore_quota(self, name, agent, x):
@@ -477,6 +499,7 @@ class Conformance(unittest.TestCase):
         p = self.ask(name, "--no-board", "-t", "2", "-d", str(self.work), PROMPT, FAKEBIN_SLEEP="20", timeout=30)
         self.assertEqual(p.returncode, 143, p.stderr)                 # -t 2: the stub must have started by then
         self.assertIn("killed after 2s", p.stderr)
+        self.assertEqual(self.last_row()["error"], "killed after 2s")
         call = self.calls()[before]
         self.assertFalse(alive(call["pid"]), "the peer must be gone")
         self.assertFalse(alive(call["child_pid"]), "the peer's child must die with it (process group)")

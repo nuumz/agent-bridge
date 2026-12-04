@@ -287,7 +287,8 @@ def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | N
                            "citations_rev": evidence.RESOLVER_REV,
                            # the roots the run could read: `bridge-plan learn --replay` re-scores the answer on them
                            "dir": getattr(o, "dir", None), "add_dir": list(getattr(o, "add_dir", None) or []) or None,
-                           "asked_back": bool(ask), "ask": ask.group(1)[:240] if ask else None})
+                           "asked_back": bool(ask), "ask": ask.group(1)[:240] if ask else None,
+                           "error": named.get("error")})       # the `[bridge] error:` line: why a failed run failed
         except Exception:  # noqa: BLE001 — the ledger must never break a run
             pass
 
@@ -343,12 +344,24 @@ def resume_cmd(peer: str, o: argparse.Namespace, selector: str, target: str) -> 
     return shlex.join(a + [selector, target])
 
 
+def failure_reason(status: int, failed: Parsed | None, log: Path, timeout: int) -> str:
+    """Why a run failed, in one line — the `[bridge] error:` text and the ledger row's `error`: the peer's own stderr,
+    else the error its stream reported (Claude's API errors and Copilot's `session.error` leave stderr empty)."""
+    if status == 143:
+        return f"killed after {timeout}s"
+    stderr = err_summary(log.with_suffix(".err"))
+    first = (failed.result or "").strip().splitlines() if failed and failed.is_error else []
+    return stderr or (first[0][:240] if first else f"exit {status}, no stderr")
+
+
 def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None, conv: Conv | None,
              frm: str = "caller", named: dict | None = None) -> tuple[int, Parsed | None, Path | None]:
+    named = {} if named is None else named     # the caller's record of this run: its log, and why it failed
     o.session = session or ""
     if not o.ignore_quota:
         blocked = quota_block(agent.name)
         if blocked:
+            named["error"] = blocked
             print(f"[bridge] error: {blocked}", file=sys.stderr)
             return 7, None, None
     for n in agent.prepare(o, False):
@@ -404,11 +417,13 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         quota = quota_hit(err_txt, out_txt[-4000:])
         if quota:
             quota_mark(agent.name, quota)
-            print(f"[bridge] error: {agent.name} out of quota — {quota} (later runs fail fast for {QUOTA_TTL // 60} min, exit 7)",
+            named["error"] = f"{agent.name} out of quota — {quota}"
+            print(f"[bridge] error: {named['error']} (later runs fail fast for {QUOTA_TTL // 60} min, exit 7)",
                   file=sys.stderr)
             status = 7
         else:
-            print(f"[bridge] error: {err_summary(log.with_suffix('.err'), f'exit {status}, no stderr')}", file=sys.stderr)
+            named["error"] = failure_reason(status, failed, log, o.timeout)
+            print(f"[bridge] error: {named['error']}", file=sys.stderr)
         print_resume(agent, o, failed)
         print("\n".join(err_txt.splitlines()[-20:]), file=sys.stderr)
         if out_txt:
@@ -426,10 +441,11 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         quota = quota_hit(parsed.result, log.with_suffix(".err").read_text(errors="replace"))
         if quota:
             quota_mark(agent.name, quota)
-            print(f"[bridge] error: {agent.name} out of quota — {quota}", file=sys.stderr)
+            named["error"] = f"{agent.name} out of quota — {quota}"
         else:
             first = (parsed.result or "").strip().splitlines()
-            print(f"[bridge] error: {first[0][:240] if first else 'peer reported an error'}", file=sys.stderr)
+            named["error"] = first[0][:240] if first else "peer reported an error"
+        print(f"[bridge] error: {named['error']}", file=sys.stderr)
         print_resume(agent, o, parsed)
         return (7 if quota else 1), parsed, log
     if quota_clear(agent.name):

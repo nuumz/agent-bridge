@@ -667,7 +667,13 @@ class Copilot(Adapter):
         if edited:
             extra += f" EDITED={','.join(edited)}"
         is_error = not res or res.get("exitCode", 0) not in (0, None) or not text
-        if not res:
+        # a failed model call ends the stream with `session.error` and no answer, stderr empty (an unavailable model,
+        # 2026-12-03): its message is the error, not "no assistant message"
+        said = [(e.get("data") or {}).get("message") for e in events if e.get("type") == "session.error"]
+        failed_call = next((m for m in reversed(said) if isinstance(m, str) and m.strip()), "")
+        if not text and failed_call:
+            text = failed_call                  # with or without a terminal result: the stream's own reason
+        elif not res:
             text = "Copilot stream incomplete: no terminal result event.\n\n" + text
         # the JSONL stream carries no token counts — premiumRequests is billing units, kept in `extra`, never tok_out
         return Parsed(text or "(copilot returned no assistant message)", res.get("sessionId"), "?", "?", is_error,

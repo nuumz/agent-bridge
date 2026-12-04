@@ -38,7 +38,9 @@ refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k to
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task** · 127 not installed · 143 killed at `-t`
 (SIGTERM to the run's process group, then SIGKILL for whatever in it ignored that). Every failure prints one `[bridge]
-error: <the peer's own first stderr line>` before the raw dump — scripts (`bridge-panel`) read that line, never the
+error: <reason>` before the raw dump — a non-zero exit: `killed after Ns` at -t, else the peer's own first stderr line,
+else the error its stream reported; an exit 0 the peer reported as an error: that error (stderr there is warnings) —
+and the run's ledger row keeps that reason as `error` — scripts (`bridge-panel`) read that line, never the
 dump. A failed run whose output named a session (a crash, a quota stop, a kill at `-t`, an exit 0 the peer reported as
 an error, a failed narration recovery) also prints `[bridge] resume: ask-agent <peer> -d <dir> [-m <mode>] --session
 <id>`, built by code from that output: always `--session`, never `--conv`, because a thread records a session only on
@@ -753,7 +755,7 @@ roots, a shell or an MCP its mode denies — read from the row's `ask` text), `m
 much the run did), `cites` (file:line citations in the answer that resolve / made, counted only from rows whose
 `citations_rev` is the resolver's current `evidence.RESOLVER_REV` — bumped with any resolver change, because an older
 resolver's misses were not the peer's; every run row carries `citations_ok/total`, `citations_rev`, `tool_calls`,
-`tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`), `miss` (replies refused for
+`tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`, `error`), `miss` (replies refused for
 missing the requested shape), `blk` (blocked replies), `decl` (the same request missed twice), `kept` (verdicts).
 Board rows carry a peer family, no role, so they sit under `board`. Suggestions name the better peer in the same row
 (≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3), two shape misses, asked back in
