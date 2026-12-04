@@ -255,6 +255,18 @@ class Conformance(unittest.TestCase):
         self.assertFalse(present(latest, x["resume"]("sess-1")), latest)
         self.assertNotIn(str(self.extra), " ".join(latest), "no grant that was not asked for")
 
+    def test_copilot_read_only_runs_may_read_the_personal_instructions_and_a_write_run_never_reaches_them(self):
+        real = Path(self.tmp.name) / "instructions-repo" / ".copilot"     # ~/.copilot is a link into a repo
+        (real / "instructions").mkdir(parents=True)
+        (self.home / ".copilot").symlink_to(real)
+        own = str((real / "instructions").resolve())
+        for mode in ("ask", "plan"):            # the CLI names the applyTo files by this path, never the link
+            argv = self.dry("copilot", "-m", mode, "--no-board")
+            self.assertIn(f"--add-dir={own}", argv, mode)
+            self.assertRegex(argv[-1], rf"File access roots [^\n]*{re.escape(own)}", "the preamble names the grant")
+        self.assertNotIn(own, " ".join(self.dry("copilot", "-m", "write", "--no-board")),
+                         "a write run's shell would write into an added dir")
+
     def test_text_is_a_bare_claude_one_shot(self):
         argv = self.dry("claude", "--text", "-M", "sonnet")
         tools = argv.index("--tools")

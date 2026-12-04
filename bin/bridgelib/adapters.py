@@ -505,7 +505,7 @@ class Copilot(Adapter):
             for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
             if (p / name).is_file()
         ]
-        roots = [cwd, *((cwd / Path(d).expanduser()).resolve() for d in o.add_dir)]
+        roots = [cwd, *((cwd / Path(d).expanduser()).resolve() for d in o.add_dir), *self._own_instructions(o)]
         outside = " (outside file access — rerun with -d <repo root> or --add-dir to let the CLI read it)"
         inventory = "\n".join(
             f"- {p}" + ("" if any(p.is_relative_to(r) for r in roots) else outside) for p in instructions
@@ -581,7 +581,16 @@ class Copilot(Adapter):
             a += [f"--model={model}"] + ([f"--reasoning-effort={effort}"] if effort else [])
         for d in o.add_dir:
             a += [f"--add-dir={d}"]
+        a += [f"--add-dir={d}" for d in self._own_instructions(o)]
         return a
+
+    @staticmethod
+    def _own_instructions(o) -> list[Path]:
+        """~/.copilot/instructions by its real path — the CLI names its applyTo files by that path, outside every root,
+        and refused each read (2026-12-03). Read-only runs only: under --allow-all-tools the shell writes into any added
+        dir, and write(<dir>/**) binds the file tools, not the shell (measured on 1.0.119, 2026-12-04)."""
+        own = (HOME / ".copilot" / "instructions").resolve()
+        return [own] if o.mode != "write" and own.is_dir() else []
 
     @staticmethod
     def _user_mcp_servers(board: bool) -> list[str]:

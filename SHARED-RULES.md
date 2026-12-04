@@ -154,7 +154,11 @@ the real binary on loopback.
 `.git` file), existing `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.github/copilot-instructions.md` files from root
 to cwd, access roots and mode limits. It points to native instruction/skill discovery rather than copying rules or
 creating a context tree. This is an inventory, not proof of loaded instructions. It does not enable `--trust-folder`,
-`--allow-all-paths` or extra roots; a read-only run's shell is what the CLI's own read-only check allows (table above). Supply external evidence explicitly or grant a specific root with
+`--allow-all-paths` or extra roots, but one: an `ask`/`plan` run also gets `--add-dir=` the real path of
+`~/.copilot/instructions`, because the CLI names its `applyTo` files by that path and refused each read without it
+(2026-12-03). A `write` run does not: under `--allow-all-tools` its shell writes into any added root, and
+`--deny-tool=write(<dir>/**)` binds the file tools only (measured on 1.0.119, 2026-12-04). A read-only run's shell is
+what the CLI's own read-only check allows (table above). Supply external evidence explicitly or grant a specific root with
 `--add-dir`; the peer must not retry a denied tool or bypass a denied path. Essential missing access uses `[[ASK]]`.
 Because the bootstrap leads every prompt, a new Copilot or Claude session gets `--name "bridge · <conv>: <task's first
 line>"` (80 chars max) — unnamed, the session lists title every run after the preamble (`(Bridge workspace bootstrap`,
