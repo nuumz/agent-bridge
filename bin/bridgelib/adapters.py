@@ -505,7 +505,7 @@ class Copilot(Adapter):
             for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
             if (p / name).is_file()
         ]
-        roots = [cwd, *((cwd / Path(d).expanduser()).resolve() for d in o.add_dir)]
+        roots = [cwd, *((cwd / Path(d).expanduser()).resolve() for d in o.add_dir), *self._own_instructions(o)]
         outside = " (outside file access — rerun with -d <repo root> or --add-dir to let the CLI read it)"
         inventory = "\n".join(
             f"- {p}" + ("" if any(p.is_relative_to(r) for r in roots) else outside) for p in instructions
@@ -566,7 +566,9 @@ class Copilot(Adapter):
             # --no-ask-user, refuses whatever it would ask about — git log --output=, git grep -O, rg --pre, find -exec,
             # `git -c`, `git -C`, a redirect (measured on 1.0.112 in a scratch repo, 2026-11-16). An allow rule such as
             # shell(git log) would let `git log --output=<file>` write, so there is none.
-            a += ["--deny-tool=write"]
+            # No `task`: its built-in sub-agents ran a read-only review past the caller's -t (119 reads, 2.8M tokens,
+            # killed at 540 s with no answer, 2026-12-01); --excluded-tools hides it from the model (measured, 1.0.119)
+            a += ["--deny-tool=write", "--excluded-tools=task"]
             denied = GIT_DENY + BRIDGE_CMDS
         for c in denied:
             a += [f"--deny-tool=shell({c})", f"--deny-tool=shell({c}:*)"]
@@ -579,7 +581,16 @@ class Copilot(Adapter):
             a += [f"--model={model}"] + ([f"--reasoning-effort={effort}"] if effort else [])
         for d in o.add_dir:
             a += [f"--add-dir={d}"]
+        a += [f"--add-dir={d}" for d in self._own_instructions(o)]
         return a
+
+    @staticmethod
+    def _own_instructions(o) -> list[Path]:
+        """~/.copilot/instructions by its real path — the CLI names its applyTo files by that path, outside every root,
+        and refused each read (2026-12-03). Read-only runs only: under --allow-all-tools the shell writes into any added
+        dir, and write(<dir>/**) binds the file tools, not the shell (measured on 1.0.119, 2026-12-04)."""
+        own = (HOME / ".copilot" / "instructions").resolve()
+        return [own] if o.mode != "write" and own.is_dir() else []
 
     @staticmethod
     def _user_mcp_servers(board: bool) -> list[str]:
@@ -665,7 +676,13 @@ class Copilot(Adapter):
         if edited:
             extra += f" EDITED={','.join(edited)}"
         is_error = not res or res.get("exitCode", 0) not in (0, None) or not text
-        if not res:
+        # a failed model call ends the stream with `session.error` and no answer, stderr empty (an unavailable model,
+        # 2026-12-03): its message is the error, not "no assistant message"
+        said = [(e.get("data") or {}).get("message") for e in events if e.get("type") == "session.error"]
+        failed_call = next((m for m in reversed(said) if isinstance(m, str) and m.strip()), "")
+        if not text and failed_call:
+            text = failed_call                  # with or without a terminal result: the stream's own reason
+        elif not res:
             text = "Copilot stream incomplete: no terminal result event.\n\n" + text
         # the JSONL stream carries no token counts — premiumRequests is billing units, kept in `extra`, never tok_out
         return Parsed(text or "(copilot returned no assistant message)", res.get("sessionId"), "?", "?", is_error,
