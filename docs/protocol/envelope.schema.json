@@ -30,7 +30,7 @@
       "enum": ["note", "question", "answer", "decision", "task", "system", "request", "handoff", "done", "blocked"]
     },
     "to": {
-      "description": "Whom it is for: null or * = everyone in the topic; @<role> = the members holding that role; an identity; a bare family name (claude, cursor, copilot, codex, a2a) on a request = a turn for a peer that is not running.",
+      "description": "Whom it is for: null or * = everyone in the topic; @<role> = the members holding that role; an identity; a bare family name (claude, cursor, copilot, codex, agy, a2a) on a request = a turn for a peer that is not running.",
       "anyOf": [
         {"type": "null"},
         {"const": "*"},
@@ -39,7 +39,7 @@
       ]
     },
     "reply_to": {
-      "description": "seq of the message this one answers, in the same topic. An answer/done/blocked that replies to a request closes it when it comes from the request's owner or requester.",
+      "description": "seq of the message this one answers, in the same topic. An answer/done/blocked that replies to a request or handoff closes that obligation when it comes from the owner or author.",
       "anyOf": [
         {"type": "null"},
         {"type": "integer", "minimum": 1}

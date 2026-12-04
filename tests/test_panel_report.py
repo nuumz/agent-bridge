@@ -258,7 +258,7 @@ class Traces(unittest.TestCase):
 
             # `--add-dir ../spec` is granted from the cwd, not from -d; `given` was passed down by an orchestrator
             # (bridge-fix grants its roots through the environment, never as --add-dir)
-            argv = ["bridge-panel", "run", "p", "Check it", "-p", "claude,cursor", "-r", "root-cause", "-d", str(ws),
+            argv = ["bridge-panel", "run", "p", "Check it", "-p", "claude,copilot", "-r", "root-cause", "-d", str(ws),
                     "--add-dir", "../spec", "--kind", "doc-readiness"]
             earlier = root / "panel" / "p"            # an earlier run under this name, and the session card
             earlier.mkdir(parents=True)

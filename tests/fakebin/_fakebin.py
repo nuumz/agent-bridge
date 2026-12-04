@@ -31,7 +31,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ANSWER = "The retry loop in src/retry.py:12 never backs off, and src/retry.py:30 swallows the timeout."
 VERSIONS = {"claude": "2.1.275 (Claude Code)", "cursor-agent": "2025.10.17-a1b2c3d", "copilot": "1.0.88",
-            "codex": "codex-cli 0.63.0", "bridge-a2a": "bridge-a2a 1.0 (A2A protocol 0.3.0, envelope v1)"}
+            "codex": "codex-cli 0.63.0", "agy": "agy 1.5.22",
+            "bridge-a2a": "bridge-a2a 1.0 (A2A protocol 0.3.0, envelope v1)"}
 ENV_PREFIXES = ("AGENT_BRIDGE_", "CLAUDE_CODE_", "CLAUDECODE", "CLAUDE_SESSION_")
 
 
@@ -39,22 +40,31 @@ def fixture(binary: str) -> str:
     return (HERE / "fixtures" / f"{binary}.jsonl").read_text(encoding="utf-8")
 
 
-def acp() -> int:
-    """`copilot --acp`: the Agent Client Protocol over stdio, in the message shapes of Copilot CLI 1.0.117 (measured
-    2026-11-29). FAKEBIN_ACP scripts each `session/prompt`: `answer` (default — a CLI warning chunk, then the answer in
+def acp(binary: str = "copilot") -> int:
+    """`copilot --acp` / `agy acp`: the Agent Client Protocol over stdio (Copilot CLI 1.0.117 & Antigravity CLI 1.5.22).
+    FAKEBIN_ACP scripts each `session/prompt`: `answer` (default — a CLI warning chunk, then the answer in
     two chunks), `permission` (asks to run FAKEBIN_ACP_COMMAND, default `touch probe.txt`, first and says what the client chose), `slow` (answers
     only when cancelled), `deaf` (never answers, not even a cancel), `cancel-asks` (answers only when cancelled, and
     asks a permission first then — what a cancel overtakes), `garbled` (a session/update whose params is a list),
     `exit` (exits with rc 3 mid-turn).
     In `answer` mode FAKEBIN_ACP_STOP is the stop reason (default end_turn) and FAKEBIN_ACP_ERROR, when set, answers
     the prompt with a JSON-RPC error of that message after the chunks. FAKEBIN_ACP_RAW=text sends a permission's
-    rawInput as the bare command string, FAKEBIN_ACP_OPTIONS=bare its options without an optionId. `session/load` replays one old turn as updates before it answers, as the
-    real CLI does."""
+    rawInput as the bare command string; binary=='agy' uses `CommandLine` and string rpc id `'1'` (measured on agy 1.5.22).
+    FAKEBIN_ACP_OPTIONS=bare sends options without an optionId. `session/load` replays one old turn as updates before it answers.
+    FAKEBIN_ACP_REFUSE_MODE=1 makes `session/set_mode` fail with a JSON-RPC error; FAKEBIN_ACP_MODEL_CONFIG_ONLY=1 makes
+    `session/set_model` return -32601 so the client falls back to `session/set_config_option`."""
     mode = os.environ.get("FAKEBIN_ACP", "answer")
     answer = os.environ.get("FAKEBIN_RESULT", ANSWER)
     sid = "acp-session-1"
     command = os.environ.get("FAKEBIN_ACP_COMMAND", "touch probe.txt")
-    raw = command if os.environ.get("FAKEBIN_ACP_RAW") == "text" else {"command": command}
+    raw_mode = os.environ.get("FAKEBIN_ACP_RAW")
+    if raw_mode == "text":
+        raw: object = command
+    elif binary == "agy" or raw_mode == "agy":
+        raw = {"CommandLine": command, "WaitMsBeforeAsync": 5000}
+    else:
+        raw = {"command": command}
+    perm_rid: object = "1" if binary == "agy" else 0
     options = [{"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
                {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
                {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]
@@ -74,24 +84,41 @@ def acp() -> int:
                                                                "totalTokens": 107}}})
 
     def ask() -> None:
-        out({"id": 0, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
+        out({"id": perm_rid, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
             "toolCallId": "call_1", "title": command, "kind": "execute", "status": "pending",
             "rawInput": raw}, "options": options}})
 
     turn = None                                        # the prompt id waiting on a permission answer or a cancel
     stop = "end_turn"                                  # how the turn ends once the permission is answered
+    rpc_log = os.environ.get("FAKEBIN_ACP_LOG")
     for line in sys.stdin:
         d = json.loads(line)
         method, rid = d.get("method"), d.get("id")
+        if rpc_log and method:
+            with open(rpc_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"method": method, "params": d.get("params")}) + "\n")
         if method == "initialize":
+            info = {"name": "Antigravity ACP Server", "version": "1.5.22"} if binary == "agy" else {"name": "Copilot", "version": "1.0.117"}
             out({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
-                                       "agentInfo": {"name": "Copilot", "version": "1.0.117"}}})
+                                       "agentInfo": info}})
         elif method == "session/new":
             out({"id": rid, "result": {"sessionId": sid}})
         elif method == "session/load":
             sid = d["params"]["sessionId"]
             chunk("an old question", "user_message_chunk")
             chunk("AN OLD ANSWER")
+            out({"id": rid, "result": {}})
+        elif method == "session/set_mode":
+            if os.environ.get("FAKEBIN_ACP_REFUSE_MODE"):
+                out({"id": rid, "error": {"code": -32603, "message": "mode refused"}})
+            else:
+                out({"id": rid, "result": {}})
+        elif method == "session/set_model":
+            if os.environ.get("FAKEBIN_ACP_MODEL_CONFIG_ONLY"):
+                out({"id": rid, "error": {"code": -32601, "message": "method not found"}})
+            else:
+                out({"id": rid, "result": {}})
+        elif method == "session/set_config_option":
             out({"id": rid, "result": {}})
         elif method == "session/prompt":
             if mode == "permission":
@@ -101,6 +128,9 @@ def acp() -> int:
                 turn = rid
             elif mode == "garbled":
                 out({"method": "session/update", "params": ["not", "an", "object"]})
+            elif mode == "mode-drift":
+                out({"method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "current_mode_update", "currentModeId": "auto"}}})
             elif mode == "exit":
                 return 3
             else:
@@ -118,7 +148,7 @@ def acp() -> int:
             elif turn is not None and mode != "deaf":
                 done(turn, "cancelled")
                 turn = None
-        elif method is None and rid == 0 and turn is not None:     # the client's answer to the permission request
+        elif method is None and rid == perm_rid and turn is not None:     # the client's answer to the permission request
             outcome = (d.get("result") or {}).get("outcome") or {}
             chunk(f"the client chose {outcome.get('optionId') or outcome.get('outcome')}")
             done(turn, stop)
@@ -147,8 +177,8 @@ def main(binary: str) -> int:
     if log:
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
-    if binary == "copilot" and "--acp" in argv:
-        return acp()
+    if (binary == "copilot" and "--acp" in argv) or (binary == "agy" and "acp" in argv):
+        return acp(binary)
     if os.environ.get("FAKEBIN_PARTIAL"):
         sys.stdout.write(os.environ["FAKEBIN_PARTIAL"])
         sys.stdout.flush()

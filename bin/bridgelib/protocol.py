@@ -24,7 +24,7 @@ VECTORS_PATH = ROOT / "docs" / "protocol" / "vectors.json"
 # the fields of one envelope, in the order they are written (a reader must accept any order)
 FIELDS = ("v", "topic", "seq", "author", "kind", "to", "reply_to", "created_at", "body", "headers", "citations")
 NO_VALUE = ("", "-", "none", "n/a", "na", "?")     # = boardlib.NO_VALUE; a `missing:` with one of these is no reason
-FAMILIES = ("claude", "cursor", "copilot", "codex", "a2a")   # = boardlib.FAMILIES; a request to one is a turn (§6.5)
+FAMILIES = ("claude", "cursor", "copilot", "codex", "agy", "a2a")   # = boardlib.FAMILIES; a request to one is a turn (§6.5)
 
 
 def load_schema(path: Path = SCHEMA_PATH) -> dict:
@@ -213,6 +213,8 @@ def check(env: dict, schema: dict | None = None) -> list[str]:
             errors.append("$.body: a request needs a `shape: <what the answer must look like>` header line")
         if env.get("to") in FAMILIES and head.get("mode") == "write" and not head.get("dir"):
             errors.append("$.body: a `mode: write` turn needs a `dir:` header line (§6.5)")
+    if kind == "handoff" and env.get("to") is None:
+        errors.append("$.to: a handoff needs an owner (an identity, @role or *)")
     if kind == "blocked" and head.get("missing", "").strip().lower() in NO_VALUE:
         errors.append("$.body: a blocked needs a `missing: <what you lack>` header line")
     if kind == "decision" and not env["author"].startswith("user:"):

@@ -804,9 +804,9 @@ class A2A(Adapter):
     AGENT_BRIDGE_A2A_URL, token from AGENT_BRIDGE_A2A_TOKEN (environment only, never argv); docs/PROTOCOL.md §10.4."""
     name, binary = "a2a", "bridge-a2a"
     rules_mirror = "none — the remote agent keeps its own rules"
-    URL_VAR, TOKEN_VAR = "AGENT_BRIDGE_A2A_URL", "AGENT_BRIDGE_A2A_TOKEN"
+    URL_VAR, TOKEN_VAR, CARD_KEY_VAR = "AGENT_BRIDGE_A2A_URL", "AGENT_BRIDGE_A2A_TOKEN", "AGENT_BRIDGE_A2A_CARD_KEY"
     remote = True
-    env_keep = (TOKEN_VAR,)
+    env_keep = (TOKEN_VAR, CARD_KEY_VAR)
 
     def resolve(self):
         own = ROOT / "bin" / self.binary
@@ -855,4 +855,179 @@ class A2A(Adapter):
                       state != "completed" or not res.get("text"), extra)
 
 
-ADAPTERS: dict[str, Adapter] = {a.name: a for a in (Claude(), Cursor(), Copilot(), Codex(), A2A())}
+class Antigravity(Adapter):
+    """Google Antigravity CLI (`agy`), driven as `agy --output-format stream-json --sandbox --settings <json>
+    --print=<prompt>`: JSONL events on stdout (`init` / `step_update` / `result`). Per-session `--settings` enforces
+    hard rails (verified live on agy 1.5.22): `allowNonWorkspaceAccess: false`, `permissions.deny` blocks
+    `write_file(*)` in read-only modes, `read_url(*)` / `execute_url(*)`, `GIT_DENY` + `GIT_OPTION_FORMS` +
+    `BRIDGE_CMDS` in every mode, and `GIT_DISCARD` in the caller's checkout; `mcp(*)` is denied unless `o.board`,
+    which adds `mcp(bridge/*)` to `permissions.allow` (the server itself is registered by `bridge-sync` via
+    `agy mcp add bridge ...`). Read-only runs use `toolPermission: request-review` (default mode for `ask`, `--mode
+    plan` for `plan`); write runs use `--mode accept-edits` with `toolPermission: proceed-in-sandbox`, omit
+    `--add-dir` (extra roots become writable), and still refuse a dirty checkout the bridge does not own (exit 6)
+    because sandboxed scripts can bypass command-prefix denies."""
+    name, binary = "agy", "agy"
+    supports_deny = True
+    rules_mirror = "~/.gemini/GEMINI.md (Antigravity global instructions; not written by bridge-sync yet)"
+
+    @staticmethod
+    def _home() -> Path:
+        return Path(os.environ.get("ANTIGRAVITY_HOME") or (HOME / ".gemini" / "antigravity-cli"))
+
+    def auth_hint(self):
+        home = self._home()
+        try:
+            if (home / "installation_id").is_file() or (home / "settings.json").is_file():
+                return "login=configured"
+        except OSError:
+            return "login=unknown"
+        return "login=NONE (run: agy)"
+
+    def prepare(self, o, dry):
+        if o.mode == "write" and not getattr(o, "discard_ok", False):
+            dirty = dirty_paths(o.dir)
+            if dirty:
+                print(f"ask-agent: agy -m write refused — {len(dirty)} uncommitted path{'s' if len(dirty) > 1 else ''}"
+                      f" in your checkout ({', '.join(dirty[:5])}{', …' if len(dirty) > 5 else ''}) and Antigravity's "
+                      f"sandboxed shell allows scripts that can bypass command-prefix denies. Commit or stash first, "
+                      f"or give it a worktree: git worktree add <dir> && ask-agent agy -m write -d <dir>",
+                      file=sys.stderr)
+                raise SystemExit(6)
+        return []
+
+    def preamble(self, o):
+        if o.mode == "write":
+            return ("(Headless write run in Antigravity's accept-edits + sandbox mode: edits inside the workspace are "
+                    "allowed and terminal commands run in the sandbox without network; git commit/push/tag and bridge "
+                    "commands are denied — never work around a denied command or path. Touch only the files the task "
+                    "names; run the task's verification command and report its actual output; leave everything "
+                    "uncommitted — the caller commits: end with the changed files and a one-line commit message."
+                    + ("" if getattr(o, "discard_ok", False) else
+                       " This is the caller's checkout: git restore/checkout/switch/stash/reset/clean are denied — "
+                       "their uncommitted work stays as it is.") + ")\n\n")
+        if getattr(o, "allow_fetch", False):
+            return ("(Headless read-only research run in Antigravity: `search_web`, `read_url_content`, and "
+                    "reading workspace files directly are allowed; file writes and unapproved shell commands remain "
+                    "denied. Cite source URLs and file:line evidence.)\n\n")
+        return ("(Headless read-only run in Antigravity with file writes, web access, and unapproved shell commands "
+                "denied: read workspace files directly; do not try to write, read outside granted roots, or reach the "
+                "network — say what you could not check instead. Put the answer in the reply body with file:line "
+                "evidence.)\n\n")
+
+    def _settings(self, o) -> dict[str, Any]:
+        deny_cmds = list(GIT_DENY) + list(GIT_OPTION_FORMS) + list(BRIDGE_CMDS)
+        if o.mode == "write" and not getattr(o, "discard_ok", False):
+            deny_cmds += [c for c in GIT_DISCARD if c not in deny_cmds]
+        deny = (["write_file(*)"] if o.mode != "write" else [])
+        deny += [f"command({c})" for c in deny_cmds]
+        if not (getattr(o, "allow_fetch", False) and o.mode != "write"):
+            deny.append("read_url(*)")
+        deny.append("execute_url(*)")
+        if not o.board:
+            deny.append("mcp(*)")
+        deny += list(o.deny)
+        perms: dict[str, list[str]] = {"deny": deny}
+        if o.board:
+            perms["allow"] = [f"mcp({BOARD_SERVER}/*)"]
+        return {
+            "agentMode": {"ask": "", "plan": "plan", "write": "accept-edits"}[o.mode],
+            "toolPermission": "proceed-in-sandbox" if o.mode == "write" else "request-review",
+            "allowNonWorkspaceAccess": False,
+            "permissions": perms,
+        }
+
+    def _base(self, o):
+        a = ["--output-format", "stream-json", "--sandbox"]
+        if o.mode == "write":
+            a += ["--mode", "accept-edits"]
+        elif o.mode == "plan":
+            a += ["--mode", "plan"]
+        a += ["--settings", json.dumps(self._settings(o), separators=(",", ":"))]
+        if o.model:
+            a += ["--model", o.model]
+        if o.mode != "write":
+            # no --add-dir in write mode: --add-dir adds a directory to the workspace, making it writable under
+            # accept-edits and mounted read-write in --sandbox; read-only modes hard-deny write_file(*)
+            for d in o.add_dir:
+                a += ["--add-dir", d]
+        return a
+
+    def argv(self, o, prompt):
+        a = self._base(o)
+        if o.session:
+            a += ["--resume", o.session]
+        elif o.cont:
+            a += ["--continue"]
+        return a + [f"--print={prompt}"]
+
+    def resume_argv(self, o, session, prompt):
+        return self._base(o) + ["--resume", session, f"--print={prompt}"]
+
+    def parse(self, raw):
+        events = []
+        for line in raw.splitlines():
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(d, dict) and d.get("event"):
+                events.append(d)
+        if not events:
+            return Parsed(raw.strip(), is_error=not bool(raw.strip()))
+        init_sid = next((e.get("conversation_id") for e in events if e.get("event") == "init"), None)
+        deltas = []
+        tool_calls = tool_failures = 0
+        for e in events:
+            if e.get("event") == "step_update":
+                su = e.get("step_update") or {}
+                if su.get("step_type") == "agent_response" and su.get("text_delta"):
+                    deltas.append(str(su["text_delta"]))
+                elif su.get("step_type") == "tool" and su.get("state") in ("DONE", "ERROR"):
+                    tool_calls += 1
+                    ti = su.get("tool_info") or {}
+                    if su.get("state") == "ERROR" or ti.get("error"):
+                        tool_failures += 1
+        res_ev = next((e for e in reversed(events) if e.get("event") == "result"), None)
+        if res_ev is None:
+            partial = "".join(deltas).strip()
+            msg = "Antigravity stream incomplete: no result event." + ("\n\n" + partial if partial else "")
+            return Parsed(msg, init_sid, "?", "?", True, "status=incomplete",
+                          {"tool_calls": tool_calls, "tool_failures": tool_failures})
+        r = res_ev.get("result") or {}
+        sid = r.get("conversation_id") or init_sid
+        status = r.get("status") or ""
+        text = (r.get("response") or "".join(deltas)).strip()
+        u = r.get("usage") or {}
+        tok_in = u.get("input_tokens", "?")
+        tok_out = u.get("output_tokens", "?")
+        metrics: dict[str, int | float] = {"tool_calls": tool_calls, "tool_failures": tool_failures}
+        if isinstance(r.get("duration_seconds"), (int, float)) and not isinstance(r.get("duration_seconds"), bool):
+            metrics["duration_s"] = round(float(r["duration_seconds"]), 2)
+        if isinstance(r.get("num_turns"), int) and not isinstance(r.get("num_turns"), bool):
+            metrics["turns"] = r["num_turns"]
+        extra = (f"status={status or '?'} turns={r.get('num_turns', '?')} "
+                 f"cached={u.get('cache_read_tokens', '?')} thinking={u.get('thinking_tokens', '?')} "
+                 f"tool_failures={tool_failures}")
+        err_raw = r.get("error")
+        if isinstance(err_raw, dict):
+            err_msg = str(err_raw.get("message") or err_raw.get("error") or json.dumps(err_raw)).strip()
+        elif err_raw:
+            err_msg = str(err_raw).strip()
+        else:
+            err_msg = ""
+        is_error = (status != "SUCCESS") or bool(err_msg) or not text
+        if err_msg:
+            text = f"{err_msg}\n\n{text}".strip()
+        elif status != "SUCCESS":
+            text = f"Antigravity run failed (status={status or '?'})" + (f"\n\n{text}" if text else "")
+        # a headless run cannot ask: an action outside the rails is auto-denied and the run still says SUCCESS, often
+        # with no answer — name what was denied so the caller knows why, not just that nothing came back
+        denied = [str(d.get("action") if isinstance(d, dict) else d) for d in r.get("denied_actions") or []]
+        if denied:
+            metrics["denied_actions"] = len(denied)
+            note = "denied by the run's rails: " + ", ".join(denied[:5]) + (" …" if len(denied) > 5 else "")
+            text = f"{text}\n\n[{note}]" if text else f"Antigravity produced no answer — {note}"
+        return Parsed(text or "(agy returned no agent message)", sid, tok_in, tok_out, is_error, extra, metrics)
+
+
+ADAPTERS: dict[str, Adapter] = {a.name: a for a in (Claude(), Cursor(), Copilot(), Codex(), Antigravity(), A2A())}

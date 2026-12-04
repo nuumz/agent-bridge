@@ -230,8 +230,8 @@ class Assigned(unittest.TestCase):
         rc, calls, status, report, _ = self.run_panel("design-critic=copilot,as-built-realist", "claude,copilot", peer,
                                                       "--no-cross")
         self.assertEqual(rc, 0)
-        self.assertIn(("copilot", "panel-p-design-critic-copilot"), calls)
-        self.assertIn(("claude", "panel-p-design-critic-claude"), calls)        # not …-copilot-claude
+        self.assertIn(("copilot", "panel-p-design-critic"), calls)               # its own peer: no suffix
+        self.assertIn(("claude", "panel-p-design-critic-claude"), calls)        # the fallback's own thread
         self.assertEqual(status["answered"]["design-critic"], "claude")
         self.assertIn("design-critic", status["fallbacks"])
         self.assertIn("No cross-model view", report)                            # the fallback removed the other family

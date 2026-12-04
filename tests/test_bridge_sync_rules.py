@@ -192,9 +192,50 @@ class BoardMcpRepair(unittest.TestCase):
         self.bs.QUIET = True
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        # never the real ~/.gemini: a test that does not set up agy finds no config dir and registers nothing
+        agy = mock.patch.object(self.bs, "AGY_MCP", self.home / "noagy" / "config" / "mcp_config.json")
+        agy.start()
+        self.addCleanup(agy.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def _sync_agy(self, mcp_text: str | None, disabled: dict | None = None) -> list[str]:
+        """sync_mcp with only a logging `agy` stub reachable (no real claude or agy), agy's config holding `mcp_text`."""
+        bindir = self.home / "bin"; bindir.mkdir()
+        log = self.home / "agy.log"
+        (bindir / "agy").write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
+        (bindir / "agy").chmod(0o755)
+        mcp = self.home / ".gemini" / "config" / "mcp_config.json"
+        mcp.parent.mkdir(parents=True)
+        if mcp_text is not None:
+            mcp.write_text(mcp_text)
+        with mock.patch.object(self.bs, "AGY_MCP", mcp), mock.patch.object(self.bs, "DISABLED", disabled or {}), \
+             mock.patch.object(self.bs, "CLAUDE_JSON", self.home / ".claude.json"), \
+             mock.patch.object(self.bs, "CURSOR_MCP", self.home / "nocursor" / "mcp.json"), \
+             mock.patch.dict(os.environ, {"PATH": f"{bindir}:/usr/bin:/bin"}):
+            self.bs.sync_mcp()
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_agy_board_is_registered_through_agy_mcp_add_when_its_config_is_empty(self):
+        calls = self._sync_agy("")                                     # agy creates mcp_config.json empty
+        self.assertEqual(calls, [f"mcp add -e AGENT_BRIDGE_AGENT=agy bridge python3 {self.bs.BOARD_BIN} serve"])
+
+    def test_agy_entry_from_another_checkout_is_re_registered(self):
+        old = {"mcpServers": {"bridge": {"command": "python3", "args": ["/old/bin/bridge-board", "serve"]}}}
+        calls = self._sync_agy(json.dumps(old))
+        self.assertEqual(len(calls), 1)
+        self.assertIn(str(self.bs.BOARD_BIN), calls[0])
+
+    def test_agy_board_up_to_date_a_users_own_entry_or_agy_disabled_runs_nothing(self):
+        ours = {"mcpServers": {"bridge": {"command": "python3", "args": [str(self.bs.BOARD_BIN), "serve"]}}}
+        self.assertEqual(self._sync_agy(json.dumps(ours)), [])
+        self.tearDown(); self.setUp()
+        self.assertEqual(self._sync_agy(json.dumps({"mcpServers": {"bridge": {"command": "my-own"}}})), [])
+        self.tearDown(); self.setUp()
+        self.assertEqual(self._sync_agy("", disabled={"agy": "off"}), [])
+        self.tearDown(); self.setUp()
+        self.assertEqual(self._sync_agy("{not json"), [])
 
     def test_cursor_entry_from_another_checkout_is_rewritten(self):
         (self.home / ".cursor").mkdir()

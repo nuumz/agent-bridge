@@ -124,6 +124,37 @@ def render(peer: str, d: dict) -> tuple[str, str] | None:
         if t in ("turn.failed", "error"):
             return "error", one_line((d.get("error") or {}).get("message") or d.get("message", ""), 160)
         return None
+    if peer == "agy":                                     # `agy --print=<prompt> --output-format stream-json`: init / step_update / result
+        ev = d.get("event")
+        if ev == "init":
+            return "init", f"conv={d.get('conversation_id', '?')}"
+        if ev == "step_update":
+            su = d.get("step_update") or {}
+            if su.get("step_type") == "agent_response" and (su.get("text_delta") or "").strip():
+                return "text", one_line(su["text_delta"], 160)
+            if su.get("step_type") == "tool":
+                ti = su.get("tool_info") or {}
+                name = su.get("tool_name") or ti.get("name") or "?"
+                state = su.get("state")
+                if state == "ACTIVE":
+                    return "tool", f"{name} {compact(ti.get('parameters'))}".strip()
+                if state in ("DONE", "ERROR"):
+                    err = ti.get("error")
+                    if state == "ERROR" or err:
+                        msg = err.get("message") if isinstance(err, dict) else err
+                        return "result", "ERROR " + one_line(str(msg or ti.get("output", "")), 120)
+                    return "result", "ok " + one_line(str(ti.get("output", "")), 120)
+            return None
+        if ev == "result":
+            r = d.get("result") or {}
+            status = r.get("status", "?")
+            if status != "SUCCESS":
+                err = r.get("error")
+                msg = (err.get("message") or err.get("error") or str(err)) if isinstance(err, dict) else (err or "")
+                return "error", one_line(f"status={status} {msg}".strip(), 160)
+            u = r.get("usage") or {}
+            return "done", f"status={status} in={u.get('input_tokens', '?')} out={u.get('output_tokens', '?')}"
+        return None
     if peer == "a2a":                                     # `bridge-a2a send`: card · task per state · result
         if t == "card":
             return "init", f"agent={d.get('agent', '?')} url={d.get('url', '')}"

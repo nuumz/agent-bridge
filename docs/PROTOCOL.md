@@ -25,7 +25,7 @@ guess.
 
 | Term | Meaning |
 |---|---|
-| **family** | one vendor CLI as the bridge drives it: `claude`, `cursor`, `copilot`, `codex`, and `a2a` for the remote agent of §10.4 (the `ADAPTERS` registry; `boardlib.FAMILIES` for turns). A family name is lowercase ASCII letters and digits |
+| **family** | one vendor CLI as the bridge drives it: `claude`, `cursor`, `copilot`, `codex`, `agy`, and `a2a` for the remote agent of §10.4 (the `ADAPTERS` registry; `boardlib.FAMILIES` for turns). A family name is lowercase ASCII letters and digits |
 | **peer** | an agent of a family started by the bridge for one job (an `ask-agent` run, a dispatched turn, a live peer). A peer is always *inside* the bridge: hop guard on, no spawning |
 | **primary** | the interactive session of a family the user is typing into (`<family>@primary`). It may spend peer runs; a peer may not |
 | **user** | the human at the machine, `user:<name>`. The only author of a `decision`; the one every *card* is addressed to |
@@ -116,7 +116,7 @@ Any other key is carried as a string and means nothing to the transport.
 | `answer` | anyone | an answer; to an open request from its owner or requester it closes it | yes |
 | `done` | anyone | work finished, with evidence; also the summary a topic needs before it closes (§7.3) | yes |
 | `blocked` | anyone | cannot proceed: `missing:` says what, and the default taken if nobody answers | yes |
-| `handoff` | anyone | passes a piece of work to `to` | no |
+| `handoff` | anyone | passes a piece of work to `to` (required); stays open as a handoff obligation until answered by `to` or withdrawn (§6.6) | closes a handoff (via reply kinds below), not a request |
 | `decision` | `user:*` only | the human's ruling. Closes a card; on an agent's request it steers without closing | a card only |
 | `task` | `board` only | the transport's task-log row (queued, claimed, done, lease expired…); never mail | no |
 | `system` | bridge commands only | bookkeeping: `reopened by <who>` (as the reopener), a live peer's start / restart / leave (by its broker, as that peer) | no |
@@ -215,6 +215,14 @@ shape (§6.3). A turn therefore always closes its request. The one other post on
 every card it addressed to `user:*` that is still open is withdrawn with a `done` reply as that run; the question
 reaches its caller as the run's `[[ASK]]` or, with none, as a `[bridge] withdrew the run's open card … it asked: …`
 line on the caller's stderr, so no card outlives the session that could use its answer.
+
+### 6.6 Handoffs — tracked work transfers
+
+A `handoff` MUST carry `to` (an identity, `@<role>`, or `*`; optional `expect:` or `done_when:` header lines state the
+acceptance expectation). Like a `request`, an addressed `handoff` opens a tracked obligation on `to` until the
+receiver, a `@<role>` holder, a run of that family, or the author posts `answer`, `done`, or `blocked` with
+`reply_to` equal to the handoff's `seq`. Legacy rows stored without `to` (`NULL` addressee) do not count as open
+obligations. Unlike a `request`, a `handoff` is not shape-checked by `_score_reply`.
 
 ## 7. Topics
 

@@ -367,7 +367,8 @@ class Turns(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(ADAPTERS["a2a"].URL_VAR, None)
             self.assertEqual(board.dispatch_families(), ["claude", "cursor", "copilot", "codex"],
-                             "a2a needs a remote URL to be worth a run")
+                             "a2a needs a remote URL to be worth a run; agy is opt-in")
+            self.assertEqual(board.parse_families("agy"), ["agy"])                      # opt-in: --agents names it
             os.environ[ADAPTERS["a2a"].URL_VAR] = "http://127.0.0.1:1"
             self.assertEqual(board.dispatch_families()[-1], "a2a")
         with mock.patch.dict(board.DISABLED, {"copilot": "off"}):
