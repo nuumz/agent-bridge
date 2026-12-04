@@ -85,8 +85,11 @@ EXPECT = {
     "copilot": dict(
         output=("--output-format", "json"), prompt_flag="-p",
         # read-only: the CLI's own read-only check runs the shell, so there is no blanket shell deny
-        modes={"ask": dict(has=["--deny-tool=write"], not_=["--allow-all-tools", "--deny-tool=shell"]),
-               "plan": dict(has=["--deny-tool=write"], not_=["--allow-all-tools", "--deny-tool=shell"]),
+        # and no `task` sub-agents in a read-only run: they outlived the caller's time limit
+        modes={"ask": dict(has=["--deny-tool=write", "--excluded-tools=task"],
+                           not_=["--allow-all-tools", "--deny-tool=shell"]),
+               "plan": dict(has=["--deny-tool=write", "--excluded-tools=task"],
+                            not_=["--allow-all-tools", "--deny-tool=shell"]),
                "write": dict(has=["--allow-all-tools"], not_=["--deny-tool=write", "--deny-tool=shell"])},
         board_ask=dict(has=["--deny-tool=write"], not_=["--allow-all-tools"]),
         git_deny=lambda c: f"--deny-tool=shell({c})", hold=None,
