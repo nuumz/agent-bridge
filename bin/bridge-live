@@ -16,7 +16,7 @@ Claude by default. `--agent copilot` holds `copilot --acp` and `--agent agy` hol
 Protocol, bridgelib/acp.py) the same way: read-only (-m ask), no --budget (an ACP turn carries tokens, no price), posts
 as `<agent>@live:<peer>`. For `agy`, `session/set_mode("default")` is enforced on start/reload so edits and commands ask
 before running (never `--dangerously-skip-permissions`). What the CLI
-would ask permission for is refused and said in the room; with --ask-user one shell command at a time becomes a
+would ask permission for is refused and said in the room (a read inside the workspace excepted: allowed once); with --ask-user one shell command at a time becomes a
 decision card to the user — a user:* reply to it with [[ALLOW]] runs that command once, anything else (or nobody
 within --idle) refuses it — an allowed command may itself write files. A command that names git, gh or an agent / bridge
 CLI never becomes a card: the broker refuses it itself (DENIED_RE — under ACP the CLI's deny rules only make it ask).
@@ -537,7 +537,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
     def close_card(why: str) -> None:
         nonlocal card
         if card is not None:
-            boardlib.post(conn, tid, me, why, "done", reply_to=card)
+            # to the user the card asked, never a broadcast: `done` is a fed kind, and an unaddressed close woke every
+            # other peer in the room for a turn about nothing (live:ship-debate, 2026-12-04: 2 of 24 turns)
+            boardlib.post(conn, tid, me, why, "done", reply_to=card, to=USER_AUTHOR)
             card = None
 
     perm: dict | None = None                      # the open permission card: its seq, the request's id, since when
@@ -553,7 +555,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         except (OSError, ValueError):             # the peer is gone: nothing ran, the card is still closed below
             ok = False
         if reply_to is None:                      # nobody answered the card: this closes it
-            boardlib.post(conn, tid, me, f"refused `{perm['command']}` — {why}", "done", reply_to=perm["card"])
+            boardlib.post(conn, tid, me, f"refused `{perm['command']}` — {why}", "done", reply_to=perm["card"],
+                          to=USER_AUTHOR)
         else:
             boardlib.post(conn, tid, me, f"{'allowed once' if ok else 'refused'}: `{perm['command']}` — {why}",
                           "system", reply_to=reply_to)
@@ -708,6 +711,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                            if proc is not None else "remote peer disconnected"))
                 if (acp or remote) and turn:          # the turn in flight will never have a result: count it
                     record_abandoned(room, st, turn, peer_log)
+            elif ev and ev.get("type") == "permission" and ev.get("answered") == "read":
+                print(f"[live] {peer}: allowed a read inside its workspace: {ev.get('title')}")
             elif ev and ev.get("type") == "permission":
                 what = ev.get("command") or ev.get("title")
                 # asked only about a shell command shown whole, one at a time, while its turn runs; the rest is refused

@@ -23,6 +23,7 @@ every permission request is answered `reject` at once, and `allow_always` is nev
 from __future__ import annotations
 
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -221,6 +222,8 @@ class AcpPeer:
         with self._ask_lock:
             if self._cancelling:
                 ev["answered"] = "cancelled"
+            elif self._turn is not None and self._read_inside(call):
+                ev["answered"] = "read"        # a read of its own workspace: what a read-only peer is for
             elif not self.ask or self._turn is None:
                 ev["answered"] = "rejected"
             else:
@@ -237,6 +240,8 @@ class AcpPeer:
                     "result": {"outcome": {"outcome": "cancelled"}},
                 }
             )
+        elif ev["answered"] == "read":
+            self._reply(rid, options, allow=True)        # allow_once, never allow_always
         elif ev["answered"]:
             # nobody to ask, or the turn is already over: fail closed, and never open to a later answer
             self._reply(rid, options, allow=False)
@@ -377,6 +382,24 @@ class AcpPeer:
                     "result": {"outcome": {"outcome": "cancelled"}},
                 }
             )
+
+    def _read_inside(self, call: dict) -> bool:
+        """`call` only reads, and every path it names resolves (symlinks followed) inside the session's workspace.
+        agy asks before reading some workspace files (`.git/HEAD`, measured 2026-12-04); refusing those left its first
+        turn empty. A read with no path, or any path outside the workspace, is still refused."""
+        if call.get("kind") != "read":
+            return False
+        paths = [loc.get("path") for loc in call.get("locations") or [] if isinstance(loc, dict)]
+        raw = call.get("rawInput")
+        if isinstance(raw, dict) and isinstance(raw.get("Path") or raw.get("path"), str):
+            paths.append(raw.get("Path") or raw.get("path"))
+        if not paths or not all(isinstance(x, str) and x for x in paths):
+            return False
+        root = Path(os.path.realpath(self.cwd))
+        try:
+            return all(Path(os.path.realpath(os.path.join(self.cwd, x))).is_relative_to(root) for x in paths)
+        except (OSError, ValueError):
+            return False
 
     def answer_permission(self, serial, allow: bool) -> bool:
         """Answer one open request by the serial its event carried: allow = this once, never `allow_always`. False when

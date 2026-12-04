@@ -87,6 +87,32 @@ class AcpPeerTest(unittest.TestCase):
             events.get(timeout=10)["result"], "the client chose reject_once"
         )
 
+    def test_a_read_inside_the_workspace_is_allowed_once_without_asking(self):
+        # agy 1.5.22 asks before reading .git/HEAD; refusing it left a live peer's first turn empty (2026-12-04)
+        (self.dir / ".git").mkdir()
+        (self.dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        p, events = self.peer("permission", FAKEBIN_ACP_KIND="read", FAKEBIN_ACP_PATH=str(self.dir / ".git" / "HEAD"))
+        p.start()
+        p.prompt("what branch is this?")
+        asked = events.get(timeout=10)
+        self.assertEqual((asked["kind"], asked["answered"]), ("read", "read"))
+        self.assertEqual(events.get(timeout=10)["result"], "the client chose allow_once")
+
+    def test_a_read_outside_the_workspace_or_through_a_link_out_is_still_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / "id_rsa"
+        secret.write_text("key\n")
+        (self.dir / "link").symlink_to(secret)
+        for path in (str(secret), str(self.dir / "link"), "../" + Path(outside.name).name + "/id_rsa"):
+            with self.subTest(path=path):
+                p, events = self.peer("permission", FAKEBIN_ACP_KIND="read", FAKEBIN_ACP_PATH=path)
+                p.start()
+                p.prompt("read it")
+                asked = events.get(timeout=10)
+                self.assertEqual(asked["answered"], "rejected")
+                self.assertEqual(events.get(timeout=10)["result"], "the client chose reject_once")
+
     def test_an_asked_permission_is_allowed_once_never_always(self):
         p, events = self.peer("permission", ask=True)
         p.start()
