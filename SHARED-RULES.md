@@ -47,8 +47,8 @@ refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k to
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task** · 127 not installed · 143 killed at `-t`
 (SIGTERM to the run's process group, then SIGKILL for whatever in it ignored that). Every failure prints one `[bridge]
-error: <reason>` before the raw dump — a non-zero exit: `killed after Ns` at -t, else the peer's own first stderr line,
-else the error its stream reported; an exit 0 the peer reported as an error: that error (stderr there is warnings) —
+error: <reason>` before the raw dump — a non-zero exit: `killed after Ns` at -t, else the peer's own first stderr line
+that is not a `Warning:` (Copilot prints its untrusted-folder warning before the error), else the error its stream reported; an exit 0 the peer reported as an error: that error (stderr there is warnings) —
 and the run's ledger row keeps that reason as `error` — scripts (`bridge-panel`) read that line, never the
 dump. A failed run whose output named a session (a crash, a quota stop, a kill at `-t`, an exit 0 the peer reported as
 an error, a failed narration recovery) also prints `[bridge] resume: ask-agent <peer> -d <dir> [-m <mode>] --session
@@ -228,7 +228,7 @@ Since 2026-10-24 the **adapter conformance kit** (`tests/test_adapter_conformanc
 `tests/fakebin/`) runs every adapter through one suite: the flags per mode in the CLI's own syntax, `--add-dir` /
 `-M` / `--session` / `-c` pass-through, parse of a fixture, and the whole `ask-agent` run — the `[bridge]` line, argv
 identical to `--dry-run`, the peer's environment (hop marker, identity, no caller session), crash → exit 1 with the
-peer's own first stderr line, quota → exit 7 + fail-fast + `--ignore-quota`, timeout → exit 143 with the whole process
+peer's own first stderr line that is not a warning, quota → exit 7 + fail-fast + `--ignore-quota`, timeout → exit 143 with the whole process
 group gone, `[[ASK]]` → exit 5, and the `--list` version probe (a CLI whose `--version` says nothing shows
 `unknown version`). A renamed flag fails there, not in a run log. The kit's first run found that the Cursor read-only
 hold crashed on a machine with no `~/.cursor/` yet: the hold now creates the file and the last holder removes it again.

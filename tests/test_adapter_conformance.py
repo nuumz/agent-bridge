@@ -539,6 +539,24 @@ class Conformance(unittest.TestCase):
                 self.assertIn(f"[bridge] error: {said}", p.stderr)
                 self.assertEqual(self.last_row()["error"], said)
 
+    def test_a_warning_before_the_error_is_never_the_reason(self):
+        # Copilot 1.0.119's stderr on a run that ended with a full disk (folder and session id changed)
+        warning = ('Warning: Skipped repository hooks (repository settings) because the folder "/work/repo" is not '
+                   'trusted. To load them without approving all tools, add the folder to "trustedFolders" in '
+                   '~/.copilot/config.json. COPILOT_ALLOW_ALL=true also trusts it, but approves all tools.')
+        failed = ("Failed to save session: Error: session save failed: GenericFailure, Failed to append to JSONL file "
+                  "~/.copilot/session-state/s1/events.jsonl: I/O error: No space left on device (os error 28)")
+        cases = {"the error line after it": (f"{warning}\n{failed}", "", failed[:240]),
+                 "only the warning: the stream's error": (warning, '{"type":"session.error","data":{"message":"boom"}}',
+                                                         "boom")}
+        for case, (stderr, stream, said) in cases.items():
+            with self.subTest(case):
+                p = self.ask("copilot", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1",
+                             FAKEBIN_STDOUT=stream, FAKEBIN_STDERR=stderr)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn(f"[bridge] error: {said}", p.stderr)
+                self.assertEqual(self.last_row()["error"], said)
+
     @per_family
     def test_quota_exit_7_fail_fast_and_ignore_quota(self, name, agent, x):
         p = self.ask(name, "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT="",
