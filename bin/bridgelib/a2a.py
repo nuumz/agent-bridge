@@ -15,10 +15,13 @@ human read the same stream. The token travels in the environment (AGENT_BRIDGE_A
 """
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import hmac
 import http.client
 import json
 import os
+import queue
 import re
 import secrets
 import socket
@@ -45,13 +48,14 @@ A2A_DIR = STATE / "a2a"
 CLIENTS = A2A_DIR / "clients.json"            # {"<client name>": "<bearer token>"} — mode 0600
 SERVER_STATE = A2A_DIR / "server.json"        # the running server: pid, url, families, workdir
 LAST_CONTEXT = A2A_DIR / "last-context.json"  # {url: contextId} — what `send --context last` resumes
+CARD_PINS = A2A_DIR / "card-pins.json"        # {url: sha256_hex} — TOFU Agent Card pins (mode 0600)
 WELL_KNOWN = ("/.well-known/agent-card.json", "/.well-known/agent.json")   # A2A 0.3 name, then the older one
 TERMINAL = ("completed", "canceled", "failed", "rejected")
 MAX_BODY = 1 << 20
 BATCH_MAX = 32                                   # JSON-RPC requests per batch: one 1 MiB batch is not ten thousand sends
 CONN_TIMEOUT = 30                                # seconds a connection may stay silent (a half-sent request, an idle keep-alive)
 CONTENT_LENGTH = re.compile(r"[0-9]{1,7}")       # a plain decimal: int() would also take "1_0", "+1", " 1"
-URL_VAR, TOKEN_VAR = "AGENT_BRIDGE_A2A_URL", "AGENT_BRIDGE_A2A_TOKEN"
+URL_VAR, TOKEN_VAR, CARD_KEY_VAR = "AGENT_BRIDGE_A2A_URL", "AGENT_BRIDGE_A2A_TOKEN", "AGENT_BRIDGE_A2A_CARD_KEY"
 # JSON-RPC 2.0 and A2A error codes
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL = -32700, -32600, -32601, -32602, -32603
 TASK_NOT_FOUND, NOT_CANCELABLE, PUSH_UNSUPPORTED, UNSUPPORTED = -32001, -32002, -32003, -32004
@@ -77,6 +81,10 @@ class A2AError(Exception):
     def __init__(self, message: str, code: int | None = None):
         super().__init__(message)
         self.code = code
+
+
+class CardTrustError(A2AError):
+    """Raised when Agent Card fingerprint, HS256 signature, or TOFU pin fails verification."""
 
 
 # ----------------------------------------------------------------------------- shapes
@@ -214,6 +222,90 @@ def remember_context(url: str, context: Any, path: Path | None = None) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(known, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def canonical_card_bytes(card: dict[str, Any]) -> bytes:
+    clean = {k: v for k, v in card.items() if k not in ("fingerprint", "signatures")}
+    return json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def card_fingerprint(card: dict[str, Any]) -> str:
+    return hashlib.sha256(canonical_card_bytes(card)).hexdigest()
+
+
+def sign_card(card: dict[str, Any], key: bytes) -> dict[str, Any]:
+    canonical = canonical_card_bytes(card)
+    out = dict(card)
+    out["fingerprint"] = hashlib.sha256(canonical).hexdigest()
+    out["signatures"] = [{
+        "alg": "HS256",
+        "kid": hashlib.sha256(key).hexdigest()[:12],
+        "sig": hmac.new(key, canonical, hashlib.sha256).hexdigest(),
+    }]
+    return out
+
+
+def verify_card(card: dict[str, Any], url: str = "", card_key: str | None = None,
+                pin_tofu: bool = False, pins_path: Path | None = None) -> str:
+    """Verify an Agent Card's optional fingerprint, optional HS256 signature, and optional TOFU pin.
+    Returns the canonical SHA-256 fingerprint."""
+    norm_url = url.rstrip("/")
+    canonical = canonical_card_bytes(card)
+    fp = hashlib.sha256(canonical).hexdigest()
+    declared = card.get("fingerprint")
+    if isinstance(declared, str) and declared and not hmac.compare_digest(declared.encode("utf-8"), fp.encode("utf-8")):
+        raise CardTrustError(f"{norm_url or 'card'}: agent card fingerprint mismatch (card tampered or malformed)")
+    if card_key:
+        sigs = card.get("signatures")
+        if not isinstance(sigs, list) or not sigs:
+            raise CardTrustError(f"{norm_url or 'card'}: missing agent card signature ({CARD_KEY_VAR} is set)")
+        expected = hmac.new(card_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest().encode("utf-8")
+        valid = any(
+            isinstance(s, dict) and s.get("alg") == "HS256" and isinstance(s.get("sig"), str)
+            and hmac.compare_digest(s["sig"].encode("utf-8"), expected)
+            for s in sigs
+        )
+        if not valid:
+            raise CardTrustError(f"{norm_url or 'card'}: invalid HS256 agent card signature")
+    if pin_tofu and norm_url:
+        pfile = pins_path or CARD_PINS
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        with open(pfile.with_suffix(".lock"), "a+", encoding="utf-8") as lk:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            try:
+                pins = last_context(pfile)
+                prev = pins.get(norm_url)
+                if prev and not hmac.compare_digest(prev.encode("utf-8"), fp.encode("utf-8")):
+                    raise CardTrustError(
+                        f"{norm_url}: agent card fingerprint changed (TOFU mismatch: expected {prev[:12]}, got {fp[:12]})"
+                    )
+                if not prev:
+                    pins[norm_url] = fp
+                    save_clients(pins, pfile)
+            finally:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    return fp
+
+
+def unpin_card(url: str, pins_path: Path | None = None) -> bool:
+    """Remove a saved TOFU fingerprint pin for `url`. Returns True if an entry existed."""
+    norm_url = url.rstrip("/")
+    pfile = pins_path or CARD_PINS
+    if not pfile.exists():
+        return False
+    pfile.parent.mkdir(parents=True, exist_ok=True)
+    with open(pfile.with_suffix(".lock"), "a+", encoding="utf-8") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            pins = last_context(pfile)
+            if norm_url not in pins and url not in pins:
+                return False
+            pins.pop(norm_url, None)
+            pins.pop(url, None)
+            save_clients(pins, pfile)
+            return True
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
 
 
 def add_client(name: str, path: Path | None = None) -> str:
@@ -684,6 +776,380 @@ class Client:
             if state in STOP_STATES or time.time() >= deadline:
                 return
             time.sleep(min(poll, max(0.0, deadline - time.time())))
+
+    def stream_send(self, text: str, deadline: float, to: str | None = None, mode: str | None = None,
+                    shape: str | None = None, context: str | None = None, model: str | None = None,
+                    add_dirs: list[str] | None = None, poll: float = 2.0):
+        """Stream a task via A2A `message/stream` SSE, yielding `("chunk", text)` or `("task", task_dict)`.
+        Automatically falls back to `send()` + `wait()` polling if streaming is unsupported (-32004/-32601)
+        or if the SSE stream drops before reaching a stop state."""
+        meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "model": model,
+                                  "add_dirs": add_dirs or None}.items() if v}
+        msg = message("user", text)
+        if meta:
+            msg["metadata"] = meta
+        if context:
+            msg["contextId"] = context
+        payload = {
+            "jsonrpc": "2.0",
+            "id": secrets.token_hex(8),
+            "method": "message/stream",
+            "params": {"message": msg, "configuration": {"blocking": False, "acceptedOutputModes": ["text/plain"]}},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Accept": "text/event-stream, application/json", "Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+
+        task_id: str | None = None
+        ctx_id: str | None = None
+        chunks: list[str] = []
+        last_state: str | None = None
+
+        try:
+            with _OPENER.open(req, timeout=self._budget()) as resp:  # noqa: S310
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in ctype:
+                    raw = resp.read(MAX_BODY + 1)
+                    if len(raw) > MAX_BODY:
+                        raise A2AError(f"message/stream: response exceeds {MAX_BODY} bytes")
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed, dict) and "error" in parsed:
+                        err = parsed["error"] if isinstance(parsed["error"], dict) else {"message": str(parsed["error"])}
+                        code = err.get("code")
+                        if code in (UNSUPPORTED, METHOD_NOT_FOUND):
+                            raise _StreamFallback()
+                        raise A2AError(f"message/stream: {err.get('message', 'error')} (code {code})",
+                                       code if isinstance(code, int) else None)
+                    res = parsed.get("result") if isinstance(parsed, dict) else None
+                    if isinstance(res, dict):
+                        yield "task", res
+                        if res.get("kind") == "message":
+                            return
+                        task_id = res.get("id") or task_id
+                        last_state = (res.get("status") or {}).get("state")
+                        if last_state in STOP_STATES:
+                            return
+                        if task_id and time.time() < deadline:
+                            for polled in self.wait(task_id, deadline, poll):
+                                yield "task", polled
+                        return
+                    raise _StreamFallback()
+
+                data_lines: list[str] = []
+                total_bytes = 0
+                max_stream_bytes = MAX_BODY * 4
+                while time.time() < deadline:
+                    raw_line = resp.readline(MAX_BODY + 1)
+                    if len(raw_line) > MAX_BODY:
+                        raise A2AError("message/stream: SSE event line exceeded 1 MiB limit")
+                    total_bytes += len(raw_line)
+                    if total_bytes > max_stream_bytes:
+                        raise A2AError("message/stream: SSE stream exceeded 4 MiB total limit")
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if line == "":
+                        if data_lines:
+                            raw_ev = "\n".join(data_lines)
+                            data_lines.clear()
+                            ev_obj = json.loads(raw_ev)
+                            if not isinstance(ev_obj, dict):
+                                continue
+                            if "error" in ev_obj:
+                                err = ev_obj["error"] if isinstance(ev_obj["error"], dict) else {}
+                                raise A2AError(f"message/stream: {err.get('message', 'error')} (code {err.get('code')})",
+                                               err.get("code") if isinstance(err.get("code"), int) else None)
+                            res = ev_obj.get("result")
+                            if not isinstance(res, dict):
+                                continue
+                            kind = res.get("kind")
+                            if kind == "task":
+                                task_id = res.get("id") or task_id
+                                ctx_id = res.get("contextId") or ctx_id
+                                state = (res.get("status") or {}).get("state")
+                                if state != last_state:
+                                    last_state = state
+                                    yield "task", res
+                                if state in STOP_STATES:
+                                    return
+                            elif kind == "artifact-update":
+                                task_id = res.get("taskId") or task_id
+                                ctx_id = res.get("contextId") or ctx_id
+                                art = res.get("artifact") or {}
+                                part_txt = "".join(
+                                    str(p.get("text", "")) for p in art.get("parts") or []
+                                    if isinstance(p, dict) and (p.get("kind") or p.get("type")) == "text"
+                                )
+                                if part_txt:
+                                    chunks.append(part_txt)
+                                    yield "chunk", part_txt
+                            elif kind == "status-update":
+                                task_id = res.get("taskId") or task_id
+                                ctx_id = res.get("contextId") or ctx_id
+                                st = res.get("status") or {}
+                                state = st.get("state")
+                                art = res.get("artifact")
+                                text_final = ""
+                                if isinstance(art, dict):
+                                    text_final = "".join(
+                                        str(p.get("text", "")) for p in art.get("parts") or []
+                                        if isinstance(p, dict) and (p.get("kind") or p.get("type")) == "text"
+                                    )
+                                if not text_final and chunks:
+                                    text_final = "".join(chunks).strip()
+                                task_view: dict[str, Any] = {
+                                    "kind": "task",
+                                    "id": task_id,
+                                    "contextId": ctx_id,
+                                    "status": st,
+                                }
+                                if state == "completed":
+                                    task_view["artifacts"] = [{"artifactId": f"art_{task_id}",
+                                                               "parts": [{"kind": "text", "text": text_final}]}]
+                                if state != last_state or res.get("final"):
+                                    last_state = state
+                                    yield "task", task_view
+                                if res.get("final") or state in STOP_STATES:
+                                    return
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+        except _StreamFallback:
+            task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs)
+            yield "task", task
+            if task.get("kind") == "message":
+                return
+            tid = task.get("id")
+            st = (task.get("status") or {}).get("state")
+            if tid and st not in STOP_STATES:
+                for polled in self.wait(tid, deadline, poll):
+                    yield "task", polled
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise A2AError(f"{self.url}: unauthorized — set {TOKEN_VAR} to a token the server knows", 401) from exc
+            if exc.code in (404, 405, 501):
+                task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs)
+                yield "task", task
+                if task.get("kind") != "message" and task.get("id") and (task.get("status") or {}).get("state") not in STOP_STATES:
+                    for polled in self.wait(task["id"], deadline, poll):
+                        yield "task", polled
+                return
+            raise A2AError(f"{self.url}: HTTP {exc.code} {exc.reason}", exc.code) from exc
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            if task_id and last_state not in STOP_STATES and time.time() < deadline:
+                for polled in self.wait(task_id, deadline, poll):
+                    yield "task", polled
+                return
+            raise A2AError(f"cannot reach {self.url}: {type(exc).__name__}: {exc or 'stream lost'}") from exc
+
+        if task_id and last_state not in STOP_STATES and time.time() < deadline:
+            for polled in self.wait(task_id, deadline, poll):
+                yield "task", polled
+
+
+class _StreamFallback(Exception):
+    pass
+
+
+class RemotePeer:
+    """Advisor-only live client over A2A JSON-RPC (+ SSE streaming with polling fallback),
+    pushing AcpPeer-compatible events onto a queue for `bridge-live --agent a2a`."""
+
+    def __init__(self, url: str, token: str | None, log_path: Path, events: queue.Queue, *,
+                 to: str | None = None, model: str | None = None, card_key: str | None = None,
+                 pin_tofu: bool = False, turn_timeout: int = 600, client: Client | None = None):
+        self.url = url.rstrip("/")
+        self.token = token
+        self.log_path = log_path
+        self.events = events
+        self.to = to
+        self.model = model
+        self.card_key = card_key
+        self.pin_tofu = pin_tofu
+        self.turn_timeout = max(1, int(turn_timeout))
+        self._client_override = client
+        self._lock = threading.Lock()
+        self._closed = False
+        self._current_tid: str | None = None
+        self._cancel_requested = False
+        self.context_id: str | None = None
+        self.card_info: dict | None = None
+
+    def _client(self, deadline: float | None = None) -> Client:
+        return self._client_override or Client(
+            self.url, self.token, timeout=min(60, self.turn_timeout), deadline=deadline
+        )
+
+    def start(self, resume_context: str | None = None) -> str | None:
+        self.context_id = resume_context
+        cli = self._client(time.time() + 15)
+        try:
+            card = cli.card()
+        except A2AError as exc:
+            # Fail closed on explicit trust checks or hard failures; allow missing card (404) only without pin/key.
+            if self.card_key or self.pin_tofu or exc.code != 404:
+                raise
+            return self.context_id
+        self.card_info = card
+        verify_card(card, url=self.url, card_key=self.card_key, pin_tofu=self.pin_tofu)
+        return self.context_id
+
+    def _log(self, entry: dict) -> None:
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, default=str) + "\n")
+        except OSError:
+            pass
+
+    def prompt(self, text: str) -> None:
+        with self._lock:
+            self._cancel_requested = False
+            self._current_tid = None
+        threading.Thread(target=self._run_turn, args=(text,), daemon=True).start()
+
+    def _run_turn(self, text: str) -> None:
+        # Leave a 5s buffer inside turn_timeout so RemotePeer finishes cleanly before broker's own timer.
+        deadline = time.time() + (self.turn_timeout - 5 if self.turn_timeout > 10 else self.turn_timeout)
+        cli = self._client(deadline)
+        chunks: list[str] = []
+        final_task: dict | None = None
+        try:
+            for kind, data in cli.stream_send(
+                text, deadline, to=self.to, mode="ask", context=self.context_id, model=self.model
+            ):
+                self._log({"ts": round(time.time(), 3), "kind": kind, "data": data})
+                if kind == "chunk" and isinstance(data, str):
+                    chunks.append(data)
+                elif kind == "task" and isinstance(data, dict):
+                    tid = data.get("id")
+                    ctx = data.get("contextId")
+                    if tid:
+                        with self._lock:
+                            self._current_tid = tid
+                            abort_tid = tid if (self._cancel_requested or self._closed) else None
+                        if abort_tid:
+                            try:
+                                self._client(time.time() + 10).cancel(abort_tid)
+                            except (A2AError, OSError):
+                                pass
+                            break
+                    if ctx:
+                        self.context_id = ctx
+                    if data.get("kind") == "message":
+                        final_task = data
+                        break
+                    state = (data.get("status") or {}).get("state")
+                    if state in STOP_STATES:
+                        final_task = data
+                        break
+                if self._closed or self._cancel_requested:
+                    break
+        except A2AError as exc:
+            with self._lock:
+                cancelled = self._cancel_requested
+                self._current_tid = None
+            if cancelled:
+                self.events.put({
+                    "type": "result",
+                    "result": "".join(chunks).strip(),
+                    "error": None,
+                    "is_error": False,
+                    "stop": "cancelled",
+                    "usage": {"output_tokens": None},
+                    "session_id": self.context_id,
+                })
+            else:
+                self.events.put({"type": "protocol_error", "error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001 — never let a worker exception hang the broker wait
+            with self._lock:
+                cancelled = self._cancel_requested
+                self._current_tid = None
+            if cancelled:
+                self.events.put({
+                    "type": "result",
+                    "result": "".join(chunks).strip(),
+                    "error": None,
+                    "is_error": False,
+                    "stop": "cancelled",
+                    "usage": {"output_tokens": None},
+                    "session_id": self.context_id,
+                })
+            else:
+                self.events.put({"type": "protocol_error", "error": f"{type(exc).__name__}: {exc}"})
+            return
+
+        if self._closed:
+            with self._lock:
+                tid = self._current_tid
+                self._current_tid = None
+            if tid:
+                try:
+                    self._client(time.time() + 5).cancel(tid)
+                except (A2AError, OSError):
+                    pass
+            return
+
+        with self._lock:
+            tid = self._current_tid
+            cancelled = self._cancel_requested
+            self._current_tid = None
+
+        if final_task is not None:
+            if final_task.get("kind") == "message":
+                state = "completed"
+                result = text_parts(final_task)
+            else:
+                state = (final_task.get("status") or {}).get("state") or "completed"
+                result = text_of(final_task) or "".join(chunks).strip()
+            stop = "end_turn" if state == "completed" else ("cancelled" if state == "canceled" else state)
+            is_error = state in ("failed", "rejected", "input-required", "auth-required")
+            err = (result or state) if is_error else None
+            self.events.put({
+                "type": "result",
+                "result": result,
+                "error": err,
+                "is_error": is_error,
+                "stop": stop,
+                "usage": {"output_tokens": None},
+                "session_id": self.context_id,
+            })
+            return
+
+        if tid and not self._closed:
+            try:
+                self._client(time.time() + 10).cancel(tid)
+            except (A2AError, OSError):
+                pass
+        self.events.put({
+            "type": "result",
+            "result": "".join(chunks).strip(),
+            "error": None if cancelled else "timeout",
+            "is_error": not cancelled,
+            "stop": "cancelled" if cancelled else "timeout",
+            "usage": {"output_tokens": None},
+            "session_id": self.context_id,
+        })
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancel_requested = True
+            tid = self._current_tid
+        if tid:
+            try:
+                self._client(time.time() + 10).cancel(tid)
+            except (A2AError, OSError):
+                pass
+
+    def close(self) -> None:
+        self._closed = True
+        self.cancel()
 
 
 def text_of(task: dict) -> str:

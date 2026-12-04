@@ -821,6 +821,133 @@ class Server(unittest.TestCase):
                 self.assertEqual(p.returncode, 2, p.stderr)
                 self.assertIn(text, p.stderr)
 
+    def test_verify_card_hmac_and_tofu_pinning(self):
+        with tempfile.TemporaryDirectory() as td:
+            pins = Path(td) / "pins.json"
+            base = {"name": "mesh", "protocolVersion": a2a.A2A_VERSION, "url": "https://mesh.example"}
+            signed = a2a.sign_card(base, b"shared-secret")
+            fp = a2a.verify_card(signed, url="https://mesh.example", card_key="shared-secret",
+                                 pin_tofu=True, pins_path=pins)
+            self.assertEqual(fp, signed["fingerprint"])
+            self.assertEqual(a2a.verify_card(signed, url="https://mesh.example", card_key="shared-secret",
+                                             pin_tofu=True, pins_path=pins), fp)
+            # Wrong HMAC key fails closed
+            with self.assertRaises(a2a.A2AError):
+                a2a.verify_card(signed, url="https://mesh.example", card_key="wrong-secret")
+            # Tampered card fails fingerprint mismatch
+            tampered = {**signed, "name": "evil"}
+            with self.assertRaises(a2a.A2AError):
+                a2a.verify_card(tampered, url="https://mesh.example")
+            # Changed card violates TOFU pin
+            rotated = a2a.sign_card({**base, "name": "mesh-2"}, b"shared-secret")
+            with self.assertRaises(a2a.A2AError) as ctx:
+                a2a.verify_card(rotated, url="https://mesh.example", pin_tofu=True, pins_path=pins)
+            self.assertIn("TOFU mismatch", str(ctx.exception))
+
+    def test_stream_send_sse_and_polling_fallback(self):
+        events_to_send = [
+            {"jsonrpc": "2.0", "id": "1", "result": {
+                "kind": "artifact-update", "taskId": "t1", "contextId": "ctx-s",
+                "artifact": {"artifactId": "a1", "parts": [{"kind": "text", "text": "Part 1. "}]},
+            }},
+            {"jsonrpc": "2.0", "id": "1", "result": {
+                "kind": "artifact-update", "taskId": "t1", "contextId": "ctx-s",
+                "artifact": {"artifactId": "a1", "parts": [{"kind": "text", "text": "Part 2."}]},
+            }},
+            {"jsonrpc": "2.0", "id": "1", "result": {
+                "kind": "status-update", "taskId": "t1", "contextId": "ctx-s",
+                "status": {"state": "completed"}, "final": True,
+            }},
+        ]
+
+        class SSEHandler(Fake):
+            pass
+
+        sse_srv = SSEHandler(self)
+        sse_srv.card = {"name": "sse", "protocolVersion": a2a.A2A_VERSION, "url": sse_srv.url,
+                        "capabilities": {"streaming": True}}
+        orig_cls = sse_srv.srv.RequestHandlerClass
+
+        class StreamingHandler(orig_cls):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                raw_req = self.rfile.read(length)
+                body = json.loads(raw_req)
+                sse_srv.seen.append((body.get("method"), self.path, dict(self.headers)))
+                if body.get("method") == "message/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for ev in events_to_send:
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    self.close_connection = True
+                    return
+                r = sse_srv.on.get(body.get("method"))
+                self._json({"jsonrpc": "2.0", "id": body.get("id"), "result": r})
+
+        sse_srv.srv.RequestHandlerClass = StreamingHandler
+        cli = a2a.Client(sse_srv.url, "tok", timeout=10, deadline=time.time() + 10)
+        got = list(cli.stream_send("Hi", deadline=time.time() + 10))
+        chunks = [v for k, v in got if k == "chunk"]
+        tasks = [v for k, v in got if k == "task"]
+        self.assertEqual("".join(chunks), "Part 1. Part 2.")
+        self.assertEqual(a2a.text_of(tasks[-1]), "Part 1. Part 2.")
+        self.assertEqual(tasks[-1]["contextId"], "ctx-s")
+
+        # CLI `bridge-a2a send --stream`
+        p = self.send_to(sse_srv, "--stream")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = [json.loads(ln) for ln in p.stdout.splitlines()]
+        self.assertEqual(rows[-1]["text"], "Part 1. Part 2.")
+
+        # Fallback to polling when message/stream is unsupported (-32004)
+        fallback = Fake(self)
+        fallback.on["message/stream"] = a2a.RpcError(a2a.UNSUPPORTED, "streaming unsupported")
+        fallback.on["message/send"] = Fake.task("submitted")
+        fallback.on["tasks/get"] = Fake.task("completed", ANSWER)
+        cli2 = a2a.Client(fallback.url, "tok", timeout=10, deadline=time.time() + 10)
+        got2 = list(cli2.stream_send("Hi", deadline=time.time() + 10, poll=0.1))
+        self.assertEqual(a2a.text_of(got2[-1][1]), ANSWER)
+        self.assertIn("message/send", fallback.methods())
+        self.assertIn("tasks/get", fallback.methods())
+
+        # Non-SSE working JSON response to message/stream still polls tasks/get
+        non_sse = Fake(self)
+        non_sse.on["message/stream"] = Fake.task("working")
+        non_sse.on["tasks/get"] = Fake.task("completed", ANSWER)
+        cli3 = a2a.Client(non_sse.url, "tok", timeout=10, deadline=time.time() + 10)
+        got3 = list(cli3.stream_send("Hi", deadline=time.time() + 10, poll=0.1))
+        self.assertEqual(a2a.text_of(got3[-1][1]), ANSWER)
+        self.assertIn("tasks/get", non_sse.methods())
+
+    def test_send_fails_closed_when_card_missing_under_pin_or_key(self):
+        fake = Fake(self)
+        fake.card = None
+        fake.on["message/send"] = Fake.task("completed", ANSWER)
+        p_pin = self.send_to(fake, "--pin")
+        self.assertEqual(p_pin.returncode, 1)
+        self.assertEqual(fake.methods().count("message/send"), 0)
+        p_key = self.send_to(fake, env=self.cli_env(**{a2a.CARD_KEY_VAR: "sec"}))
+        self.assertEqual(p_key.returncode, 1)
+        self.assertEqual(fake.methods().count("message/send"), 0)
+
+    def test_shared_card_signature_vector_matches_agy_acp_bridge(self):
+        # Must match agy-acp-bridge TestStreamingAndSignedCards.test_shared_card_signature_vector byte for byte.
+        card = {"name": "parity-mesh", "protocolVersion": "0.3.0", "url": "http://127.0.0.1:8412/"}
+        signed = a2a.sign_card(card, b"parity-secret")
+        self.assertEqual(signed["fingerprint"], "2042a3bec49d02f9fafd08a35daad0c45881bc1f0c8b98f9fbdb3a2f14ba48e3")
+        self.assertEqual(signed["signatures"], [{
+            "alg": "HS256",
+            "kid": "ee3bb8832f17",
+            "sig": "6c6bf9198c771b22a9fffa83a4ba02c8830f669c16f9cd84b8597509ae347201",
+        }])
+        self.assertEqual(
+            a2a.verify_card(signed, url="http://127.0.0.1:8412/", card_key="parity-secret"),
+            signed["fingerprint"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
