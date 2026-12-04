@@ -500,6 +500,27 @@ def reaching(conn: sqlite3.Connection, tid: int, me: str, after_seq: int, upto: 
     return [dict(r) for r in rows]
 
 
+def last_message_id(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+
+
+def inbox(conn: sqlite3.Connection, me: str, after_id: int, limit: int = 20) -> list[dict]:
+    """Other agents' posts with a row id above `after_id`, in any topic, that are for `me` personally: addressed to
+    me or to a @role I hold in that topic, a reply to one of my posts, or a broadcast in a topic I am a member of.
+    A broadcast in a topic I never joined is not mine (that is every board topic). Oldest first, each with its
+    `topic` and row `id` — what the board MCP server pushes into an open Claude Code session as a channel event."""
+    rows = conn.execute(
+        f"SELECT m.id, t.name AS topic, {MSG_COLS} FROM messages m JOIN topics t ON t.id=m.topic_id "
+        "WHERE m.id>? AND m.author<>? AND m.kind<>'task' AND (m.addressee=? "
+        "OR m.addressee IN (SELECT '@'||b.role FROM members b WHERE b.topic_id=m.topic_id AND b.agent=? "
+        "AND b.left_at IS NULL) "
+        "OR m.reply_to IN (SELECT seq FROM messages p WHERE p.topic_id=m.topic_id AND p.author=?) "
+        "OR ((m.addressee IS NULL OR m.addressee='*') AND EXISTS (SELECT 1 FROM members b WHERE "
+        "b.topic_id=m.topic_id AND b.agent=? AND b.left_at IS NULL))) ORDER BY m.id LIMIT ?",
+        (after_id, me, me, me, me, me, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
 # ----------------------------------------------------------------------------- cards to the user
 def cell(s: str | None) -> str:
     """A card's table cell: one line, no pipes. `bridge-plan` keys its open cards by the question as written here."""
