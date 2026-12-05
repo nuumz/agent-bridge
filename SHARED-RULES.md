@@ -678,6 +678,7 @@ board topic `conv:panel-<name>-<role>`; the plan and the report are posted to `p
 | `reliability-critic` | copilot · account default | timeouts, retries, partial failure, idempotency, hot-path cost when a dependency, cache or session is unavailable |
 | `simplicity-advocate` | copilot · account default | argues against the chosen option: steelmans the rejected one and counts what the chosen one costs in classes, calls, tests |
 | `web-researcher` | agy · `gemini-4-neon-high` | current docs, release notes, CVEs and live URL lookups (explicit `--allow-fetch`; fallback `claude`) |
+| `staff-engineer` | claude · session default | code review, architecture trade-offs, root-cause debugging and evidence-backed research/documentation (fallback `copilot`) |
 | `implementer` | cursor · `auto` | smallest change, real callers, the test that fails without the fix |
 
 Cursor and Copilot roles carry `fallback_peer: claude`: when the role's own peer fails (exit 7 quota, crash) and `claude`
