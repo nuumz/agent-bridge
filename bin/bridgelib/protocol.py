@@ -108,7 +108,7 @@ def _json_eq(a: Any, b: Any) -> bool:
 
 
 def _regex(pattern: str) -> re.Pattern:
-    """A JSON Schema pattern is an ECMA-262 regex: `$` is the end of the string. Python's `$` also matches before a
+    r"""A JSON Schema pattern is an ECMA-262 regex: `$` is the end of the string. Python's `$` also matches before a
     trailing newline, so it becomes `\Z` — the board's fullmatch and this validator then agree on `claude@primary\n`."""
     return re.compile(re.sub(r"(?<!\\)\$", r"\\Z", pattern))
 

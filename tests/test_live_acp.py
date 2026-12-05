@@ -166,6 +166,44 @@ class LiveCopilot(Board):
         ):
             self.assertIn(flag, argv)
 
+    def test_a_peer_that_said_done_is_woken_by_a_question_never_by_another_peers_answer(self):
+        live, tid, _ = self.broker(idle=300, FAKEBIN_RESULT="checked src/a.py:1 [[DONE]]")
+        me = live.identity("p")
+        boardlib.post(self.conn, tid, USER, "check a.py")
+        self.wait_for(lambda: self.answers(tid), "the first answer")
+        # another peer restates a fact at it: an answer is no turn for a peer that said [[DONE]]
+        boardlib.post(self.conn, tid, "claude@live:q", "a.py:1 is the import, as said", "answer", to=me)
+        time.sleep(3)
+        mine = lambda: [r for r in self.answers(tid) if r["author"] == me]   # noqa: E731
+        self.assertEqual(len(mine()), 1, "a peer that said [[DONE]] was woken by an answer")
+        # ... a question still is one, and it is the only thing fed
+        q = boardlib.post(self.conn, tid, "claude@live:q", "and a.py:2?", "question", to=me)
+        got = self.wait_for(lambda: mine()[1:], "the answer to the question")[0]
+        self.assertEqual((got["author"], got["reply_to"]), (me, q))
+
+    def test_a_room_where_every_peer_said_done_closes_without_waiting_out_idle(self):
+        live, tid, done = self.broker(idle=300, FAKEBIN_RESULT="agreed with q, src/a.py:1 [[DONE]]")
+        self.started.append(mock.patch.object(live, "DONE_GRACE_S", 1))
+        self.started[-1].start()
+        other = {"status": "ready", "pid": os.getpid(), "room": "r", "agent": "claude", "pending": 0, "done": False}
+        (self.home / "live" / "q").mkdir()
+        live.save_state("q", other)                   # a second live peer in the room, still arguing
+        boardlib.post(self.conn, tid, USER, "check a.py")
+        self.wait_for(lambda: self.answers(tid), "the answer")
+        self.assertFalse(done.wait(4), "left while another peer of the room had not said [[DONE]]")
+        live.save_state("q", {**other, "done": True})    # ... and now it has
+        self.assertTrue(done.wait(15), "every peer said [[DONE]] but the room waited out --idle")
+        left = self.rows(tid)[-1]["body"]
+        self.assertIn("p left: every peer in the room said [[DONE]]; work done", left)
+
+    def test_a_peer_alone_in_its_room_that_said_done_stays_for_the_user(self):
+        live, tid, done = self.broker(idle=300, FAKEBIN_RESULT="src/a.py:1 [[DONE]]")
+        self.started.append(mock.patch.object(live, "DONE_GRACE_S", 1))
+        self.started[-1].start()
+        boardlib.post(self.conn, tid, USER, "check a.py")
+        self.wait_for(lambda: self.answers(tid), "the answer")
+        self.assertFalse(done.wait(4), "a lone peer left on its own [[DONE]]")
+
     def test_a_permission_it_asks_for_is_refused_and_said_once(self):
         live, tid, _ = self.broker("permission")
         seq = boardlib.post(self.conn, tid, USER, "create probe.txt")

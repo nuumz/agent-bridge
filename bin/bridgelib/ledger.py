@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from .core import ROOT, RUNS, STATE
+from .workskills import _parse_frontmatter
 
 LEDGER = STATE / "ledger.jsonl"
 PLAYBOOKS = ROOT / "playbooks"
@@ -23,19 +24,7 @@ def load_playbooks() -> dict[str, dict]:
     if not PLAYBOOKS.is_dir():
         return books
     for f in sorted(PLAYBOOKS.glob("*.md")):
-        text = f.read_text()
-        m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
-        meta: dict = {}
-        body = text
-        if m:
-            body = m.group(2).strip()
-            for line in m.group(1).splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    v = v.strip()
-                    if len(v) >= 2 and v[0] == v[-1] == '"':
-                        v = v[1:-1].replace("\\\\", "\\")   # quoted = JSON-style: `\\b` is the regex `\b`
-                    meta[k.strip()] = v
+        meta, body = _parse_frontmatter(f.read_text())
         meta.setdefault("name", f.stem)
         meta["body"] = body
         meta["path"] = str(f)

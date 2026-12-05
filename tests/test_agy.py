@@ -339,5 +339,34 @@ class AgyWriteGuard(unittest.TestCase):
         self.assertNotIn("caller's checkout", json.loads(owned.stdout)["argv"][-1])
 
 
+class AgyEnvIsolation(unittest.TestCase):
+    def test_peer_env_strips_antigravity_session_vars_and_keeps_home(self):
+        from unittest import mock
+
+        parent_vars = {
+            "ANTIGRAVITY_CSRF_TOKEN": "secret-csrf-token",
+            "ANTIGRAVITY_LS_ADDRESS": "localhost:60022",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-123",
+            "ANTIGRAVITY_TRAJECTORY_ID": "traj-456",
+            "ANTIGRAVITY_SOURCE_METADATA": '{"tool":{}}',
+            "ANTIGRAVITY_AGENT": "1",
+            "ANTIGRAVITY_HOME": "/custom/agy-home",
+            "ANTIGRAVITY_APP_DATA_DIR": "/custom/agy-data",
+        }
+        with mock.patch.dict(os.environ, parent_vars, clear=False):
+            child_env = core.peer_env()
+        for dropped in (
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_TRAJECTORY_ID",
+            "ANTIGRAVITY_SOURCE_METADATA",
+            "ANTIGRAVITY_AGENT",
+        ):
+            self.assertNotIn(dropped, child_env, f"{dropped} leaked into bridged peer env")
+        self.assertEqual(child_env.get("ANTIGRAVITY_HOME"), "/custom/agy-home")
+        self.assertEqual(child_env.get("ANTIGRAVITY_APP_DATA_DIR"), "/custom/agy-data")
+
+
 if __name__ == "__main__":
     unittest.main()

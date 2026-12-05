@@ -177,5 +177,25 @@ class InboxHopCap(OpenBotTestBase):
         self.assertEqual(item["status"], "escalated")
 
 
+class InboxRecoverSparesOnlineSessions(OpenBotTestBase):
+    def test_recover_leaves_the_item_an_online_session_is_running_and_requeues_a_gone_ones(self):
+        with contextlib.closing(boardlib.connect()) as conn:
+            tid = boardlib.topic_id(conn, "room:inbox", "user:tester")
+            mine = boardlib.inbox_enqueue(conn, tid, "claude@primary", "user:tester", "work for the primary")
+            gone = boardlib.inbox_enqueue(conn, tid, "codex@primary", "user:tester", "work for a closed session")
+            boardlib.heartbeat(conn, "claude@primary", "primary")        # the primary's MCP server is up
+            boardlib.heartbeat(conn, "codex@primary", "primary")
+            conn.execute("UPDATE agents SET last_seen=? WHERE name='codex@primary'",
+                         (boardlib.now() - boardlib.ONLINE_S - 5,))      # ... and this one went away
+            conn.commit()
+            self.assertEqual(boardlib.inbox_claim_next(conn, "claude@primary")["id"], mine["id"])
+            self.assertEqual(boardlib.inbox_claim_next(conn, "codex@primary")["id"], gone["id"])
+            rec = boardlib.inbox_control(conn, "recover")
+            self.assertEqual(rec["requeued"], [gone["id"]])
+            status = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM inbox_queue")}
+        self.assertEqual(status[mine["id"]], "running")
+        self.assertEqual(status[gone["id"]], "queued")
+
+
 if __name__ == "__main__":
     unittest.main()
