@@ -1,6 +1,11 @@
 ---
 name: reliability-critic
 peer: copilot
+stance: against
+tier: deep
+max_budget_usd: 0.60
+allowed_modes: ask,plan
+outputs: findings
 summary: judges a design by what happens when the extra call, the cache or the session is unavailable — timeouts, retries, partial failure, idempotency, and the cost paid on the hot path
 fallback_peer: claude
 ---

@@ -50,7 +50,8 @@ def acp(binary: str = "copilot") -> int:
     In `answer` mode FAKEBIN_ACP_STOP is the stop reason (default end_turn) and FAKEBIN_ACP_ERROR, when set, answers
     the prompt with a JSON-RPC error of that message after the chunks. FAKEBIN_ACP_RAW=text sends a permission's
     rawInput as the bare command string; binary=='agy' uses `CommandLine` and string rpc id `'1'` (measured on agy 1.5.22).
-    FAKEBIN_ACP_OPTIONS=bare sends options without an optionId. `session/load` replays one old turn as updates before it answers.
+    FAKEBIN_ACP_OPTIONS=bare sends options without an optionId. FAKEBIN_ACP_KIND sets the tool call's kind
+    (default execute); FAKEBIN_ACP_PATH makes it agy's read_file of that path (rawInput Path + locations). `session/load` replays one old turn as updates before it answers.
     FAKEBIN_ACP_REFUSE_MODE=1 makes `session/set_mode` fail with a JSON-RPC error; FAKEBIN_ACP_MODEL_CONFIG_ONLY=1 makes
     `session/set_model` return -32601 so the client falls back to `session/set_config_option`."""
     mode = os.environ.get("FAKEBIN_ACP", "answer")
@@ -84,9 +85,13 @@ def acp(binary: str = "copilot") -> int:
                                                                "totalTokens": 107}}})
 
     def ask() -> None:
-        out({"id": perm_rid, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {
-            "toolCallId": "call_1", "title": command, "kind": "execute", "status": "pending",
-            "rawInput": raw}, "options": options}})
+        kind = os.environ.get("FAKEBIN_ACP_KIND", "execute")
+        call = {"toolCallId": "call_1", "title": command, "kind": kind, "status": "pending", "rawInput": raw}
+        if os.environ.get("FAKEBIN_ACP_PATH"):            # agy's read_file request (agy 1.5.22, 2026-12-04)
+            call.update(title=f"File {os.environ['FAKEBIN_ACP_PATH']}", rawInput={"Path": os.environ["FAKEBIN_ACP_PATH"]},
+                        locations=[{"path": os.environ["FAKEBIN_ACP_PATH"]}])
+        out({"id": perm_rid, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": call,
+            "options": options}})
 
     turn = None                                        # the prompt id waiting on a permission answer or a cancel
     stop = "end_turn"                                  # how the turn ends once the permission is answered

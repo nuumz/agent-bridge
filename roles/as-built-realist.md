@@ -1,6 +1,11 @@
 ---
 name: as-built-realist
 peer: claude
+stance: neutral
+tier: deep
+max_budget_usd: 0.60
+allowed_modes: ask,plan
+outputs: findings
 timeout: 600
 summary: judges each option by what exists in the code today — what a developer must write first, in which repo, and what the option silently assumes has already landed
 ---

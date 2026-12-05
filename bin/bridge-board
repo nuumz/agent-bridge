@@ -170,6 +170,37 @@ TOOLS = [
          "reason": {"type": "string", "default": ""},
          "room": {"type": "string", "default": ""},
          "lease_id": {"type": "integer", "description": "specific lease id to release"}}}},
+    {"name": "board_artifact", "description": "Manage versioned file transfer manifests with sha256 checksums and "
+     "15-line digests (avoids dumping large research/diff blobs into board messages and detects stale mutated files). "
+     "action=put|get|list.",
+     "inputSchema": {"type": "object", "required": ["action", "topic"], "properties": {
+         "action": {"type": "string", "enum": ["put", "get", "list"]},
+         "topic": {"type": "string"},
+         "slug": {"type": "string", "description": "artifact slug (required for put/get)"},
+         "content": {"type": "string", "description": "content to write (for put)"},
+         "file_path": {"type": "string", "description": "existing or target file path (optional for put)"},
+         "kind": {"type": "string", "default": "report"},
+         "summary": {"type": "string", "default": ""},
+         "version": {"type": "integer", "description": "specific version (optional for get; default latest)"},
+         "include_content": {"type": "boolean", "default": False}}}},
+    {"name": "board_inbox", "description": "Crash-safe per-agent Actor FIFO inbox (`openbot.run` style): supports "
+     "`queue` vs `steer` delivery, single-turn execution lock, hop-limit protection (`max_hops`), and "
+     "pause/resume/cancel/recover.",
+     "inputSchema": {"type": "object", "required": ["action"], "properties": {
+         "action": {"type": "string", "enum": ["enqueue", "claim", "complete", "pause", "resume", "cancel", "list", "recover"]},
+         "topic": {"type": "string", "description": "topic name (required for enqueue)"},
+         "recipient": {"type": "string", "description": "target agent identity"},
+         "body": {"type": "string", "default": ""},
+         "delivery": {"type": "string", "enum": ["queue", "steer"], "default": "queue"},
+         "msg_seq": {"type": "integer"},
+         "hop_count": {"type": "integer", "default": 0},
+         "max_hops": {"type": "integer", "default": 4},
+         "item_id": {"type": "integer"},
+         "status": {"type": "string", "enum": ["done", "cancelled"], "default": "done"}}}},
+    {"name": "board_needs_you", "description": "Unified 'Needs You' queue across open cards (`ask_human`/permissions), "
+     "unresolved `blocked` turns, and paused/escalated actor inboxes, with ready-to-run 'Take the wheel' commands.",
+     "inputSchema": {"type": "object", "properties": {
+         "topic": {"type": "string", "description": "optional topic filter"}}}},
 ]
 
 
@@ -219,7 +250,7 @@ class Server:
                     after = m["id"]
             except Exception as exc:  # noqa: BLE001 — a locked or busy board must not end the session's server
                 print(f"bridge-board: channel poll failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            time.sleep(CHANNEL_POLL)
+            B.wait_for_wakeup(CHANNEL_POLL)
 
     def hb(self) -> None:
         if time.time() - self.last_hb > 10:
@@ -304,7 +335,7 @@ class Server:
             if B.others_after(self.conn, tid, self.me, after_seq, mention, roles):
                 msgs, nxt = B.read(self.conn, tid, self.me, after_seq, 200, mention, False, roles)
                 return f"{UNTRUSTED}next_after_seq={nxt} waits_left={B.WAIT_BUDGET - self.waits}\n{fmt_msgs(msgs)}"
-            time.sleep(0.5)
+            B.wait_for_wakeup(min(1.0, max(0.02, deadline - time.time())))
         return json.dumps({"timed_out": True, "resume_after_seq": after_seq, "waits_left": B.WAIT_BUDGET - self.waits})
 
     def board_open(self, name: str) -> dict:
@@ -373,6 +404,55 @@ class Server:
             conflicts = B.lease_check(self.conn, repo, paths, self.me, exclusive=exclusive)
             return {"ok": not conflicts, "conflicts": conflicts}
         raise B.BoardError(f"unknown lease action: {action!r}")
+
+    def board_artifact(self, action: str, topic: str, slug: str = "", content: str | None = None,
+                       file_path: str | None = None, kind: str = "report", summary: str = "",
+                       version: int | None = None, include_content: bool = False) -> dict:
+        if action == "put":
+            if not slug:
+                raise B.BoardError("artifact put requires 'slug'")
+            tid = B.topic_id(self.conn, topic, self.creator())
+            return B.artifact_put(self.conn, tid, slug, self.me, content=content, file_path=file_path,
+                                  kind=kind, summary=summary, peer=self.peer)
+        tid = B.topic_id(self.conn, topic, None)
+        if action == "get":
+            if not slug:
+                raise B.BoardError("artifact get requires 'slug'")
+            return B.artifact_get(self.conn, tid, slug, version=version, include_content=include_content)
+        if action == "list":
+            return {"artifacts": B.artifact_list(self.conn, tid)}
+        raise B.BoardError(f"unknown artifact action: {action!r}")
+
+    def board_inbox(self, action: str, topic: str = "", recipient: str = "", body: str = "",
+                    delivery: str = "queue", msg_seq: int | None = None, hop_count: int = 0,
+                    max_hops: int = B.DEFAULT_MAX_HOPS, item_id: int | None = None,
+                    status: str = "done") -> dict:
+        if action == "enqueue":
+            if not topic or not recipient:
+                raise B.BoardError("inbox enqueue requires 'topic' and 'recipient'")
+            tid = B.topic_id(self.conn, topic, self.creator())
+            return B.inbox_enqueue(self.conn, tid, recipient, self.me, body, msg_seq=msg_seq,
+                                   delivery=delivery, hop_count=hop_count, max_hops=max_hops)
+        if action == "claim":
+            actor = recipient or self.me
+            if self.peer and actor != self.me:
+                raise B.BoardError("a bridged peer may only claim its own inbox")
+            item = B.inbox_claim_next(self.conn, actor)
+            return {"claimed": item}
+        if action == "complete":
+            if item_id is None:
+                raise B.BoardError("inbox complete requires 'item_id'")
+            actor = recipient or self.me
+            if self.peer and actor != self.me:
+                raise B.BoardError("a bridged peer may only complete its own inbox item")
+            return B.inbox_complete(self.conn, actor, item_id, status=status)
+        if action in ("pause", "resume", "cancel", "recover") and self.peer:
+            raise B.BoardError(f"only the user or primary session may run inbox {action}")
+        return B.inbox_control(self.conn, action, actor=recipient, item_id=item_id)
+
+    def board_needs_you(self, topic: str | None = None) -> dict:
+        items = B.needs_you(self.conn, topic_filter=topic)
+        return {"count": len(items), "items": items}
 
     # -- protocol
     def call(self, name: str, args: dict) -> dict:
@@ -707,6 +787,23 @@ def main() -> int:
     p = ls.add_parser("list"); p.add_argument("--repo"); p.add_argument("--json", action="store_true")
     p = ls.add_parser("check"); p.add_argument("repo"); p.add_argument("paths", nargs="+")
     p.add_argument("--shared", action="store_true")
+    ny = sub.add_parser("needs-you", help="unified 'Needs You' queue with 'Take the wheel' commands")
+    ny.add_argument("--topic"); ny.add_argument("--json", action="store_true")
+    ib = sub.add_parser("inbox", help="manage crash-safe per-agent FIFO inboxes").add_subparsers(dest="icmd", required=True)
+    p = ib.add_parser("list"); p.add_argument("actor", nargs="?", default=""); p.add_argument("--json", action="store_true")
+    p = ib.add_parser("enqueue"); p.add_argument("topic"); p.add_argument("recipient"); p.add_argument("body")
+    p.add_argument("--steer", action="store_true", help="steer delivery (preempts normal FIFO queue)")
+    p.add_argument("--hop-count", type=int, default=0); p.add_argument("--max-hops", type=int, default=B.DEFAULT_MAX_HOPS)
+    p = ib.add_parser("pause"); p.add_argument("actor")
+    p = ib.add_parser("resume"); p.add_argument("actor")
+    p = ib.add_parser("cancel"); p.add_argument("actor"); p.add_argument("--id", type=int, dest="item_id")
+    ib.add_parser("recover")
+    ar = sub.add_parser("artifact", help="manage sha256 file transfer manifests").add_subparsers(dest="acmd", required=True)
+    p = ar.add_parser("put"); p.add_argument("topic"); p.add_argument("slug"); p.add_argument("--file", dest="file_path")
+    p.add_argument("--content"); p.add_argument("-k", "--kind", default="report"); p.add_argument("--summary", default="")
+    p = ar.add_parser("get"); p.add_argument("topic"); p.add_argument("slug"); p.add_argument("-v", "--version", type=int)
+    p.add_argument("--content", action="store_true"); p.add_argument("--json", action="store_true")
+    p = ar.add_parser("list"); p.add_argument("topic"); p.add_argument("--json", action="store_true")
     o = ap.parse_args()
 
     if o.cmd == "serve":
@@ -780,7 +877,7 @@ def main() -> int:
                 msgs, after = B.read(conn, tid, me, after, 200)
                 if msgs:
                     print(fmt_msgs(msgs), flush=True)
-                time.sleep(1)
+                B.wait_for_wakeup(1.0)
         elif o.cmd == "close":
             B.close_topic_as(conn, o.topic, me)
         elif o.cmd == "gc":
@@ -839,6 +936,69 @@ def main() -> int:
                               f"({c['ttl_left_s']}s left)", file=sys.stderr)
                     return 1
                 print("ok (no lease conflicts)")
+        elif o.cmd == "needs-you":
+            items = B.needs_you(conn, topic_filter=o.topic)
+            if o.json:
+                print(json.dumps(items, ensure_ascii=False, indent=1))
+            elif not items:
+                print("(nothing waiting on you)")
+            else:
+                for it in items:
+                    loc = f"{it['topic']} seq={it['seq']}" if it.get("seq") else it["topic"]
+                    print(f"[{it['category']}] {loc} ({it['actor']}): {it['summary']}")
+                    print(f"  take the wheel: {it['take_the_wheel']}")
+        elif o.cmd == "inbox":
+            if peer and o.icmd in ("pause", "resume", "cancel", "recover"):
+                raise B.BoardError(f"only the user or primary may run inbox {o.icmd}")
+            if o.icmd == "enqueue":
+                tid = B.topic_id(conn, o.topic, None if peer else me)
+                res = B.inbox_enqueue(conn, tid, o.recipient, me, o.body,
+                                      delivery="steer" if o.steer else "queue",
+                                      hop_count=o.hop_count, max_hops=o.max_hops)
+                print(json.dumps(res, ensure_ascii=False))
+            elif o.icmd == "list":
+                res = B.inbox_control(conn, "list", actor=o.actor)
+                if o.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=1))
+                else:
+                    for it in res["items"]:
+                        print(f"#{it['id']:<4} {it['status']:<9} {it['delivery']:<6} hops={it['hop_count']}/{it['max_hops']} "
+                              f"{it['sender']} -> {it['recipient']}  {it['body'][:80]}")
+                    if not res["items"]:
+                        print("(inbox empty)")
+            elif o.icmd == "recover":
+                res = B.inbox_control(conn, "recover")
+                print(f"requeued {res['count']} orphaned item(s): {res['requeued']}")
+            else:
+                res = B.inbox_control(conn, o.icmd, actor=o.actor, item_id=getattr(o, "item_id", None))
+                print(json.dumps(res, ensure_ascii=False))
+        elif o.cmd == "artifact":
+            if o.acmd == "put":
+                tid = B.topic_id(conn, o.topic, None if peer else me)
+                res = B.artifact_put(conn, tid, o.slug, me, content=o.content, file_path=o.file_path,
+                                     kind=o.kind, summary=o.summary, peer=peer, external=not peer)
+                print(f"{res['handle']} path={res['path']} bytes={res['bytes']} sha256={res['sha256'][:12]}")
+            elif o.acmd == "get":
+                tid = B.topic_id(conn, o.topic, None)
+                res = B.artifact_get(conn, tid, o.slug, version=o.version, include_content=o.content)
+                if o.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=1))
+                else:
+                    warn = f" {res['warning']}" if res.get("warning") else ""
+                    print(f"{res['handle']} ({res['bytes']} bytes, by {res['created_by']}){warn}\n{res['summary']}")
+                    if o.content and res.get("content") is not None:
+                        print("\n---\n" + res["content"])
+            elif o.acmd == "list":
+                tid = B.topic_id(conn, o.topic, None)
+                rows = B.artifact_list(conn, tid)
+                if o.json:
+                    print(json.dumps(rows, ensure_ascii=False, indent=1))
+                else:
+                    for r in rows:
+                        st = " [STALE]" if r["stale"] else ""
+                        print(f"{r['handle']:<32} {r['bytes']:>7}B  by {r['created_by']}{st}  {r['path']}")
+                    if not rows:
+                        print("(no artifacts)")
     except B.BoardError as exc:
         print(f"bridge-board: {exc}", file=sys.stderr)
         return 1

@@ -1,6 +1,11 @@
 ---
 name: implementer
 peer: copilot
+stance: neutral
+tier: fast
+max_budget_usd: 0.50
+allowed_modes: ask,plan,write
+outputs: diff
 summary: turns the agreed root cause into the smallest safe change — exact edits, blast radius from real callers, and the test that fails without the fix
 fallback_peer: claude
 ---

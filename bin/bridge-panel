@@ -288,11 +288,50 @@ def frame_prompt(name: str, problem: str, roles: dict, chosen: list[str], leader
             "answer you expect to be decisive. Write in the reply body, do not narrate.")
 
 
-def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str, case: str) -> str:
+def parse_stances(specs: list[str] | None, roles: dict[str, dict]) -> dict[str, str]:
+    """Resolve effective stance (`for` | `against` | `neutral`) per role from frontmatter + `--stance role=val`."""
+    out = {r: (m.get("stance") or "neutral").strip().lower() for r, m in roles.items()}
+    for item in specs or []:
+        for tok in item.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "=" not in tok:
+                raise ValueError(f"--stance expects role=for|against|neutral, got {tok!r}")
+            r, s = (x.strip().lower() for x in tok.split("=", 1))
+            if s not in ("for", "against", "neutral"):
+                raise ValueError(f"--stance for {r!r} must be for, against, or neutral (got {s!r})")
+            out[r] = s
+    return out
+
+
+# Only the self-introduction is removed ("As Claude, …", "I am Copilot."), never the rest of its line: the same line
+# often carries the evidence (`As Claude, I think app.py:1 is broken`), and a blind cross-exam that drops a citation is
+# worse than one that leaks a vendor name.
+_VENDOR_SELF_RE = re.compile(
+    r"(?im)^([ \t]*)(?:as (?:an? )?|i am (?:an? )?)(?:claude|copilot|cursor|codex|gemini|antigravity)"
+    r"(?:[ \t]+(?:code|cli|agent|model))?\b[ \t]*[,:.;]?[ \t]*"
+)
+
+
+def strip_vendor_markers(text: str) -> str:
+    return _VENDOR_SELF_RE.sub(r"\1", text)
+
+
+def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str, case: str,
+                  stance: str = "") -> str:
     # The other roles' questions and (by default) the leader's hypothesis are withheld: this pass must be independent,
     # or the cross-examination that follows is four voices ratifying one guess.
+    eff_stance = (stance or role.get("stance") or "neutral").lower()
+    stance_note = ""
+    if eff_stance == "against":
+        stance_note = ("Assigned stance: AGAINST (anti-sycophancy guard) — actively stress-test assumptions, "
+                       "hunt for failure modes or simpler alternatives, and do not ratify unverified claims.\n\n")
+    elif eff_stance == "for":
+        stance_note = ("Assigned stance: FOR — build the strongest evidence-backed case for the proposal while "
+                       "acknowledging concrete constraints.\n\n")
     hyp = (f"Leader's hypothesis (may be wrong — test it, do not assume it): {hypothesis}\n\n") if hypothesis else ""
-    return (f"{role['prompt']}\n\nPanel `{name}` — you are `{role['name']}`. Problem from the user:\n\n{problem}\n\n"
+    return (f"{role['prompt']}\n\nPanel `{name}` — you are `{role['name']}`.\n{stance_note}Problem from the user:\n\n{problem}\n\n"
             f"{case}\n\n{hyp}"
             f"Your question: {q['question']}\nWhy it matters: {q.get('why', '')}\n\n"
             "Other roles are answering other questions in parallel; you will see their answers in the next round. "
@@ -306,8 +345,19 @@ def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str,
 
 
 def cross_prompt(name: str, role: dict, others: dict[str, str], directed: list[str], cites: str = "",
-                 rows: list[dict] | None = None) -> str:
-    shown = "\n\n".join(f"### {r}\n{strip_observations(t)[:MAX_SHARE]}" for r, t in others.items())
+                 rows: list[dict] | None = None, *, vendor_blind: bool = True,
+                 stances: dict[str, str] | None = None) -> str:
+    stances = stances or {}
+    blocks = []
+    for idx, (r, t) in enumerate(others.items(), 1):
+        cleaned = strip_observations(t)[:MAX_SHARE]
+        if vendor_blind:
+            cleaned = strip_vendor_markers(cleaned)
+            st_lbl = stances.get(r, "neutral")
+            blocks.append(f"### {r} [Voice {idx} · stance={st_lbl}]\n{cleaned}")
+        else:
+            blocks.append(f"### {r}\n{cleaned}")
+    shown = "\n\n".join(blocks)
     asked = ("\n\nQuestions addressed to you:\n- " + "\n- ".join(directed)) if directed else ""
     cite_block = f"\n\n{cites}\nA citation marked other than `ok` is not evidence — say so when a role leaned on it.\n" if cites else ""
     # the role's own misses with the checker's reason, inside the turn it already gets — the one repair asked for;
@@ -409,6 +459,12 @@ def run(o) -> int:
         return 3
     roles = load_roles()
     leader = roles.get(o.leader_role)
+    try:
+        stances = parse_stances(getattr(o, "stance", None), roles)
+    except ValueError as e:
+        print(f"bridge-panel: {e}", file=sys.stderr)
+        return 2
+    vendor_blind = not getattr(o, "no_vendor_blind", False)
     peers = [p.strip() for p in o.peers.split(",") if p.strip()]
     try:
         chosen, assigned = parse_roles(o.roles or ",".join(DEFAULT_ROLES))
@@ -502,7 +558,8 @@ def run(o) -> int:
         print(f"[panel] {q['role']} ({assigned.get(q['role']) or role.get('peer')}) …", file=sys.stderr)
         before = tree_state(o.dir)
         rc, text = ask_with_fallback(role, o.name,
-                                     worker_prompt(o.name, role, q, o.problem, hypothesis if o.hypothesis else "", case),
+                                     worker_prompt(o.name, role, q, o.problem, hypothesis if o.hypothesis else "",
+                                                   case, stance=stances.get(q["role"], "neutral")),
                                      o, peers, assigned, used, fallbacks)
         delta = tree_delta(before, tree_state(o.dir))
         if delta:
@@ -514,6 +571,7 @@ def run(o) -> int:
     with ThreadPoolExecutor(max_workers=o.parallel) as ex:
         results = list(ex.map(work, plan))
     failed = {r: t for r, rc, t in results if rc not in (0, 5)}
+    stalled = [r for r, rc, t in results if rc == 143 or (rc not in (0, 5) and "killed after" in (t or ""))]
     # an optional observation block after the marker does not turn a pass into an answer
     passed = {r: why for r, rc, t in results if rc == 0 and (why := pass_reason(strip_observations(t))) is not None}
     for r in passed:                   # a pass declines the question: not evidence, not `answered`
@@ -526,6 +584,9 @@ def run(o) -> int:
         print(f"[panel] {r} FAILED — excluded from the shared record: {failed[r][:160]}", file=sys.stderr)
     # status.json first: findings.json without the status beside it would let synth re-run in the wrong dir and roots
     (out / "status.json").write_text(json.dumps({"answered": used, "fallbacks": fallbacks, "failed": failed,
+                                                 "stalled": stalled,
+                                                 "stances": {r: stances.get(r, "neutral") for r in ran},
+                                                 "vendor_blind": vendor_blind,
                                                  "asked_back": list(needs_input), "passed": passed,
                                                  "requested": requested,
                                                  "degraded": bool(fallbacks or failed or needs_input or passed),
@@ -576,7 +637,8 @@ def run(o) -> int:
             before = tree_state(o.dir)
             peer = used.get(r, role["peer"])
             rc, text = ask(peer, role_conv(o.name, role, peer),
-                           cross_prompt(o.name, role, others, asked.get(r, []), cite_md, first), o,
+                           cross_prompt(o.name, role, others, asked.get(r, []), cite_md, first,
+                                        vendor_blind=vendor_blind, stances=stances), o,
                            (role.get("model") if peer == role["peer"] else None) or None, role.get("mode") or "ask",
                            role_timeout(role))
             if rc not in (0, 5):
@@ -963,6 +1025,10 @@ def main() -> int:
     r.add_argument("--allow-single", action="store_true",
                    help="synthesise even when only one role answered (default: abort with exit 4 below two roles — "
                         "one voice is not a panel)")
+    r.add_argument("--stance", action="append", default=[],
+                   help="override role stance (`role=for|against|neutral`, repeatable; defaults from roles/*.md)")
+    r.add_argument("--no-vendor-blind", action="store_true",
+                   help="disable vendor-blind voice headers in cross-examination")
     sub.add_parser("roles")
     g = sub.add_parser("gc", help="delete panel output, conversation threads and run logs older than N days")
     g.add_argument("--days", type=int, default=14)
@@ -995,8 +1061,9 @@ def main() -> int:
         for n, m in load_roles().items():
             fb = f" (fallback: {m['fallback_peer']})" if m.get("fallback_peer") else ""
             t = f"t={m['timeout']}s" if m.get("timeout") else "-"
-            print(f"{n:18} {m.get('peer', '?') + fb:24} {m.get('mode', 'ask'):6} {t:7} {m.get('model', '') or '-':24} "
-                  f"{m.get('summary', '')}")
+            st = m.get("stance", "neutral")
+            print(f"{n:18} {m.get('peer', '?') + fb:24} {m.get('mode', 'ask'):6} {st:8} {t:7} "
+                  f"{m.get('model', '') or '-':22} {m.get('summary', '')}")
         return 0
     if o.cmd == "gc":
         return gc(o)

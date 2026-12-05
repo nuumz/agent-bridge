@@ -90,9 +90,9 @@ projects that grew in this space install in two or three commands (a plugin mark
 
 ## Weaknesses we admit
 
-- No interactive attach to a running peer: you can answer its card on the board, and `bridge-watch` shows the stream,
-  but you cannot take over its terminal.
-- No process sandbox: the rails are each CLI's own permission mechanism, with the gaps listed in
+- No interactive attach to a running peer: you can answer its card on the board (`bridge-board needs-you` prints ready-to-run "Take the wheel" commands), and `bridge-watch` shows the stream,
+  but you cannot take over its live pty directly.
+- No process sandbox of our own: the rails are each CLI's own permission mechanism plus `bridgelib/policy.py` per-repo egress rules, with the gaps listed in
   [SECURITY.md](../SECURITY.md).
-- No file-level lease between concurrent peers yet; no budget ceiling per run yet (both on the roadmap).
+- Advisory path leases (`board_lease`), per-role budget pre-flight (`bridge-plan route`), crash-safe Actor FIFO inboxes (`board_inbox`), `sha256` file manifests (`board_artifact`), and Dual-Ledger context compaction (adapted from [OpenBot (`openbot.run` / `nightly-labs/openbot`)](https://github.com/nightly-labs/openbot), distinct from CopilotKit's `open.bot`) landed 2026-12-04.
 - The peer list follows vendor churn; an adapter breaks when a CLI renames a flag, and we find out from the run log.

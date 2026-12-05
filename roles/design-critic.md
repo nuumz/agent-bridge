@@ -1,6 +1,11 @@
 ---
 name: design-critic
 peer: copilot
+stance: against
+tier: deep
+max_budget_usd: 0.60
+allowed_modes: ask,plan
+outputs: findings
 summary: attacks the proposed fix or design from another model family — what breaks under failure, load, concurrency, or a second caller — and offers the smallest alternative
 fallback_peer: claude
 ---

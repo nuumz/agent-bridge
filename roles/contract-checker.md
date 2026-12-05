@@ -1,6 +1,11 @@
 ---
 name: contract-checker
 peer: copilot
+stance: neutral
+tier: deep
+max_budget_usd: 0.60
+allowed_modes: ask,plan
+outputs: table
 summary: compares what the spec or contract says against what the code actually does, claim by claim (SUPPORTED / CONTRADICTED / NOT-FOUND)
 fallback_peer: claude
 ---

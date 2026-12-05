@@ -442,6 +442,10 @@ class LiveCap(Board):
         self.assertNotIn("paused at the turn cap", err)
         self.wait_for(lambda: len(self.answers(tid)) == 2, "turn 2 after the extension")
         self.assertEqual(boardlib.user_cards(self.conn), [])                    # the card closed with the grant
+        closes = [r for r in self.rows(tid) if r["kind"] == "done" and r["author"] == me]
+        self.assertTrue(closes)
+        self.assertTrue(all(r["addressee"] == live.USER_AUTHOR for r in closes),   # never a broadcast that wakes
+                        closes)                                                      # every other peer in the room
         self.assertFalse(any("[[EXTEND turns=1]]" in a for a in self.answers(tid)))   # a ruling is never fed
         self.assertIn("[[EXTEND]]", self.answers(tid)[1])                       # a note saying it is just a note
         self.assertIn("second", self.answers(tid)[1])

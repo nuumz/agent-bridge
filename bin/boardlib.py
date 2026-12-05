@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import sqlite3
 import subprocess
 import sys
@@ -86,6 +87,46 @@ CREATE TABLE IF NOT EXISTS leases  (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, 
                                     exclusive INTEGER NOT NULL DEFAULT 1, reason TEXT NOT NULL DEFAULT '',
                                     created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS leases_repo_exp ON leases(repo, expires_at);
+CREATE TABLE IF NOT EXISTS inbox_queue (
+                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    topic_id INTEGER NOT NULL,
+                                    recipient TEXT NOT NULL,
+                                    sender TEXT NOT NULL,
+                                    msg_seq INTEGER,
+                                    delivery TEXT NOT NULL DEFAULT 'queue' CHECK(delivery IN ('queue','steer')),
+                                    status TEXT NOT NULL DEFAULT 'queued'
+                                        CHECK(status IN ('queued','running','paused','cancelled','done','escalated')),
+                                    hop_count INTEGER NOT NULL DEFAULT 0,
+                                    max_hops INTEGER NOT NULL DEFAULT 4,
+                                    body TEXT NOT NULL DEFAULT '',
+                                    created_at INTEGER NOT NULL,
+                                    updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS inbox_recip_status ON inbox_queue(recipient, status, id);
+CREATE TABLE IF NOT EXISTS actor_state (
+                                    actor TEXT PRIMARY KEY,
+                                    paused INTEGER NOT NULL DEFAULT 0,
+                                    active_inbox_id INTEGER,
+                                    updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS artifacts (
+                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    topic_id INTEGER NOT NULL,
+                                    slug TEXT NOT NULL,
+                                    version INTEGER NOT NULL,
+                                    kind TEXT NOT NULL DEFAULT 'report',
+                                    path TEXT NOT NULL,
+                                    sha256 TEXT NOT NULL,
+                                    bytes INTEGER NOT NULL,
+                                    summary TEXT NOT NULL DEFAULT '',
+                                    created_by TEXT NOT NULL,
+                                    created_at INTEGER NOT NULL,
+                                    UNIQUE(topic_id, slug, version));
+CREATE TABLE IF NOT EXISTS events  (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    topic_id INTEGER NOT NULL DEFAULT 0,
+                                    event_type TEXT NOT NULL,
+                                    ref_seq INTEGER,
+                                    actor TEXT NOT NULL DEFAULT '',
+                                    payload TEXT NOT NULL DEFAULT '{}',
+                                    created_at INTEGER NOT NULL);
 """
 # `checklist` and `wakes` are the plan state of `bridge-plan` (docs/ORCHESTRATOR.md §3): one goal is topic
 # plan:<name>; row 1 is the goal and carries `meta`; a `wakes` row exists only for a wake whose batch was applied.
@@ -343,6 +384,9 @@ def post(conn: sqlite3.Connection, tid: int, author: str, body: str, kind: str =
             # a turn from a leader is user-sanctioned (the leader was appointed by the user or the primary), so the
             # task is origin=user and dispatch starts it without --include-peer-tasks
             _task_insert(conn, tid, body_title(body), body, author, False, to, turn_mode, turn_dir, 0, seq)
+        _record_event_in_tx(conn, tid, f"message.{kind}", author, ref_seq=seq,
+                            payload={"to": to or "*", "reply_to": reply_to})
+    touch_wakeup()
     return seq
 
 
@@ -1458,10 +1502,12 @@ def gc(conn: sqlite3.Connection, days: int) -> int:
     with tx(conn):
         ids = [r["id"] for r in conn.execute("SELECT id FROM topics WHERE closed_at IS NOT NULL AND closed_at<?", (cutoff,))]
         for tid in ids:
-            for table in ("messages", "cursors", "tasks", "members", "checklist", "wakes"):
+            for table in ("messages", "cursors", "tasks", "members", "checklist", "wakes",
+                          "artifacts", "inbox_queue", "events"):
                 conn.execute(f"DELETE FROM {table} WHERE topic_id=?", (tid,))
             conn.execute("DELETE FROM topics WHERE id=?", (tid,))
         conn.execute("DELETE FROM agents WHERE last_seen<?", (cutoff,))
+        conn.execute("DELETE FROM events WHERE created_at<?", (cutoff,))
     return len(ids)
 
 
@@ -1483,3 +1529,634 @@ def close_idle(conn: sqlite3.Connection, days: int) -> int:
             "AND NOT EXISTS (SELECT 1 FROM members b JOIN workers w ON w.identity=b.agent WHERE b.topic_id=topics.id "
             "AND b.left_at IS NULL)",
             (now(), cutoff)).rowcount
+
+
+# ----------------------------------------------------------------------------- reactive wakeup & typed event log
+ARTIFACT_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+DEFAULT_MAX_HOPS = 4
+
+
+def _wakeup_path() -> Path:
+    return BOARD_DIR / "board.wakeup"
+
+
+def _artifacts_dir() -> Path:
+    return BOARD_DIR.parent / "artifacts"
+
+
+def _inside_artifacts(p: Path) -> bool:
+    """`p` (already resolved) lies under the managed artifacts dir — the containment test of artifact_put."""
+    return p.is_relative_to(_artifacts_dir().resolve())
+
+
+def touch_wakeup() -> None:
+    """Signal local `kqueue` / file-event waiters in <1ms without polling loops."""
+    try:
+        wp = _wakeup_path()
+        wp.parent.mkdir(parents=True, exist_ok=True)
+        with open(wp, "wb") as f:
+            f.write(f"{time.monotonic_ns()}-{os.getpid()}-{os.urandom(4).hex()}\n".encode("ascii"))
+    except OSError:
+        pass
+
+
+def wait_for_wakeup(timeout_s: float) -> bool:
+    """Wait up to `timeout_s` seconds for `touch_wakeup()` via BSD/macOS `kqueue` (with clean sleep fallback).
+    Returns True if woken by a file write/attrib event, False on timeout."""
+    wait_s = max(0.005, float(timeout_s))
+    wp = _wakeup_path()
+    try:
+        wp.parent.mkdir(parents=True, exist_ok=True)
+        if not wp.exists():
+            wp.touch()
+    except OSError:
+        time.sleep(min(0.1, wait_s))
+        return False
+
+    if hasattr(select, "kqueue"):
+        fd = -1
+        kq = None
+        try:
+            fd = os.open(str(wp), os.O_RDONLY)
+            kq = select.kqueue()
+            ev = select.kevent(
+                fd,
+                filter=select.KQ_FILTER_VNODE,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
+                fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_DELETE,
+            )
+            fired = kq.control([ev], 1, wait_s)
+            return bool(fired)
+        except OSError:
+            time.sleep(min(0.1, wait_s))
+            return False
+        finally:
+            if kq is not None:
+                with contextlib.suppress(OSError):
+                    kq.close()
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    # Non-BSD (Linux) fallback: poll wakeup token + mtime at 25ms intervals
+    t0 = time.monotonic()
+    try:
+        initial = (wp.stat().st_mtime_ns, wp.read_bytes())
+    except OSError:
+        initial = (0, b"")
+    while time.monotonic() - t0 < wait_s:
+        time.sleep(min(0.025, max(0.005, wait_s - (time.monotonic() - t0))))
+        try:
+            if (wp.stat().st_mtime_ns, wp.read_bytes()) != initial:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _record_event_in_tx(conn: sqlite3.Connection, tid: int, event_type: str, actor: str, *,
+                        ref_seq: int | None = None, payload: dict | None = None) -> int:
+    cur = conn.execute(
+        "INSERT INTO events(topic_id, event_type, ref_seq, actor, payload, created_at) VALUES(?,?,?,?,?,?)",
+        (tid, event_type, ref_seq, actor, json.dumps(payload or {}, ensure_ascii=False), now()),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def emit_event(conn: sqlite3.Connection, tid: int, event_type: str, actor: str, *,
+               ref_seq: int | None = None, payload: dict | None = None) -> int:
+    with tx(conn):
+        eid = _record_event_in_tx(conn, tid, event_type, actor, ref_seq=ref_seq, payload=payload)
+    touch_wakeup()
+    return eid
+
+
+def events_after(conn: sqlite3.Connection, after_id: int = 0, *, tid: int | None = None,
+                 limit: int = 100) -> list[dict]:
+    if tid is not None:
+        rows = conn.execute(
+            "SELECT * FROM events WHERE id>? AND topic_id=? ORDER BY id ASC LIMIT ?",
+            (after_id, tid, max(1, min(limit, 500))),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM events WHERE id>? ORDER BY id ASC LIMIT ?",
+            (after_id, max(1, min(limit, 500))),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d.get("payload") or "{}")
+        except json.JSONDecodeError:
+            d["payload"] = {}
+        out.append(d)
+    return out
+
+
+# ----------------------------------------------------------------------------- checksum file transfer manifests (artifacts)
+def artifact_digest(text: str, max_lines: int = 15, max_chars: int = 1200) -> str:
+    """Compact 15-line digest so peers read an overview without dumping multi-thousand-line outputs into board chat."""
+    lines = [ln.rstrip() for ln in (text or "").splitlines() if ln.strip()]
+    clipped = "\n".join(lines[:max_lines])
+    if len(clipped) > max_chars:
+        clipped = clipped[:max_chars].rstrip() + "…"
+    if len(lines) > max_lines:
+        clipped += f"\n… (+{len(lines) - max_lines} more lines in full artifact)"
+    return clipped
+
+
+def artifact_put(conn: sqlite3.Connection, tid: int, slug: str, author: str, *,
+                 content: str | None = None, file_path: str | Path | None = None,
+                 kind: str = "report", summary: str = "", peer: bool = False, external: bool = False) -> dict:
+    """Store or register a versioned file transfer manifest with `sha256` checksum and 15-line digest.
+
+    Security boundary: a bridged peer (`peer=True`) may NEVER pass `file_path` (prevents arbitrary host file
+    read/overwrite via `board_artifact`); peer artifacts are always stored under the managed `_artifacts_dir()`.
+    Anyone else's `file_path` must resolve (symlinks followed) under `_artifacts_dir()` too, unless the caller is the
+    user's own command (`external=True`: `ask-agent --out FILE`, `bridge-board artifact put --file` from a top-level
+    shell) — the MCP tool never sets it, so text on the board cannot steer even the user's session into writing or
+    registering ~/.zshrc or ~/.ssh.
+    All disk I/O runs outside `BEGIN IMMEDIATE` so slow/large files never hold the SQLite write lock.
+    """
+    clean_slug = (slug or "").strip().lower()
+    if not ARTIFACT_SLUG_RE.fullmatch(clean_slug):
+        raise BoardError(f"artifact slug must match {ARTIFACT_SLUG_RE.pattern} (got {slug!r})")
+    if peer and file_path is not None:
+        raise BoardError("a bridged peer may not pass file_path to board_artifact; pass `content` instead")
+    if file_path is not None and not external:
+        if not _inside_artifacts(Path(file_path).expanduser().resolve()):
+            raise BoardError(f"artifact file_path must be under {_artifacts_dir()}; pass `content` instead")
+    t_row = conn.execute("SELECT name FROM topics WHERE id=?", (tid,)).fetchone()
+    if t_row is None:
+        raise BoardError(f"unknown topic id {tid}")
+    topic_safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", t_row["name"])
+
+    # Perform file preparation / hashing BEFORE acquiring the SQLite write transaction
+    managed_dir: Path | None = None
+    tmp_file: Path | None = None
+    if file_path is not None:
+        target = Path(file_path).expanduser().resolve()
+        if content is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        elif not target.is_file():
+            raise BoardError(f"artifact file does not exist: {target}")
+        raw_bytes = target.read_bytes()
+        text_for_digest = content if content is not None else raw_bytes.decode("utf-8", errors="replace")
+    else:
+        if content is None:
+            raise BoardError("artifact_put requires either `content` or `file_path`")
+        managed_dir = (_artifacts_dir() / topic_safe).resolve()
+        managed_dir.mkdir(parents=True, exist_ok=True)
+        raw_bytes = content.encode("utf-8")
+        tmp_file = managed_dir / f".{clean_slug}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
+        tmp_file.write_bytes(raw_bytes)
+        target = tmp_file
+        text_for_digest = content
+
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    size = len(raw_bytes)
+    dig = (summary or "").strip() or artifact_digest(text_for_digest)
+    ts = now()
+
+    try:
+        with tx(conn):
+            ver = int(conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM artifacts WHERE topic_id=? AND slug=?",
+                (tid, clean_slug),
+            ).fetchone()[0])
+            if managed_dir is not None and tmp_file is not None:
+                target = (managed_dir / f"{clean_slug}.v{ver}.md").resolve()
+                os.replace(tmp_file, target)
+                tmp_file = None
+            cur = conn.execute(
+                "INSERT INTO artifacts(topic_id, slug, version, kind, path, sha256, bytes, summary, created_by, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (tid, clean_slug, ver, kind or "report", str(target), sha, size, dig, author, ts),
+            )
+            aid = int(cur.lastrowid or 0)
+            handle = f"artifact:{clean_slug}@v{ver}#{sha[:8]}"
+            _record_event_in_tx(conn, tid, "artifact_ready", author,
+                                payload={"id": aid, "slug": clean_slug, "version": ver, "sha256": sha, "handle": handle})
+    finally:
+        if tmp_file is not None:
+            with contextlib.suppress(OSError):
+                tmp_file.unlink()
+    touch_wakeup()
+    return {
+        "id": aid,
+        "topic": t_row["name"],
+        "slug": clean_slug,
+        "version": ver,
+        "kind": kind or "report",
+        "handle": handle,
+        "path": str(target),
+        "sha256": sha,
+        "bytes": size,
+        "summary": dig,
+        "created_by": author,
+        "created_at": ts,
+        "stale": False,
+    }
+
+
+def _hydrate_artifact(row: sqlite3.Row, *, include_content: bool = False) -> dict:
+    d = dict(row)
+    p = Path(d["path"])
+    exists = p.is_file()
+    disk_sha = ""
+    if exists:
+        try:
+            disk_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            exists = False
+    stale = (not exists) or (disk_sha != d["sha256"])
+    d["handle"] = f"artifact:{d['slug']}@v{d['version']}#{d['sha256'][:8]}"
+    d["exists"] = exists
+    d["disk_sha256"] = disk_sha or None
+    d["stale"] = stale
+    if stale:
+        d["warning"] = ("[STALE: artifact file missing on disk]" if not exists
+                        else f"[STALE: disk sha256 {disk_sha[:12]} != manifest {d['sha256'][:12]}]")
+    if include_content and exists and not stale:   # content only of the bytes the manifest vouches for: a file
+        try:                                         # swapped (or re-linked) after registration is never read out
+            d["content"] = p.read_text(encoding="utf-8", errors="replace")[:200_000]
+        except OSError:
+            d["content"] = None
+    return d
+
+
+def artifact_get(conn: sqlite3.Connection, tid: int, slug: str, *, version: int | None = None,
+                 include_content: bool = False) -> dict:
+    clean_slug = (slug or "").strip().lower()
+    if version is not None:
+        row = conn.execute(
+            "SELECT * FROM artifacts WHERE topic_id=? AND slug=? AND version=?",
+            (tid, clean_slug, int(version)),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM artifacts WHERE topic_id=? AND slug=? ORDER BY version DESC LIMIT 1",
+            (tid, clean_slug),
+        ).fetchone()
+    if row is None:
+        raise BoardError(f"no artifact {clean_slug!r}" + (f" v{version}" if version else "") + " on this topic")
+    return _hydrate_artifact(row, include_content=include_content)
+
+
+def artifact_list(conn: sqlite3.Connection, tid: int, *, all_versions: bool = False) -> list[dict]:
+    if all_versions:
+        rows = conn.execute(
+            "SELECT * FROM artifacts WHERE topic_id=? ORDER BY slug ASC, version DESC", (tid,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT a.* FROM artifacts a JOIN (SELECT slug, MAX(version) AS mv FROM artifacts WHERE topic_id=? "
+            "GROUP BY slug) b ON a.slug=b.slug AND a.version=b.mv WHERE a.topic_id=? ORDER BY a.slug ASC",
+            (tid, tid),
+        ).fetchall()
+    return [_hydrate_artifact(r, include_content=False) for r in rows]
+
+
+# ----------------------------------------------------------------------------- crash-safe actor FIFO inbox (queue vs steer)
+def _server_hop_count(conn: sqlite3.Connection, tid: int, sender: str, msg_seq: int | None, cap: int) -> int:
+    """Compute server-enforced autonomous hop depth so a bridged peer cannot bypass `max_hops` by passing `hop_count=0`."""
+    if sender.startswith("user:"):
+        return 0
+    hops = 0
+    # 1. If `sender` is currently running an inbox turn, inherit its hop_count + 1
+    active = conn.execute(
+        "SELECT hop_count FROM inbox_queue WHERE recipient=? AND status='running' ORDER BY id DESC LIMIT 1",
+        (sender,),
+    ).fetchone()
+    if active is not None:
+        hops = max(hops, int(active["hop_count"]) + 1)
+
+    # 2. Walk `reply_to` chain on `messages` if `msg_seq` is linked
+    if msg_seq is not None:
+        chain = 0
+        cur_seq: int | None = int(msg_seq)
+        for _ in range(cap + 3):
+            if cur_seq is None:
+                break
+            m = conn.execute(
+                "SELECT author, reply_to FROM messages WHERE topic_id=? AND seq=?", (tid, cur_seq)
+            ).fetchone()
+            if m is None or str(m["author"]).startswith("user:"):
+                break
+            chain += 1
+            cur_seq = m["reply_to"]
+        hops = max(hops, chain)
+
+    # 3. Count consecutive autonomous inbox handoffs on `tid` since the last user-originated message/inbox item
+    last_user_at = int(conn.execute(
+        "SELECT COALESCE(MAX(created_at), 0) FROM messages WHERE topic_id=? AND author LIKE 'user:%'",
+        (tid,),
+    ).fetchone()[0])
+    recent_auto = int(conn.execute(
+        "SELECT COUNT(*) FROM inbox_queue WHERE topic_id=? AND sender NOT LIKE 'user:%' AND created_at>=?",
+        (tid, last_user_at),
+    ).fetchone()[0])
+    return max(hops, recent_auto + 1)
+
+
+def inbox_enqueue(conn: sqlite3.Connection, tid: int, recipient: str, sender: str, body: str, *,
+                  msg_seq: int | None = None, delivery: str = "queue",
+                  hop_count: int = 0, max_hops: int = DEFAULT_MAX_HOPS) -> dict:
+    """Enqueue a message into `recipient`'s crash-safe FIFO inbox (`queue` vs `steer`) with server-computed hop guard."""
+    recip = identity(recipient, "recipient")
+    if delivery not in ("queue", "steer"):
+        raise BoardError(f"delivery must be 'queue' or 'steer' (got {delivery!r})")
+    # the caller may lower the loop guard, never raise it: a peer passing max_hops=10**6 would switch it off
+    cap = max(1, min(int(max_hops), DEFAULT_MAX_HOPS))
+    server_hops = _server_hop_count(conn, tid, sender, msg_seq, cap)
+    hops = 0 if sender.startswith("user:") else max(0, int(hop_count), server_hops)
+    ts = now()
+
+    # OpenBot multi-bot @mention loop guard: escalate to Needs You if autonomous hops exceed max_hops
+    if hops > cap and not sender.startswith("user:"):
+        card_body = card(
+            "decision",
+            [(
+                f"Handoff hop limit ({cap}) reached: {sender} -> {recip}",
+                "[[ALLOW]] continue | [[STOP]] halt chain",
+                "inspect topic before allowing more autonomous hops",
+                "chain stays paused in Needs You",
+            )],
+        )
+        card_seq = post(conn, tid, sender if not sender.startswith("user:") else "board", card_body,
+                        "request", to=user_identity())
+        with tx(conn):
+            cur = conn.execute(
+                "INSERT INTO inbox_queue(topic_id, recipient, sender, msg_seq, delivery, status, hop_count, max_hops, "
+                "body, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, recip, sender, msg_seq, delivery, "escalated", hops, cap, body, ts, ts),
+            )
+            iid = int(cur.lastrowid or 0)
+            _record_event_in_tx(conn, tid, "hop_limit_escalated", sender, ref_seq=card_seq,
+                                payload={"inbox_id": iid, "recipient": recip, "hop_count": hops, "max_hops": cap})
+        touch_wakeup()
+        return {
+            "id": iid, "recipient": recip, "sender": sender, "delivery": delivery,
+            "status": "escalated", "hop_count": hops, "max_hops": cap, "card_seq": card_seq,
+        }
+
+    with tx(conn):
+        st = conn.execute("SELECT paused FROM actor_state WHERE actor=?", (recip,)).fetchone()
+        init_status = "paused" if (st and st["paused"] and delivery != "steer") else "queued"
+        cur = conn.execute(
+            "INSERT INTO inbox_queue(topic_id, recipient, sender, msg_seq, delivery, status, hop_count, max_hops, "
+            "body, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (tid, recip, sender, msg_seq, delivery, init_status, hops, cap, body, ts, ts),
+        )
+        iid = int(cur.lastrowid or 0)
+        _record_event_in_tx(conn, tid, f"inbox_{delivery}", sender, ref_seq=msg_seq,
+                            payload={"inbox_id": iid, "recipient": recip, "status": init_status, "hop_count": hops})
+    touch_wakeup()
+    return {
+        "id": iid, "recipient": recip, "sender": sender, "delivery": delivery,
+        "status": init_status, "hop_count": hops, "max_hops": cap,
+    }
+
+
+def inbox_claim_next(conn: sqlite3.Connection, actor: str) -> dict | None:
+    """Atomically claim the next item for `actor` under a strict single-turn execution lock.
+    `steer` items preempt `queue` items; returns None if actor is paused or already has a `running` turn."""
+    act = identity(actor, "actor")
+    with tx(conn):
+        st = conn.execute("SELECT paused, active_inbox_id FROM actor_state WHERE actor=?", (act,)).fetchone()
+        if st and st["paused"]:
+            # Allow urgent `steer` items even when queue is paused? No — paused means human paused the actor.
+            return None
+        busy = conn.execute(
+            "SELECT id FROM inbox_queue WHERE recipient=? AND status='running' LIMIT 1", (act,)
+        ).fetchone()
+        if busy is not None:
+            return None
+        nxt = conn.execute(
+            "SELECT * FROM inbox_queue WHERE recipient=? AND status='queued' "
+            "ORDER BY CASE WHEN delivery='steer' THEN 0 ELSE 1 END, id ASC LIMIT 1",
+            (act,),
+        ).fetchone()
+        if nxt is None:
+            return None
+        ts = now()
+        conn.execute("UPDATE inbox_queue SET status='running', updated_at=? WHERE id=?", (ts, nxt["id"]))
+        conn.execute(
+            "INSERT INTO actor_state(actor, paused, active_inbox_id, updated_at) VALUES(?, 0, ?, ?) "
+            "ON CONFLICT(actor) DO UPDATE SET active_inbox_id=excluded.active_inbox_id, updated_at=excluded.updated_at",
+            (act, nxt["id"], ts),
+        )
+        d = dict(nxt)
+        d["status"] = "running"
+        d["updated_at"] = ts
+    touch_wakeup()
+    return d
+
+
+def inbox_complete(conn: sqlite3.Connection, actor: str, item_id: int, status: str = "done") -> dict:
+    if status not in ("done", "cancelled"):
+        raise BoardError(f"inbox_complete status must be 'done' or 'cancelled' (got {status!r})")
+    act = identity(actor, "actor")
+    ts = now()
+    with tx(conn):
+        row = conn.execute("SELECT * FROM inbox_queue WHERE id=? AND recipient=?", (int(item_id), act)).fetchone()
+        if row is None:
+            raise BoardError(f"inbox item #{item_id} not found for {act}")
+        conn.execute("UPDATE inbox_queue SET status=?, updated_at=? WHERE id=?", (status, ts, int(item_id)))
+        conn.execute(
+            "UPDATE actor_state SET active_inbox_id=NULL, updated_at=? WHERE actor=? AND active_inbox_id=?",
+            (ts, act, int(item_id)),
+        )
+    touch_wakeup()
+    return {"id": int(item_id), "recipient": act, "status": status}
+
+
+def inbox_control(conn: sqlite3.Connection, action: str, *, actor: str = "", item_id: int | None = None) -> dict:
+    """Manage crash-safe actor queues: `pause`, `resume`, `cancel`, `recover`, or `list`."""
+    ts = now()
+    if action == "list":
+        if actor:
+            act = identity(actor, "actor")
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM inbox_queue WHERE recipient=? ORDER BY id ASC", (act,)
+            )]
+            st = conn.execute("SELECT * FROM actor_state WHERE actor=?", (act,)).fetchone()
+            return {"actor": act, "state": dict(st) if st else {"actor": act, "paused": 0, "active_inbox_id": None},
+                    "items": rows}
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM inbox_queue WHERE status IN ('queued','running','paused','escalated') ORDER BY id ASC"
+        )]
+        states = [dict(r) for r in conn.execute("SELECT * FROM actor_state ORDER BY actor ASC")]
+        return {"states": states, "items": rows}
+
+    if action == "recover":
+        # Reboot / crash recovery: requeue `running` items whose recipient is neither a live worker nor an active live peer
+        live_ids = {r["identity"] for r in live_workers(conn)} | {p["identity"] for p in peers_list(conn)}
+        requeued: list[int] = []
+        with tx(conn):
+            for r in conn.execute("SELECT id, recipient FROM inbox_queue WHERE status='running'").fetchall():
+                if r["recipient"] not in live_ids:
+                    conn.execute("UPDATE inbox_queue SET status='queued', updated_at=? WHERE id=?", (ts, r["id"]))
+                    conn.execute("UPDATE actor_state SET active_inbox_id=NULL, updated_at=? WHERE actor=?",
+                                 (ts, r["recipient"]))
+                    requeued.append(int(r["id"]))
+        if requeued:
+            touch_wakeup()
+        return {"requeued": requeued, "count": len(requeued)}
+
+    if not actor:
+        raise BoardError(f"inbox {action} requires `actor`")
+    act = identity(actor, "actor")
+
+    if action == "pause":
+        with tx(conn):
+            conn.execute(
+                "INSERT INTO actor_state(actor, paused, active_inbox_id, updated_at) VALUES(?, 1, NULL, ?) "
+                "ON CONFLICT(actor) DO UPDATE SET paused=1, updated_at=excluded.updated_at",
+                (act, ts),
+            )
+            n = conn.execute(
+                "UPDATE inbox_queue SET status='paused', updated_at=? WHERE recipient=? AND status='queued'",
+                (ts, act),
+            ).rowcount
+        touch_wakeup()
+        return {"actor": act, "paused": True, "paused_items": n}
+
+    if action == "resume":
+        with tx(conn):
+            conn.execute(
+                "INSERT INTO actor_state(actor, paused, active_inbox_id, updated_at) VALUES(?, 0, NULL, ?) "
+                "ON CONFLICT(actor) DO UPDATE SET paused=0, updated_at=excluded.updated_at",
+                (act, ts),
+            )
+            n = conn.execute(
+                "UPDATE inbox_queue SET status='queued', updated_at=? WHERE recipient=? AND status='paused'",
+                (ts, act),
+            ).rowcount
+            # Escalated items only resume once a `user:*` `[[ALLOW]]` decision was posted on their topic!
+            esc_rows = conn.execute(
+                "SELECT id, topic_id, created_at FROM inbox_queue WHERE recipient=? AND status='escalated'",
+                (act,),
+            ).fetchall()
+            esc_resumed = 0
+            for er in esc_rows:
+                allowed = conn.execute(
+                    "SELECT 1 FROM messages WHERE topic_id=? AND author LIKE 'user:%' AND kind IN ('decision','answer') "
+                    "AND created_at>=? AND body LIKE '%[[ALLOW]]%' AND body NOT LIKE '%[[STOP]]%' LIMIT 1",
+                    (er["topic_id"], er["created_at"]),
+                ).fetchone()
+                if allowed is not None:
+                    conn.execute("UPDATE inbox_queue SET status='queued', hop_count=0, updated_at=? WHERE id=?",
+                                 (ts, er["id"]))
+                    esc_resumed += 1
+        touch_wakeup()
+        return {"actor": act, "paused": False, "resumed_items": n + esc_resumed, "escalated_resumed": esc_resumed}
+
+    if action == "cancel":
+        with tx(conn):
+            if item_id is not None:
+                n = conn.execute(
+                    "UPDATE inbox_queue SET status='cancelled', updated_at=? "
+                    "WHERE id=? AND recipient=? AND status IN ('queued','paused','escalated')",
+                    (ts, int(item_id), act),
+                ).rowcount
+            else:
+                n = conn.execute(
+                    "UPDATE inbox_queue SET status='cancelled', updated_at=? "
+                    "WHERE recipient=? AND status IN ('queued','paused','escalated')",
+                    (ts, act),
+                ).rowcount
+        touch_wakeup()
+        return {"actor": act, "cancelled": n}
+
+    raise BoardError(f"unknown inbox action: {action!r}")
+
+
+# ----------------------------------------------------------------------------- unified 'Needs You' & 'Take the wheel'
+def _take_the_wheel_cmd(topic_name: str, seq: int | None, author: str, body: str) -> str:
+    """Build a ready-to-run human command ('Take the wheel') for an open card, blocked run, or paused actor."""
+    fam = family(author) or "claude"
+    if topic_name.startswith("live:"):
+        room = topic_name.split(":", 1)[1]
+        if "[[ALLOW]]" in body:
+            return f'bridge-live send {room} "[[ALLOW]]" -k decision'
+        if "[[EXTEND]]" in body:
+            return f'bridge-live send {room} "[[EXTEND]]" -k decision'
+        return f'bridge-live send {room} "<your decision or answer>" -k decision'
+    if topic_name.startswith("conv:"):
+        conv_name = topic_name.split(":", 1)[1]
+        if seq is not None:
+            return (f'bridge-board post {topic_name} "<answer>" -k answer --reply-to {seq}  '
+                    f'# or take the wheel: ask-agent {fam} --conv {conv_name} "<instruction>"')
+        return f'ask-agent {fam} --conv {conv_name} "<instruction>"'
+    if seq is not None:
+        ck = header(body).get("card", "decision")
+        reply_kind = "decision" if ck == "decision" else "answer"
+        return f'bridge-board post {topic_name} "<your {reply_kind}>" -k {reply_kind} --reply-to {seq}'
+    return f'bridge-board post {topic_name} "<instruction>" -k decision'
+
+
+def needs_you(conn: sqlite3.Connection, *, topic_filter: str | None = None) -> list[dict]:
+    """Unified 'Needs You' queue (`openbot.run` style): aggregates open user cards (`ask_human` / permissions / caps),
+    unresolved `blocked` posts (`missing:`), and `escalated`/`paused` actor inbox items with `take_the_wheel` commands."""
+    items: list[dict] = []
+
+    # 1. Open cards addressed to user:*
+    for c in user_cards(conn):
+        if topic_filter and c["topic"] != topic_filter:
+            continue
+        ck = header(c["body"]).get("card", "request")
+        qs = card_questions(c["body"])
+        summary = " · ".join(qs) if qs else body_title(c["body"])
+        items.append({
+            "category": f"card:{ck}",
+            "topic": c["topic"],
+            "seq": c["seq"],
+            "actor": c["author"],
+            "summary": summary[:240],
+            "take_the_wheel": _take_the_wheel_cmd(c["topic"], c["seq"], c["author"], c["body"]),
+        })
+
+    # 2. Recent unresolved `blocked` messages in open topics (no later message in topic resolved it)
+    blocked_rows = conn.execute(
+        "SELECT t.name AS topic, m.seq, m.author, m.body, m.reply_to FROM messages m "
+        "JOIN topics t ON t.id=m.topic_id "
+        "WHERE t.closed_at IS NULL AND m.kind='blocked' "
+        "AND NOT EXISTS (SELECT 1 FROM messages x WHERE x.topic_id=m.topic_id AND x.seq>m.seq "
+        "AND x.kind IN ('answer','done','decision')) ORDER BY m.id ASC"
+    ).fetchall()
+    for b in blocked_rows:
+        if topic_filter and b["topic"] != topic_filter:
+            continue
+        miss = header(b["body"]).get("missing") or body_title(b["body"])
+        items.append({
+            "category": "blocked",
+            "topic": b["topic"],
+            "seq": b["seq"],
+            "actor": b["author"],
+            "summary": f"missing: {miss}"[:240],
+            "take_the_wheel": _take_the_wheel_cmd(b["topic"], None, b["author"], b["body"]),
+        })
+
+    # 3. Escalated or paused actor inbox items
+    q_rows = conn.execute(
+        "SELECT q.*, t.name AS topic FROM inbox_queue q JOIN topics t ON t.id=q.topic_id "
+        "WHERE q.status IN ('paused','escalated') ORDER BY q.id ASC"
+    ).fetchall()
+    for q in q_rows:
+        if topic_filter and q["topic"] != topic_filter:
+            continue
+        items.append({
+            "category": f"inbox:{q['status']}",
+            "topic": q["topic"],
+            "seq": q["msg_seq"],
+            "inbox_id": q["id"],
+            "actor": q["recipient"],
+            "summary": (f"hop_count={q['hop_count']}/{q['max_hops']}: " if q["status"] == "escalated" else "")
+                       + (q["body"][:200] or "(queued item)"),
+            "take_the_wheel": f"bridge-board inbox resume {q['recipient']}",
+        })
+
+    return items

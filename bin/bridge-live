@@ -16,7 +16,7 @@ Claude by default. `--agent copilot` holds `copilot --acp` and `--agent agy` hol
 Protocol, bridgelib/acp.py) the same way: read-only (-m ask), no --budget (an ACP turn carries tokens, no price), posts
 as `<agent>@live:<peer>`. For `agy`, `session/set_mode("default")` is enforced on start/reload so edits and commands ask
 before running (never `--dangerously-skip-permissions`). What the CLI
-would ask permission for is refused and said in the room; with --ask-user one shell command at a time becomes a
+would ask permission for is refused and said in the room (a read inside the workspace excepted: allowed once); with --ask-user one shell command at a time becomes a
 decision card to the user — a user:* reply to it with [[ALLOW]] runs that command once, anything else (or nobody
 within --idle) refuses it — an allowed command may itself write files. A command that names git, gh or an agent / bridge
 CLI never becomes a card: the broker refuses it itself (DENIED_RE — under ACP the CLI's deny rules only make it ask).
@@ -42,6 +42,7 @@ Every turn is a ledger row (conv live:<room>, cost = that turn's own cost). Stat
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -58,11 +59,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib import a2a, ledger  # noqa: E402
+from bridgelib import a2a, evidence, ledger, policy  # noqa: E402
 from bridgelib.a2a import A2AError, RemotePeer  # noqa: E402
 from bridgelib.acp import AcpError, AcpPeer, AcpRefused  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
-from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, ROOT, STATE, bridge_owned, detach,  # noqa: E402
+from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, POLICY_DENIED_RC, ROOT, STATE, bridge_owned, detach,  # noqa: E402
                             end_group, err_summary, hop_active, peer_env, quota_block, quota_hit, quota_mark)
 from bridgelib.runner import AGREE_RE, USER_AUTHOR  # noqa: E402
 
@@ -197,13 +198,48 @@ def sanitize_remote_answer(peer: str, text: str) -> str:
     return f"[remote a2a:{peer} | advisor-only]{note}\n{cleaned}"
 
 
-def label(m: dict) -> str:
+_LIVE_VENDOR_RE = re.compile(r"^[a-z0-9_-]+@live:")
+
+
+def label(m: dict, *, vendor_blind: bool = False) -> str:
     """One room post as the peer sees it: the header is ours, the body is indented so a body line can never pass for a
-    header (another peer writing "Moderator (user:x): …" stays inside its own quote)."""
-    to = f" → {m['to']}" if m.get("to") else ""
-    head = (f"Moderator ({m['author']}, seq {m['seq']}){to}:" if m["kind"] == "decision"
-            else f"[{m['author']} · {m['kind']} · seq {m['seq']}{to}]")
+    header (another peer writing "Moderator (user:x): …" stays inside its own quote). When `vendor_blind=True`,
+    anonymizes `<vendor>@live:<peer>` to `peer@live:<peer>` to reduce cross-vendor prestige sycophancy."""
+    author = _LIVE_VENDOR_RE.sub("peer@live:", m["author"]) if vendor_blind else m["author"]
+    target = _LIVE_VENDOR_RE.sub("peer@live:", m["to"]) if (vendor_blind and m.get("to")) else m.get("to")
+    to = f" → {target}" if target else ""
+    head = (f"Moderator ({author}, seq {m['seq']}){to}:" if m["kind"] == "decision"
+            else f"[{author} · {m['kind']} · seq {m['seq']}{to}]")
     return head + "\n" + "\n".join("    " + ln for ln in m["body"].splitlines())
+
+
+def normalize_answer_hash(text: str) -> str:
+    """Normalized content digest (ignoring [[AGREE]]/[[DONE]] markers and whitespace) for Progress Ledger loop witness."""
+    cleaned = re.sub(r"\s+", " ", DONE_RE.sub("", AGREE_RE.sub("", text or ""))).strip().lower()
+    if len(cleaned) < 12:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def gate_agree_evidence(conn, tid: int, req_seq: int | None, workdir: str, answer: str) -> tuple[str, bool]:
+    """MAST Anti-Sycophancy guard: if `answer` claims `[[AGREE]]` on an open `request` whose `shape:` demands
+    `file:line`, verify that at least one citation resolves on disk; otherwise downgrade `[[AGREE]]` -> `[AGREE]`."""
+    if not req_seq or not AGREE_RE.search(answer or ""):
+        return answer, bool(AGREE_RE.search(answer or ""))
+    row = conn.execute("SELECT kind, body FROM messages WHERE topic_id=? AND seq=?", (tid, req_seq)).fetchone()
+    if row is None or row["kind"] != "request":
+        return answer, True
+    hdr = boardlib.header(row["body"])
+    shape = (hdr.get("shape") or "").lower()
+    if "file:line" not in shape:
+        return answer, True
+    if not workdir or not Path(workdir).is_dir():
+        return answer, True
+    cites = evidence.verify_citations(workdir, {"live": answer})
+    if any(c["status"] == "ok" for c in cites):
+        return answer, True
+    scrubbed = AGREE_RE.sub(r"[\1 — unverified: request shape requires resolved file:line]", answer)
+    return scrubbed, False
 
 
 def answer_to(batch: list[dict]) -> str | None:
@@ -295,6 +331,10 @@ def start(o) -> int:
     if o.role:
         role_prompt(o.role)                              # fail here, not in the detached broker
     o.dir = str(Path(o.dir).resolve())
+    pol_ok, pol_why, _ = policy.evaluate(o.agent, o.dir, o.mode)
+    if not pol_ok:
+        print(f"[bridge] error: policy denied: {pol_why}", file=sys.stderr)
+        return POLICY_DENIED_RC
     o.room = o.room or o.peer
     same = (prev.get("dir") in (None, o.dir) and prev.get("agent", "claude") == o.agent
             and (o.agent != "a2a" or prev.get("remote") in (None, o.remote)))   # a session is one agent's (and remote's)
@@ -313,6 +353,7 @@ def start(o) -> int:
     base = prev.get("cost", 0.0) if resume else 0.0      # Claude's total_cost_usd carries on across a resume
     save_state(o.peer, {"status": "starting", "pid": None, "agent": o.agent, "room": o.room, "role": o.role or None, "dir": o.dir,
                         "mode": o.mode, "turns": 0, "cost": base, "spent": 0.0, "pending": 0, "session": resume,
+                        "vendor_blind": bool(getattr(o, "vendor_blind", False)),
                         "remote": o.remote if o.agent == "a2a" else None, "started": int(time.time())})
     print(f"[live] {o.peer} → room {o.room}" + (f", resuming session {resume}" if resume else ", new session")
           + (f", {stop_floor - after} message(s) posted while it was away" if stop_floor > after else ""))
@@ -496,7 +537,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
     def close_card(why: str) -> None:
         nonlocal card
         if card is not None:
-            boardlib.post(conn, tid, me, why, "done", reply_to=card)
+            # to the user the card asked, never a broadcast: `done` is a fed kind, and an unaddressed close woke every
+            # other peer in the room for a turn about nothing (live:ship-debate, 2026-12-04: 2 of 24 turns)
+            boardlib.post(conn, tid, me, why, "done", reply_to=card, to=USER_AUTHOR)
             card = None
 
     perm: dict | None = None                      # the open permission card: its seq, the request's id, since when
@@ -512,7 +555,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
         except (OSError, ValueError):             # the peer is gone: nothing ran, the card is still closed below
             ok = False
         if reply_to is None:                      # nobody answered the card: this closes it
-            boardlib.post(conn, tid, me, f"refused `{perm['command']}` — {why}", "done", reply_to=perm["card"])
+            boardlib.post(conn, tid, me, f"refused `{perm['command']}` — {why}", "done", reply_to=perm["card"],
+                          to=USER_AUTHOR)
         else:
             boardlib.post(conn, tid, me, f"{'allowed once' if ok else 'refused'}: `{perm['command']}` — {why}",
                           "system", reply_to=reply_to)
@@ -522,6 +566,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
 
     saved, timed_out = (0, "ready"), False
     last_roster = ""
+    last_answer_sig: tuple[int | None, str] = (None, "")
+    loop_count = 0
+    vendor_blind = bool(getattr(o, "vendor_blind", False))
     try:
         while not reason:
             # only what reaches this peer — addressed to it, its role, everyone, or a reply to it — is fed; the rest
@@ -611,7 +658,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                     batch, pending = pending, []
                     plain = len(batch) == 1 and batch[0]["kind"] in ("note", "question") and \
                         batch[0]["author"].startswith("user:")
-                    text = batch[0]["body"] if plain else "\n\n".join(label(m) for m in batch)
+                    text = batch[0]["body"] if plain else "\n\n".join(
+                        label(m, vendor_blind=vendor_blind) for m in batch
+                    )
                     roster_now = room_roster_summary(conn, tid, room, me)
                     if remote:
                         mesh_hdr = f"[mesh origin={NODE_ID} id={room}:{batch[-1]['seq']}]\n"
@@ -632,6 +681,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                     elif roster_now != last_roster:
                         text = f"[room listeners updated: {roster_now}]\n\n{text}"
                         last_roster = roster_now
+                    pol_ok, pol_why, _ = policy.evaluate(family, o.dir, o.mode, prompt_bytes=len(text.encode("utf-8")))
+                    if not pol_ok:
+                        reason = f"policy denied: {pol_why}"
+                        break
                     feed(text)
                     retry = batch[0].get("retry_of") if len(batch) == 1 else None
                     turn = ({**retry, "t0": time.time(), "body": text, "retried": True} if retry else
@@ -658,6 +711,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                            if proc is not None else "remote peer disconnected"))
                 if (acp or remote) and turn:          # the turn in flight will never have a result: count it
                     record_abandoned(room, st, turn, peer_log)
+            elif ev and ev.get("type") == "permission" and ev.get("answered") == "read":
+                print(f"[live] {peer}: allowed a read inside its workspace: {ev.get('title')}")
             elif ev and ev.get("type") == "permission":
                 what = ev.get("command") or ev.get("title")
                 # asked only about a shell command shown whole, one at a time, while its turn runs; the rest is refused
@@ -720,17 +775,50 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                     if cut:                           # [[AGREE]] → [AGREE]: no peer reading the post may count it
                         answer = AGREE_RE.sub(r"[\1]", answer) + (
                             f"\n\n(the turn stopped early: {stop or 'no stop reason'} — this answer is incomplete)")
-                    agreed = not cut and bool(AGREE_RE.search(answer))
-                    work_done = not cut and bool(DONE_RE.search(answer))
-                    try:
-                        boardlib.post(conn, tid, me, answer, "answer", reply_to=turn["seq"], to=turn.get("to"))
-                    except boardlib.BoardError as exc:  # the board refused the reply (wrong shape): one retry, then
-                        if not turn.get("retried"):      # keep the text as a note so nothing the peer wrote is lost
-                            pending.insert(0, retry_item(turn, me, str(exc)))
-                            print(f"[live] {peer}: reply refused — {exc}; asking once more", file=sys.stderr)
+                    ans_hash = normalize_answer_hash(raw_result)
+                    sig = (turn.get("seq"), ans_hash)
+                    if ans_hash and sig == last_answer_sig:
+                        loop_count += 1
+                        agreed, work_done = False, False
+                        is_open_req = bool(
+                            turn.get("seq") and conn.execute(
+                                f"SELECT 1 FROM messages m WHERE m.topic_id=? AND m.seq=? AND {boardlib.OPEN_REQUEST}",
+                                (tid, turn["seq"]),
+                            ).fetchone()
+                        )
+                        if is_open_req:
+                            with contextlib.suppress(boardlib.BoardError):
+                                boardlib.post(
+                                    conn, tid, me,
+                                    f"missing: peer repeated identical answer (loop witness count={loop_count}) — "
+                                    f"leader/human input needed",
+                                    "blocked", reply_to=turn["seq"], to=turn.get("to"),
+                                )
                         else:
-                            boardlib.post(conn, tid, me, f"(refused as an answer: {exc})\n\n{answer}", "note",
-                                          to=turn.get("to"))
+                            boardlib.post(
+                                conn, tid, me,
+                                f"loop witness: {peer} repeated an identical answer (count={loop_count}) — "
+                                f"suppressing duplicate reply to prevent echo-chamber loop",
+                                "system", reply_to=turn["seq"],
+                            )
+                    else:
+                        if ans_hash:
+                            last_answer_sig = sig
+                        loop_count = 0
+                        if not cut and AGREE_RE.search(answer):
+                            answer, agreed = gate_agree_evidence(conn, tid, turn.get("seq"), o.dir, answer)
+                        else:
+                            agreed = False
+                        work_done = not cut and bool(DONE_RE.search(answer))
+                        try:
+                            boardlib.post(conn, tid, me, answer, "answer", reply_to=turn["seq"], to=turn.get("to"))
+                        except boardlib.BoardError as exc:  # the board refused the reply (wrong shape): one retry, then
+                            if not turn.get("retried"):      # keep the text as a note so nothing the peer wrote is lost
+                                pending.insert(0, retry_item(turn, me, str(exc)))
+                                print(f"[live] {peer}: reply refused — {exc}; asking once more", file=sys.stderr)
+                            else:
+                                boardlib.post(conn, tid, me, f"(refused as an answer: {exc})\n\n{answer}", "note",
+                                              to=turn.get("to"))
                 print(f"[live] {peer}: turn {st['turns']} done in {time.time() - turn['t0']:.1f}s, "
                       f"${total - base:.3f} this start{' [[AGREE]]' if agreed else ''}")
                 quota = quota_hit(failed, answer) if ev.get("is_error") else None
@@ -962,7 +1050,7 @@ def send(o) -> int:
                 print(f"[live] paused at the turn cap: {', '.join(sorted(paused - answered))} — "
                       f'`bridge-live send {o.room} "[[EXTEND]]" -k decision` to carry on', file=sys.stderr)
             break
-        time.sleep(1)
+        boardlib.wait_for_wakeup(1.0)
     else:
         print(f"bridge-live: still running after {o.wait}s — read the rest with `bridge-board read {topic(o.room)}`",
               file=sys.stderr)
@@ -1028,6 +1116,8 @@ def main() -> int:
     s.add_argument("--idle", type=int, default=3600, help="stop after N s without a message (prompt cache TTL is 1 h)")
     s.add_argument("--turn-timeout", type=int, default=600)
     s.add_argument("--fresh", action="store_true", help="new session instead of resuming the peer's last one")
+    s.add_argument("--vendor-blind", action="store_true",
+                   help="anonymize `<vendor>@live:<peer>` headers to `peer@live:<peer>` to curb cross-vendor sycophancy")
     m = sub.add_parser("send")
     m.add_argument("room")
     m.add_argument("message")

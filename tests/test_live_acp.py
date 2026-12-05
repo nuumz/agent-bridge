@@ -284,6 +284,9 @@ class LiveCopilot(Board):
             if r["kind"] == "done" and r["reply_to"] == card["seq"]
         ]
         self.assertIn("nobody answered within 2s", closed[0]["body"])
+        to = self.conn.execute("SELECT addressee FROM messages WHERE topic_id=? AND seq=?",
+                               (tid, closed[0]["seq"])).fetchone()[0]
+        self.assertTrue(to and to.startswith("user:"), to)   # the close goes to the user, never wakes the room
 
     def test_a_command_a_card_cannot_show_exactly_is_never_asked(self):
         live, tid, _ = self.broker(
