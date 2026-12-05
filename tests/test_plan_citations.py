@@ -45,6 +45,14 @@ def learn_output(plan, rows, roots):
     return rc, out.getvalue()
 
 
+class RoleUse(unittest.TestCase):
+    def test_an_ask_back_is_neither_an_answer_nor_a_miss(self):
+        rows = [panel("a"), {**panel("b"), "roles": ["spec-reader"], "asked_back": ["spec-reader"]},
+                {**panel("c"), "roles": [], "failed": ["spec-reader"]}]
+        _, out = learn_output(_load(), rows, [])
+        self.assertIn("roles: spec-reader=1/2", out)
+
+
 class DocRoots(unittest.TestCase):
     def setUp(self):
         self.plan = _load()

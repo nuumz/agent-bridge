@@ -713,8 +713,12 @@ last three is non-empty (stderr says `[panel] DEGRADED — …`), so a synthesis
 reads like three.
 **Below two answering roles the panel aborts** (exit 4, no `report.md`; `findings.json` + `status.json` — who answered,
 who fell back, who failed — are kept): one voice is not a panel, and five one-role "reports" reached the user before this
-rule (2026-09-26). `--allow-single` synthesises anyway. A failed leader synthesis also exits 4 and leaves no report;
-`synth` re-runs it alone, and a failed `synth` exits 4 leaving the earlier `report.md` as it was.
+rule (2026-09-26). A role that asked back (exit 5) put a question, not an answer: it does not count, in `run` or
+`synth`, is not cross-examined (its thread keeps the question last) nor counted for the no-cross-model warning, goes
+to the ledger row as `asked_back` (`learn` counts it neither answered nor missed), and the abort line carries its
+`[[ASK]]` question with the `--conv` command to answer it; `bridge-plan mark -r` refuses it. `--allow-single`
+synthesises anyway when one role answered. A failed leader synthesis also exits 4 and leaves no report; `synth`
+re-runs it alone, and a failed `synth` exits 4 leaving the earlier `report.md` as it was.
 `bridge-panel synth <name> -p claude` rebuilds the report from the saved record for one peer run (a failed leader
 run costs nothing else); it keeps the same gate — fewer than two saved answering roles exits 4 with no peer run
 unless `synth --allow-single`. A new `run` under an old name first deletes what the previous run wrote there

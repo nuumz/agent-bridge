@@ -20,7 +20,7 @@ from unittest import mock
 BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 
-from bridgelib import core, ledger  # noqa: E402
+from bridgelib import core, ledger
 
 
 def _load():
@@ -190,6 +190,36 @@ class Traces(unittest.TestCase):
                 mock.patch.object(bp, "ask", return_value=leader_reply), redirect_stdout(out), redirect_stderr(err):
             rc = bp.synth(o)
         return rc, out.getvalue(), err.getvalue()
+
+    def test_a_re_synthesis_of_an_older_record_leaves_the_ask_back_out_and_closes_its_thread(self):
+        bp = _load()
+        with tempfile.TemporaryDirectory() as d:
+            panel = self.saved_panel(d, {"answered": {"a": "claude", "b": "claude"}, "asked_back": ["c"], "dir": d})
+            # saved before 2026-12-05: the question sat among the findings and was cross-examined
+            (panel / "findings.json").write_text(json.dumps({"a": "answer a", "b": "answer b", "c": "[[ASK]] env?"}))
+            (panel / "cross.json").write_text(json.dumps({"a": "cross a", "c": "cross of the question, see ghost.py:7"}))
+            o = argparse.Namespace(name="p", leader="claude", peers="claude", dir=d, add_dir=[], timeout=420,
+                                   allow_single=False)
+            with mock.patch.object(bp, "PANELS", Path(d) / "panel"), \
+                    mock.patch.object(bp, "close_panel_topics") as close, \
+                    mock.patch.object(bp, "ask", return_value=(0, "synthesis")) as ask, \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = bp.synth(o)
+        self.assertEqual(rc, 0)
+        prompt = ask.call_args.args[2]
+        self.assertIn("cross a", prompt)
+        self.assertNotIn("env?", prompt)
+        self.assertNotIn("ghost.py", prompt)                     # nor does a citation its cross-examination made
+        self.assertIn("c", close.call_args.args[1])                       # its thread was left open by the abort
+
+    def test_a_re_synthesis_does_not_count_an_ask_back_as_a_voice(self):
+        bp = _load()
+        with tempfile.TemporaryDirectory() as d:
+            self.saved_panel(d, {"answered": {"a": "claude", "b": "copilot"}, "asked_back": ["b"], "dir": d})
+            rc, _, err = self.synth(bp, d, (0, "synthesis"))
+        self.assertEqual(rc, 4)
+        self.assertIn("has 1 answering role(s) (a); need 2 — asked back: b — answer in its thread", err)
+        self.assertIn("--allow-single", err)                             # one answer stands: it may be enough
 
     def test_a_failed_re_synthesis_keeps_the_earlier_report(self):
         bp = _load()

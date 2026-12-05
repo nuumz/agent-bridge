@@ -45,6 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridgelib import grill as grill_plan, ledger  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
+from bridgelib.runner import ASK_RE  # noqa: E402
 from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
                                 low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
                                 verify_citations)
@@ -518,8 +519,9 @@ def run(o) -> int:
     for r in passed:                   # a pass declines the question: not evidence, not `answered`
         used.pop(r, None)
         print(f"[panel] {r} passed — {passed[r][:160]}", file=sys.stderr)
-    findings = {r: t for r, rc, t in results if r not in failed and r not in passed}   # never synthesise a crash
     needs_input = {r: t for r, rc, t in results if rc == 5}
+    # never synthesise a crash; an ask-back is a question, not a voice: no gate, citation, cross prompt or synthesis
+    findings = {r: t for r, rc, t in results if r not in failed and r not in passed and r not in needs_input}
     for r in failed:
         print(f"[panel] {r} FAILED — excluded from the shared record: {failed[r][:160]}", file=sys.stderr)
     # status.json first: findings.json without the status beside it would let synth re-run in the wrong dir and roots
@@ -536,15 +538,21 @@ def run(o) -> int:
     need = 1 if o.allow_single else 2
     if len(findings) < need:
         # A "panel" of one voice (or none) reads like a panel and misleads — 5 such reports shipped before 2026-09-26.
+        asked = "; ".join(f"{r}: {asked_question(t)} — answer: `ask-agent {used.get(r, roles[r]['peer'])} --conv "
+                          f"{role_conv(o.name, roles[r], used.get(r, roles[r]['peer']))} \"<answer>\"`"
+                          for r, t in needs_input.items())
         msg = (f"only {len(findings)} role(s) answered ({', '.join(findings) or 'none'}); need {need} — no synthesis. "
                f"Failed: " + ("; ".join(f"{r}: {t[:160]}" for r, t in failed.items()) or "none") +
                (f". Passed: {'; '.join(f'{r}: {t[:160]}' for r, t in passed.items())}" if passed else "") +
-               (". Re-run when the peer is back (`ask-agent --list` shows quota marks), or pass --allow-single "
-                "to synthesise from one role." if not o.allow_single else ""))
+               (f". Asked back: {asked}" if asked else "") +
+               (". Re-run when the peer is back (`ask-agent --list` shows quota marks)"
+                + (", or pass --allow-single to synthesise from one role." if findings else ".")
+                if not o.allow_single else ""))
         print(f"[panel] ABORT — {msg}", file=sys.stderr)
         post(topic, f"Panel `{o.name}` aborted — {msg}")
         (out / "report.md").unlink(missing_ok=True)      # a stale report from an earlier run must not pass as this one's
-        ledger_row(o, kind, findings, used, fallbacks, failed, 4, t_start, passed=passed, requested=requested)
+        ledger_row(o, kind, findings, used, fallbacks, failed, 4, t_start, passed=passed, requested=requested,
+                   asked_back=list(needs_input))
         close_panel_topics(o.name, ran)
         return 4
     roots = named_roots(o.problem, o.add_dir, o.dir)
@@ -555,7 +563,7 @@ def run(o) -> int:
     cite_md = citation_table(cites)
 
     cross: dict[str, str] = {}
-    if not o.no_cross and len(findings) > 1:
+    if not o.no_cross and len(findings) > 1:      # an ask-back's thread waits for its answer, not a cross prompt
         asked = {}
         for r, t in findings.items():
             for target, qs in directed_questions(t).items():
@@ -602,7 +610,8 @@ def run(o) -> int:
               f"{' --allow-single' if o.allow_single else ''}` re-runs "
               f"just this step", file=sys.stderr)
         (out / "report.md").unlink(missing_ok=True)
-        ledger_row(o, kind, findings, used, fallbacks, failed, 4, t_start, cites, first, passed, requested)
+        ledger_row(o, kind, findings, used, fallbacks, failed, 4, t_start, cites, first, passed, requested,
+                   list(needs_input))
         return 4
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     roles_line = ", ".join(f"{r} ({used[r]})" if used.get(r) and used[r] != roles[r]["peer"] else r for r in findings)
@@ -641,7 +650,8 @@ def run(o) -> int:
         print(f"[panel] {verdict.strip()}", file=sys.stderr)
         print(f"[panel] patch={out / 'patch.md'}", file=sys.stderr)
     post(topic, f"Report written: {out / 'report.md'}\n\n" + report[:3000])
-    ledger_row(o, kind, findings, used, fallbacks, failed, 0, t_start, cites, first, passed, requested)
+    ledger_row(o, kind, findings, used, fallbacks, failed, 0, t_start, cites, first, passed, requested,
+               list(needs_input))
     close_panel_topics(o.name, ran)
     print(head + report)
     print(f"\n[panel] report={out / 'report.md'} board={topic} threads=panel-{o.name}-*", file=sys.stderr)
@@ -658,6 +668,13 @@ def pass_reason(text: str) -> str | None:
     if not line.startswith(PASS):
         return None
     return line[len(PASS):].strip(" `*_—-:") or "(no reason given)"
+
+
+def asked_question(text: str) -> str:
+    """The question of an ask-back: its `[[ASK]] <question>` line (runner.ASK_RE, as ask-agent reads it), else the
+    reply's first line."""
+    m = ASK_RE.search(text)
+    return (m.group(1) if m else text.strip().splitlines()[0] if text.strip() else "")[:160]
 
 
 def role_blocks(findings: dict, peer_of: dict, requested: dict, passed: dict, leader_peer: str, *,
@@ -714,12 +731,13 @@ def voices_from_status(findings: dict, status: dict) -> str:
 
 def ledger_row(o, kind: str, findings: dict, used: dict, fallbacks: dict, failed: dict, rc: int, t_start: float,
                cites: list[dict] | None = None, first: list[dict] | None = None, passed: dict | None = None,
-               requested: dict | None = None) -> None:
+               requested: dict | None = None, asked_back: list | None = None) -> None:
     try:
         ledger.record({"type": "panel", "name": o.name, "kind": kind, "peers": o.peers, "roles": list(findings),
                        "answered": used, "fallbacks": list(fallbacks), "failed": list(failed), "rc": rc,
                        "passed": list(passed or {}), "requested": list(requested or {}),
-                       "fix": bool(o.fix), "cross": not o.no_cross, "agreement": bool(o.agreement),
+                       "asked_back": asked_back or [], "fix": bool(o.fix), "cross": not o.no_cross,
+                       "agreement": bool(o.agreement),
                        "citations": {r: list(cite_score(cites or [], r)) for r in findings},
                        # before cross-examination, where each role was handed its own misses to correct
                        "citations_first": {r: list(cite_score(first or [], r)) for r in findings},
@@ -868,11 +886,18 @@ def synth(o) -> int:
         print(f"bridge-panel: no saved panel `{o.name}` to synthesise ({e})", file=sys.stderr)
         return 2
     need = 1 if o.allow_single else 2
+    saved = out / "status.json"
+    asked = json.loads(saved.read_text()).get("asked_back", []) if saved.is_file() else []
+    # as in run: an ask-back is no voice (a record saved before 2026-12-05 kept its question among the findings)
+    findings = {r: t for r, t in findings.items() if r not in asked}
     if len(findings) < need:            # the run's own gate: one voice synthesised reads like a panel and misleads
         print(f"bridge-panel: `{o.name}` has {len(findings)} answering role(s) ({', '.join(findings) or 'none'}); need "
-              f"{need} — re-run the panel, or pass --allow-single if one role is genuinely enough", file=sys.stderr)
+              f"{need} — " + (f"asked back: {', '.join(asked)} — answer in its thread, then " if asked else "")
+              + "re-run the panel" + (", or pass --allow-single if one role is genuinely enough"
+                                      if findings and not o.allow_single else ""), file=sys.stderr)
         return 4
     cross = json.loads((out / "cross.json").read_text()) if (out / "cross.json").is_file() else {}
+    cross = {r: t for r, t in cross.items() if r not in asked}      # an older record cross-examined its question too
     if o.leader not in [x.strip() for x in o.peers.split(",")]:
         print(f"bridge-panel: -p must name the leader peer ({o.leader})", file=sys.stderr)
         return 2
@@ -902,7 +927,7 @@ def synth(o) -> int:
     print(head + report)
     if rc in (0, 5):                      # the run's abort left its threads open for exactly this re-synthesis
         close_panel_topics(o.name, list(dict.fromkeys([*findings, *status.get("passed", {}),
-                                                       *status.get("failed", {})])))
+                                                       *status.get("failed", {}), *asked])))
     return rc
 
 
