@@ -385,14 +385,15 @@ def save_memory_notes(workdir: str, peer: str, text: str) -> list[str]:
     return added
 
 
-def load_role(name: str) -> dict[str, str]:
+def load_role(name: str, roles_dir: Path | None = None) -> dict[str, str]:
     """Load `roles/<name>.md` frontmatter + prompt body. Raises FileNotFoundError if missing."""
     slug = str(name or "").strip()
     if not slug or "/" in slug or "\\" in slug or ".." in slug:
         raise FileNotFoundError(f"invalid role name: {name!r}")
-    path = ROLES_DIR / f"{slug}.md"
+    base = roles_dir if roles_dir is not None else ROLES_DIR
+    path = base / f"{slug}.md"
     if not path.is_file():
-        raise FileNotFoundError(f"unknown role {slug!r} (available: {', '.join(p.stem for p in sorted(ROLES_DIR.glob('*.md')))})")
+        raise FileNotFoundError(f"unknown role {slug!r} (available: {', '.join(p.stem for p in sorted(base.glob('*.md')))})")
     text = path.read_text(encoding="utf-8")
     m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
     meta: dict[str, str] = {"name": slug, "prompt": text.strip()}

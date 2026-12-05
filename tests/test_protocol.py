@@ -30,6 +30,10 @@ class Spec(unittest.TestCase):
         self.vectors = json.loads(protocol.VECTORS_PATH.read_text(encoding="utf-8"))
 
     def test_schema_stays_in_the_validators_subset(self):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            compile(Path(protocol.__file__).read_text(encoding="utf-8"), protocol.__file__, "exec")
         # a keyword the validator does not implement would pass silently — so it raises instead, and this test would fail
         protocol.validate({"v": 1, "topic": "t", "seq": 1, "author": "user:a", "kind": "note", "body": ""}, self.schema)
         with self.assertRaises(ValueError):

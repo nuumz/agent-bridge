@@ -113,7 +113,10 @@ deny lists stay the boundary.
   heredocs the permission matcher cannot split. Builds (`mvn`) and `python3` stay denied in read-only runs.
 - Long prompts can be piped on stdin. `--dry-run` prints the resolved command line without running anything.
 - The peer runs with the caller's environment **minus the caller's session identity** (`CLAUDE_CODE_*`, `CLAUDECODE`,
-  `CLAUDE_SESSION_*`): a nested `claude` that inherits `CLAUDE_CODE_SESSION_ID` reports the parent's session as its own.
+  `CLAUDE_SESSION_*`, plus Antigravity's per-session `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_LS_ADDRESS`,
+  `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, `ANTIGRAVITY_SOURCE_METADATA`, `ANTIGRAVITY_AGENT` — while
+  preserving `ANTIGRAVITY_HOME`): a nested `claude` that inherits `CLAUDE_CODE_SESSION_ID` reports the parent's session
+  as its own, and a nested or cross-vendor peer must not receive the caller's local LS CSRF token.
   Credentials the peer itself needs (provider keys, `GH_TOKEN`) are passed through unchanged.
 - Default timeout 900 s; on expiry (or SIGTERM/SIGINT/SIGHUP to `ask-agent`) the peer's whole process group is killed —
   its tool/MCP children included — and the stderr tail is surfaced.
@@ -670,16 +673,16 @@ board topic `conv:panel-<name>-<role>`; the plan and the report are posted to `p
 | Role (`roles/<role>.md`) | Peer · model | What it is good at |
 |---|---|---|
 | `leader` | claude · session default | holds every answer at once, spots contradictions between them, ranks causes, writes the decision table |
-| `root-cause` | cursor · `auto` | 5-whys backwards from the symptom; separates TRIGGER / CONTRIBUTING / ROOT CAUSE; names one fix point |
-| `contract-checker` | cursor · `auto` | spec claim vs code, SUPPORTED / CONTRADICTED / NOT-FOUND with file:line on both sides; boundary values |
-| `design-critic` | cursor · `auto` | another model family disagreeing well: failure paths, concurrency, second caller; smallest alternative |
+| `root-cause` | copilot · account default | 5-whys backwards from the symptom; separates TRIGGER / CONTRIBUTING / ROOT CAUSE; names one fix point |
+| `contract-checker` | copilot · account default | spec claim vs code, SUPPORTED / CONTRADICTED / NOT-FOUND with file:line on both sides; boundary values |
+| `design-critic` | copilot · account default | another model family disagreeing well: failure paths, concurrency, second caller; smallest alternative |
 | `spec-reader` | claude · session default | reads referenced docs end to end; `§X claim A` vs `§Y claim B`; requirements no code implements |
 | `as-built-realist` | claude · session default | what the code on the named branches has today; per option, the work a developer must do first and what it silently assumes has landed |
 | `reliability-critic` | copilot · account default | timeouts, retries, partial failure, idempotency, hot-path cost when a dependency, cache or session is unavailable |
 | `simplicity-advocate` | copilot · account default | argues against the chosen option: steelmans the rejected one and counts what the chosen one costs in classes, calls, tests |
 | `web-researcher` | agy · `gemini-4-neon-high` | current docs, release notes, CVEs and live URL lookups (explicit `--allow-fetch`; fallback `claude`) |
 | `staff-engineer` | claude · session default | code review, architecture trade-offs, root-cause debugging and evidence-backed research/documentation (fallback `copilot`) |
-| `implementer` | cursor · `auto` | smallest change, real callers, the test that fails without the fix |
+| `implementer` | copilot · account default | smallest change, real callers, the test that fails without the fix |
 
 Cursor and Copilot roles carry `fallback_peer: claude`: when the role's own peer fails (exit 7 quota, crash) and `claude`
 is in `-p`, the same question runs once more on Claude (its default model; thread `panel-<name>-<role>-claude`) and the

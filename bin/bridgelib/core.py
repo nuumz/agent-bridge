@@ -31,9 +31,18 @@ HOP_VAR = "AGENT_BRIDGE_HOP"
 # The caller's own session identity must not reach a peer: a nested `claude` that inherits CLAUDE_CODE_SESSION_ID
 # reports the parent's session as its own (seen 2026-10-15), and the parent's messaging token is nobody else's.
 PRIVATE_ENV_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_SESSION_", "CLAUDECODE")
-# credentials of the bridge's own that no peer needs: dropped from every peer's environment unless the adapter names
-# them in `env_keep` (the a2a run is the one that speaks to the remote; a prompt-injected local peer could print them)
-PRIVATE_ENV_VARS = ("AGENT_BRIDGE_A2A_TOKEN",)
+# credentials and parent-session handles that no peer needs: dropped from every peer's environment unless the adapter
+# names them in `env_keep` (the a2a run is the one that speaks to the remote; a prompt-injected local peer could print
+# them, and a nested `agy` must not inherit the caller's live LS / CSRF / conversation handles while keeping ANTIGRAVITY_HOME)
+PRIVATE_ENV_VARS = (
+    "AGENT_BRIDGE_A2A_TOKEN",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_AGENT",
+)
 
 
 def peer_env(extra: dict[str, str] | None = None, keep: tuple[str, ...] = ()) -> dict[str, str]:

@@ -466,5 +466,46 @@ class Backfill(unittest.TestCase):
         )
 
 
+class RoleTableDrift(unittest.TestCase):
+    """SHARED-RULES.md's role table and fallback rule stay in lockstep with roles/*.md."""
+
+    def test_shared_rules_role_table_matches_role_files(self):
+        import re
+        from bridgelib import runner
+
+        root = BIN.parent
+        doc = (root / "SHARED-RULES.md").read_text(encoding="utf-8")
+        m = re.search(
+            r"\| Role \(`roles/<role>\.md`\) \| Peer · model \| What it is good at \|\n"
+            r"\|[-| ]+\|\n((?:\|.*\|\n)+)",
+            doc,
+        )
+        self.assertIsNotNone(m, "SHARED-RULES.md role table not found")
+        table_rows: dict[str, tuple[str, str, str]] = {}
+        for line in m.group(1).strip().splitlines():
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            self.assertEqual(len(cols), 3, f"unexpected role table row: {line}")
+            rname = cols[0].strip("`")
+            peer_col, _, model_col = cols[1].partition("·")
+            table_rows[rname] = (peer_col.strip(), model_col.strip(), cols[2])
+
+        role_files = {p.stem: runner.load_role(p.stem) for p in sorted((root / "roles").glob("*.md"))}
+        self.assertEqual(set(table_rows), set(role_files), "roles/*.md and SHARED-RULES.md role table differ")
+
+        for name, meta in role_files.items():
+            doc_peer, doc_model, doc_desc = table_rows[name]
+            with self.subTest(role=name):
+                self.assertEqual(doc_peer, meta.get("peer"), f"{name}: peer mismatch")
+                if meta.get("model"):
+                    self.assertIn(f"`{meta['model']}`", doc_model)
+                fb = meta.get("fallback_peer", "")
+                if name == "implementer":
+                    self.assertEqual(fb, "", "implementer has no fallback in bridge-panel (--fix / fix)")
+                elif meta.get("peer") in ("copilot", "cursor"):
+                    self.assertEqual(fb, "claude", f"{name}: copilot/cursor role must fall back to claude")
+                elif fb:
+                    self.assertIn(f"fallback `{fb}`", doc_desc)
+
+
 if __name__ == "__main__":
     unittest.main()

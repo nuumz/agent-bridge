@@ -45,6 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridgelib import grill as grill_plan, ledger  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
+from bridgelib.runner import load_role  # noqa: E402
 from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
                                 low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
                                 verify_citations)
@@ -74,18 +75,7 @@ OBSERVE = ("Optionally, as the very last thing in the reply, one fenced ```json 
 def load_roles() -> dict[str, dict]:
     roles = {}
     for f in sorted(ROLES.glob("*.md")):
-        text = f.read_text()
-        m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
-        meta = {}
-        body = text
-        if m:
-            body = m.group(2).strip()
-            for line in m.group(1).splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    meta[k.strip()] = v.strip()
-        meta.setdefault("name", f.stem)
-        meta["prompt"] = body
+        meta = load_role(f.stem, ROLES)
         roles[meta["name"]] = meta
     return roles
 
