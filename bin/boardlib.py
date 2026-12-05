@@ -1992,8 +1992,11 @@ def inbox_control(conn: sqlite3.Connection, action: str, *, actor: str = "", ite
         return {"states": states, "items": rows}
 
     if action == "recover":
-        # Reboot / crash recovery: requeue `running` items whose recipient is neither a live worker nor an active live peer
-        live_ids = {r["identity"] for r in live_workers(conn)} | {p["identity"] for p in peers_list(conn)}
+        # Reboot / crash recovery: requeue `running` items whose recipient is neither a live worker, an active live
+        # peer, nor an online session (the primary heartbeats in `agents`, not in workers/peers: without it a recover
+        # would hand the item the primary is working on to the next claim, and it would run twice)
+        online = {r["name"] for r in conn.execute("SELECT name FROM agents WHERE last_seen>?", (ts - ONLINE_S,))}
+        live_ids = {r["identity"] for r in live_workers(conn)} | {p["identity"] for p in peers_list(conn)} | online
         requeued: list[int] = []
         with tx(conn):
             for r in conn.execute("SELECT id, recipient FROM inbox_queue WHERE status='running'").fetchall():

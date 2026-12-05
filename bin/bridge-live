@@ -35,7 +35,10 @@ Guards per peer: --max-turns, --idle, --turn-timeout, and --budget only when giv
 subscription login is not billed per token, so the figure is an estimate, never the default stop). A peer at its turn
 cap with work still queued does not leave: it posts a decision card to the user and pauses; a user:* decision with
 [[EXTEND]] (+--extend turns) or [[EXTEND turns=N]] raises the cap and it carries on, [[STOP]] ends it, and nobody
-answering within --idle ends it marked not finished. A reply ending with [[DONE]] marks the work done. `start` again with the same
+answering within --idle ends it marked not finished. A reply ending with [[DONE]] marks the work done; a peer whose last
+reply said [[DONE]] is woken only by the user or by another peer's question, request or handoff — never by an answer or
+a note — and once every live peer of a room of two or more is done and nothing has moved for DONE_GRACE_S, each one
+leaves ("every peer in the room said [[DONE]]"). `start` again with the same
 peer name resumes its last session (context kept; within the 1 h cache TTL the rules stay cached) unless --fresh.
 Every turn is a ledger row (conv live:<room>, cost = that turn's own cost). State: ~/.agent-bridge/state/live/<peer>/.
 """
@@ -75,6 +78,8 @@ ROLES = ROOT / "roles"
 FED_KINDS = ("note", "question", "decision", "answer", "request", "handoff", "done", "blocked")
 EXTEND_RE = re.compile(r"\[\[EXTEND(?:\s+turns=(\d+))?\]\]")
 DONE_RE = re.compile(r"\[\[DONE\]\]")
+DONE_WAKE_KINDS = ("question", "request", "handoff")   # what still wakes a peer that said [[DONE]] (besides the user)
+DONE_GRACE_S = 60      # how long a room where every peer said [[DONE]] stays open for the user before its peers leave
 
 
 def extension(body: str, default: int) -> int | None:
@@ -138,6 +143,15 @@ def all_states() -> dict[str, dict]:
 
 def room_peers(room: str) -> dict[str, dict]:
     return {p: st for p, st in all_states().items() if st.get("room", p) == room and running(st)}
+
+
+def room_done(room: str) -> bool:
+    """Every live peer of a room of two or more said [[DONE]] in its last reply and has nothing queued or running: the
+    debate is over, so waiting out --idle would only hold the room open (live:ship-debate, 2026-12-04: 600 s). A peer
+    alone in a room is the user's conversation and stays until --idle."""
+    peers = room_peers(room)
+    return len(peers) >= 2 and all(st.get("done") and st.get("status") == "ready" and not st.get("pending")
+                                   for st in peers.values())
 
 
 def role_prompt(role: str) -> str:
@@ -516,7 +530,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
     if acp and resume and session["id"] != resume:
         resume = None                         # the session could not be loaded: this start is a new one
     peer_pid = proc.pid if proc is not None else None
-    st = {**load_state(peer), "status": "ready", "pid": os.getpid(), "peer_pid": peer_pid, "after": after}
+    st = {**load_state(peer), "status": "ready", "pid": os.getpid(), "peer_pid": peer_pid, "after": after,
+          "done": False}                          # an earlier start's [[DONE]] is not this one's
     save_state(peer, st)
     sync_peer("ready")
     last_peer_hb = time.time()
@@ -626,6 +641,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                                 close_card(f"extended by {r['author']}")
                                 st["status"], idle_since = "ready", time.time()
                     elif r["kind"] in FED_KINDS:
+                        # a peer that said [[DONE]] is past arguing: another peer's answer or note (a restated fact, an
+                        # echo of the vote) is no turn — only the user or a question/request/handoff wakes it
+                        if work_done and not user and r["kind"] not in DONE_WAKE_KINDS:
+                            continue
                         if remote:
                             m_mesh = MESH_TAG_RE.match(r["body"])
                             if m_mesh:
@@ -690,7 +709,7 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                     turn = ({**retry, "t0": time.time(), "body": text, "retried": True} if retry else
                             {"seq": reply_target(batch), "t0": time.time(), "body": text, "to": answer_to(batch),
                              "last": batch[-1]["seq"]})
-                    st["status"] = "busy"
+                    st["status"], st["done"] = "busy", False
                     print(f"[live] {peer}: turn {st['turns'] + 1} ← seq {', '.join(str(m['seq']) for m in batch)}")
             if (len(pending), st["status"]) != saved:              # `send --until-quiet` reads status + pending
                 st["pending"] = len(pending)
@@ -821,6 +840,8 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                                               to=turn.get("to"))
                 print(f"[live] {peer}: turn {st['turns']} done in {time.time() - turn['t0']:.1f}s, "
                       f"${total - base:.3f} this start{' [[AGREE]]' if agreed else ''}")
+                st["done"] = work_done                # what room_done() reads in every broker of this room
+                save_state(peer, st)
                 quota = quota_hit(failed, answer) if ev.get("is_error") else None
                 if quota:
                     quota_mark(family, quota)
@@ -861,6 +882,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 turn, idle_since = None, time.time()
                 print(f"[live] {peer}: turn {n} abandoned (timeout), "
                       + ("cancelled" if cancelled else (f"peer respawned pid={proc.pid}" if proc is not None else "remote respawned")))
+            elif work_done and not turn and not pending and card is None and perm is None \
+                    and time.time() - idle_since > DONE_GRACE_S and room_done(room):
+                reason = "every peer in the room said [[DONE]]"
             elif card is not None and not turn and time.time() - idle_since > o.idle:
                 reason = f"hit the {o.max_turns}-turn cap and nobody extended within {o.idle}s"
             elif not turn and not pending and time.time() - idle_since > o.idle:
