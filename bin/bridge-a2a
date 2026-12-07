@@ -319,6 +319,13 @@ def pair(o) -> int:
     try:
         got = a2a.pair_with(o.pairing)
     except a2a.A2AError as exc:
+        # a used code refused (403) for an address this machine is already paired with: that is the earlier pairing
+        # working, not a failure — say so instead of alarming (the pin and the token are untouched)
+        if ("(403)" in str(exc) and existing and existing["url"] == url and a2a.pinned_cert_path(url).is_file()
+                and vault.where(node) in ("env", "keychain")):
+            print(f"already paired with {url} as node {node!r} — a pairing code works once, so there is nothing to "
+                  f"do. Check it: bridge-a2a doctor {node}")
+            return 0
         print(f"bridge-a2a: {exc}", file=sys.stderr)
         return 1
     families = [f for f in (got.get("families") or []) if isinstance(f, str)]

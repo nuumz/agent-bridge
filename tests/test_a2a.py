@@ -506,6 +506,13 @@ class Server(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as listed:
             cli.remote(argparse.Namespace(rcmd="list"))
         self.assertIn("token=keychain", listed.getvalue())
+        string = f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}"
+        self.assertEqual(cli.pair(argparse.Namespace(pairing=string, node="desk", print_token=False)), 0)
+        token = store["desk"]
+        with redirect_stdout(io.StringIO()) as again, redirect_stderr(io.StringIO()):   # the same string, run twice
+            self.assertEqual(cli.pair(argparse.Namespace(pairing=string, node="desk", print_token=False)), 0)
+        self.assertIn("already paired", again.getvalue())
+        self.assertEqual(store["desk"], token, "the working token is left as it was")
         with redirect_stdout(io.StringIO()) as report:
             self.assertEqual(cli.doctor(argparse.Namespace(node="desk")), 0, report.getvalue())
         self.assertIn("token accepted", report.getvalue())

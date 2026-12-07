@@ -1013,7 +1013,9 @@ class Client:
                 raw = r.read()
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
-                raise A2AError(f"{self.url}: unauthorized — set {TOKEN_VAR} to a token the server knows", 401) from exc
+                raise A2AError(f"{self.url}: unauthorized — the server does not accept this token; run "
+                               "`bridge-a2a doctor`, or ask its operator for a new invite and `bridge-a2a pair` "
+                               "again", 401) from exc
             if 300 <= exc.code < 400:
                 raise A2AError(f"{where}: redirect ({exc.code}) refused — the token stays with the URL you "
                                f"named; point {URL_VAR} at the final address", exc.code) from exc
@@ -1252,7 +1254,9 @@ class Client:
             return
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
-                raise A2AError(f"{self.url}: unauthorized — set {TOKEN_VAR} to a token the server knows", 401) from exc
+                raise A2AError(f"{self.url}: unauthorized — the server does not accept this token; run "
+                               "`bridge-a2a doctor`, or ask its operator for a new invite and `bridge-a2a pair` "
+                               "again", 401) from exc
             if exc.code in (404, 405, 501):
                 task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs)
                 yield "task", task
