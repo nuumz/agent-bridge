@@ -178,3 +178,24 @@ receiver's `--include-peer-tasks` (every `a2a:*` turn is already judged on write
 A. per-client origin (8.4) · B. phase 2 admission + requeue · C. phase 3 remotes file, `--to`, per-node busy key ·
 D. describe (8.3) · E. route judge (8.1) · F. host choice and owner-host patch apply (8.2). Each with a test that
 fails without it; PROTOCOL §10.4 + schema + vectors for every new header, metadata key, error and method.
+
+## 9. Pairing (user, 2026-12-07: "easy, and the strongest security")
+
+Exchanging a certificate and a token by hand was the step people got wrong. `bridge-a2a invite <client>` on the
+serving machine prints one string, `a2a://host:port/CODE#FP`; `bridge-a2a pair '<string>'` on the other does the rest.
+
+- **The server is authenticated by the string.** FP is the first 80 bits of the SHA-256 of the server's certificate.
+  `pair` fetches the certificate, refuses unless it matches (a man in the middle presents another — nothing is sent),
+  and pins it under `state/a2a/remote-certs/` as the *only* CA the client accepts for that host from then on.
+- **The client is authenticated by the code.** 8 characters (~39.6 bits), single use, 10 minutes, only its hash stored
+  (`state/a2a/pairings.json`, 0600); ten wrong codes void every pending one, a good one resets the count. `POST /pair`
+  is served only over TLS and answers the client's token (rotated if it had one, origin kept; `invite --peer` sets
+  it) with the server's families and name.
+- **The pin only changes on success.** The certificate is tried from a trial file and becomes the pin only when the
+  code was accepted; the node name is the client's (`--node`, else the address), never the server's, and never
+  overwrites a node at another address, even with `--node` (`remote remove` it first). A TLS server may start with no clients: pairing adds them.
+- **Certificate:** a self-signed one with the LAN IP in `subjectAltName` (README has the `openssl` line); a CA-issued
+  leaf works too (the pin is a partial-chain anchor). IPv6 addresses cannot be paired yet.
+- **Nothing secret lands on the client's disk.** `pair` registers the remote node (URL and families) and prints the
+  token once as `export AGENT_BRIDGE_A2A_TOKEN_<NODE>=…` — the env-only rule of §8.5 C holds.
+- The string is a credential for ten minutes: pass it like a password, over a channel you trust.

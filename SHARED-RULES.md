@@ -617,7 +617,9 @@ whatever its env says.
   bin/ask-claude      = ask-agent claude        bin/ask-cursor  = ask-agent cursor
   bin/ask-copilot     = ask-agent copilot       bin/ask-codex   = ask-agent codex       bin/ask-agy = ask-agent agy
   bin/bridge-a2a      A2A transport: `serve` (the bridge as an Agent2Agent agent over HTTP, loopback + bearer tokens),
-                      `send` (the client `ask-agent a2a` runs), `client add|list|remove`, `remote add|list|remove`
+                      `send` (the client `ask-agent a2a` runs), `client add|list|remove`, `remote add|list|remove`,
+                      `invite <client>` / `pair <string>` (one-step pairing: cert pinned by fingerprint, one-time
+                      code for a token; state/a2a/pairings.json 0600, state/a2a/remote-certs/),
                       (the nodes dispatch may send to), `card`, `stop`, `status`
   bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)
                       · a2a.py (the A2A ↔ board mapping, server handler and client)

@@ -11,6 +11,9 @@
     bridge-a2a remote add <node> --url URL --families claude[,cursor] | list | remove <node>
                                      the remotes dispatch may send to (state/a2a/remotes.json: URL and families; the
                                      token their operator issued you goes in AGENT_BRIDGE_A2A_TOKEN_<NODE>, env only)
+    bridge-a2a invite <client> [--peer] [--ttl 600] server: print a one-time pairing string (TLS server only)
+    bridge-a2a pair 'a2a://host:port/CODE#FP' [--node N]   client: verify + pin the server's cert, get a token,
+                                     register the remote node; the token is printed once, never stored
     bridge-a2a card [--url URL]      print a remote agent's card (default: the local server's)
     bridge-a2a send [--url URL | --remote NODE] [--to FAMILY] [--mode ask|plan|write] [--shape S] [--context ID|last] [--model M]
                     [--add-dir D]... [--admission] [--timeout 900] [--poll 2] -- "<prompt>"
@@ -38,6 +41,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import urllib.parse
 import os
 import select
 import signal
@@ -86,9 +91,10 @@ def serve(o) -> int:
         print(f"bridge-a2a: no such dir: {o.dir}", file=sys.stderr)
         return 2
     clients = a2a.load_clients()
-    if o.bind not in LOOPBACK and not clients:
-        print("bridge-a2a: a non-loopback bind needs at least one client token — `bridge-a2a client add <name>` first",
-              file=sys.stderr)
+    if o.bind not in LOOPBACK and not clients and not o.cert:
+        # with TLS a fresh server may start empty: `bridge-a2a invite` adds clients by pairing
+        print("bridge-a2a: a non-loopback bind needs TLS (--cert/--key) or at least one client token — "
+              "`bridge-a2a client add <name>` first", file=sys.stderr)
         return 2
     if bool(o.cert) != bool(o.key):
         print("bridge-a2a: --cert and --key go together", file=sys.stderr)
@@ -110,6 +116,7 @@ def serve(o) -> int:
     a2a.SERVER_STATE.write_text(json.dumps({"pid": os.getpid(), "url": cfg.url, "bind": o.bind,
                                             "port": srv.server_port, "families": families, "dir": str(workdir),
                                             "allow_write": o.allow_write, "clients": sorted(clients),
+                                            "cert": str(Path(o.cert).resolve()) if o.cert else None,
                                             "started": int(time.time())}, indent=2) + "\n")
     print(f"[a2a] {cfg.name} listening at {cfg.url} — peers {','.join(families)}, dir {workdir}, "
           f"write {'allowed' if o.allow_write else 'refused'}, clients {', '.join(sorted(clients)) or 'none'}",
@@ -209,6 +216,72 @@ def card(o) -> int:
     except a2a.A2AError as exc:
         print(f"bridge-a2a: {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+# ----------------------------------------------------------------------------- pairing (docs/FEDERATION.md §9)
+def invite(o) -> int:
+    """Server side: a one-line pairing string for `client` — the running server's address, its certificate's
+    fingerprint and a one-time code (10 min, single use). Show it to the other machine's operator; nothing else."""
+    st = load_server_state()
+    if not alive(st.get("pid")):
+        print("bridge-a2a: no server running — `bridge-a2a serve --bind <ip> --cert C --key K --detach` first",
+              file=sys.stderr)
+        return 1
+    if not st.get("cert"):
+        print("bridge-a2a: pairing needs a TLS server (serve --cert/--key) — or this server was started before pairing "
+              "existed: restart it", file=sys.stderr)
+        return 2
+    parts = urllib.parse.urlsplit(st["url"])
+    if parts.hostname in ("0.0.0.0", "::") or ":" in (parts.hostname or ""):
+        print(f"bridge-a2a: the server announces {parts.hostname}, which the other machine cannot dial — serve with "
+              "--bind <this machine's IPv4 address> (or --url https://<it>:<port>)", file=sys.stderr)
+        return 2
+    try:
+        fp = a2a.cert_fingerprint(Path(st["cert"]).read_text(encoding="utf-8"))[:a2a.FP_LEN]
+        code = a2a.pair_start(o.client, o.ttl, peer=True if o.peer else None)
+    except (OSError, ValueError) as exc:
+        print(f"bridge-a2a: {exc}", file=sys.stderr)
+        return 2
+    print(f"on the other machine (valid {o.ttl // 60} min, once; pass it like a password):\n\n"
+          f"  bridge-a2a pair 'a2a://{parts.hostname}:{parts.port or 443}/{code}#{fp}'\n")
+    return 0
+
+
+def pair(o) -> int:
+    """Client side: verify the server's certificate against the pairing string, pin it, trade the code for a token,
+    and register the server as a remote node. The token is printed once for your shell — never written to disk."""
+    m = re.match(r"a2a://([^/:#\s]+):(\d+)/", (o.pairing or "").strip())
+    if not m:
+        print("bridge-a2a: a pairing string looks like a2a://192.168.1.35:8411/ABCD-EFGH#<20 hex digits>",
+              file=sys.stderr)
+        return 2
+    url = f"https://{m.group(1)}:{m.group(2)}"
+    # the node name is this machine's choice — never the server's: a server named like an existing node must not take
+    # its URL (and with it that node's token)
+    node = o.node or re.sub(r"[^a-z0-9]+", "-", m.group(1).lower()).strip("-")
+    existing = a2a.load_remotes().get(node)
+    clash = [n for n in a2a.load_remotes() if n != node and a2a_node_token_var(n) == a2a_node_token_var(node)]
+    if not a2a.NODE_NAME.fullmatch(node) or clash or (existing and existing["url"] != url):
+        print(f"bridge-a2a: node name {node!r} is taken by another address or invalid — pass another --node <name>, "
+              f"or `bridge-a2a remote remove {node}` first", file=sys.stderr)
+        return 2
+    try:
+        got = a2a.pair_with(o.pairing)
+    except a2a.A2AError as exc:
+        print(f"bridge-a2a: {exc}", file=sys.stderr)
+        return 1
+    var = a2a_node_token_var(node)
+    families = [f for f in (got.get("families") or []) if isinstance(f, str)]
+    try:
+        a2a.save_remote(node, got["url"], families)
+        saved = f"remote node {node!r} ({', '.join(families)})"
+    except ValueError as exc:                            # the token is issued already: still hand it over
+        saved = f"the remote node could not be saved ({exc}) — `bridge-a2a remote add {node} --url {got['url']} ...`"
+    print(f"paired with {got['url']} as client {got.get('client')}; certificate pinned; {saved}.\n"
+          f"Put this in the environment of the shell that runs ask-agent / dispatch (shown once, never stored here):"
+          f"\n\n  export {var}={got['token']}\n  export AGENT_BRIDGE_A2A_NODE={node}"
+          "   # optional: makes `ask-agent a2a` use this node\n")
     return 0
 
 
@@ -469,6 +542,11 @@ def main() -> int:
     p = sub.add_parser("card"); p.add_argument("--url")
     p.add_argument("--pin", action="store_true", help="TOFU-pin the card SHA-256 fingerprint in state/a2a/card-pins.json")
     p.add_argument("--unpin", action="store_true", help="remove the saved TOFU pin for --url")
+    p = sub.add_parser("invite", help="server: a one-time pairing string for a client (needs a TLS server)")
+    p.add_argument("client"); p.add_argument("--ttl", type=int, default=a2a.PAIR_TTL)
+    p.add_argument("--peer", action="store_true", help="the paired client's turns are origin=peer (as client add --peer)")
+    p = sub.add_parser("pair", help="client: pair with a server from its invite string")
+    p.add_argument("pairing"); p.add_argument("--node", help="the remote's node name here (default: its host name)")
     r = sub.add_parser("remote").add_subparsers(dest="rcmd", required=True)
     ra = r.add_parser("add", help="URL and families only; the token goes in AGENT_BRIDGE_A2A_TOKEN_<NODE>")
     ra.add_argument("node"); ra.add_argument("--url", required=True)
@@ -490,7 +568,7 @@ def main() -> int:
     p.add_argument("--timeout", type=float, default=900); p.add_argument("--poll", type=float, default=2.0)
     o = ap.parse_args()          # options before `--`, the prompt after it (what the a2a adapter sends)
     return {"serve": serve, "stop": stop, "status": status, "client": client, "card": card, "send": send,
-            "remote": remote}[o.cmd](o)
+            "remote": remote, "invite": invite, "pair": pair}[o.cmd](o)
 
 
 if __name__ == "__main__":

@@ -125,6 +125,8 @@ class Server(unittest.TestCase):
                         mock.patch.object(a2a, "LAST_CONTEXT", a2a_dir / "last-context.json"),
                         mock.patch.object(core, "QUOTA_DIR", state / "quota"),    # admission reads quota marks
                         mock.patch.object(a2a, "REMOTES", a2a_dir / "remotes.json"),
+                        mock.patch.object(a2a, "PAIRINGS", a2a_dir / "pairings.json"),
+                        mock.patch.object(a2a, "REMOTE_CERTS", a2a_dir / "remote-certs"),
                         mock.patch.dict(os.environ, {"HOME": str(self.home), "USER": "tester"})]
         for p in self.patches:                           # cleanups run last-in first-out: the replier threads are
             p.start()                                    # joined, then the server and the board close, then the
@@ -354,6 +356,130 @@ class Server(unittest.TestCase):
         self.assertTrue(self.closed(plain))
         with self.assertRaises(a2a.A2AError):           # the client refuses a bad cert instead of sending the token
             a2a.Client(f"https://127.0.0.1:{srv.server_port}", self.token, timeout=3).card()
+
+    # -- pairing (docs/FEDERATION.md §9): one string carries the cert's fingerprint and a one-time code
+    def tls_server(self) -> tuple[ThreadingHTTPServer, Path]:
+        tls = Path(self.tmp.name) / "tls"
+        tls.mkdir(exist_ok=True)
+        cert, key = tls / "cert.pem", tls / "key.pem"
+        made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+                               "-out", str(cert), "-days", "1", "-subj", "/CN=t",
+                               "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest(f"openssl cannot make a certificate here: {made.stderr.strip()[:200]}")
+        srv = a2a.make_server(self.cfg, "127.0.0.1", 0, quiet=True, cert=str(cert), key=str(key))
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return srv, cert
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_pairing_pins_the_certificate_issues_a_token_once_and_the_pin_is_what_the_client_trusts(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        code = a2a.pair_start("laptop")
+        got = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}")
+        self.assertEqual((got["client"], got["families"]), ("laptop", ["claude", "cursor"]))
+        self.assertEqual(a2a.load_clients()["laptop"], got["token"])
+        self.assertTrue(a2a.pinned_cert_path(got["url"]).is_file())
+        # the pinned cert is the client's CA for that host: an authenticated call verifies without any CA setup
+        with self.assertRaises(a2a.A2AError) as cm:
+            a2a.Client(got["url"], got["token"], timeout=5).get("a2a:laptop/1")
+        self.assertEqual(cm.exception.code, a2a.TASK_NOT_FOUND)
+        with self.assertRaises(a2a.A2AError):                      # used once
+            a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_a_wrong_fingerprint_sends_nothing_and_wrong_codes_void_every_pending_one(self):
+        srv, cert = self.tls_server()
+        code = a2a.pair_start("laptop")
+        with self.assertRaises(a2a.A2AError) as cm:              # a man in the middle shows another certificate
+            a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{code}#{'0' * a2a.FP_LEN}")
+        self.assertIn("not the one the pairing string names", str(cm.exception))
+        self.assertFalse(a2a.pinned_cert_path(f"https://127.0.0.1:{srv.server_port}").exists())
+        self.assertNotIn("laptop", a2a.load_clients(), "the code was never sent")
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        for _ in range(a2a.PAIR_MAX_FAILS):                      # a guesser's budget
+            with self.assertRaises(a2a.A2AError):
+                a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/ZZZZ-ZZZZ#{fp}")
+        with self.assertRaises(a2a.A2AError):                     # the real code is void too now
+            a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}")
+        self.assertNotIn("laptop", a2a.load_clients())
+
+    def other_cert(self) -> str:
+        d = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(d / "k.pem"),
+                        "-out", str(d / "c.pem"), "-days", "1", "-subj", "/CN=t", "-addext",
+                        "subjectAltName=IP:127.0.0.1"], capture_output=True, check=True, timeout=60)
+        return (d / "c.pem").read_text()
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_the_pin_is_the_only_trust_and_a_failed_repair_leaves_it_in_place(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        got = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}")
+        pin = a2a.pinned_cert_path(got["url"])
+        before = pin.read_text()
+        with self.assertRaises(a2a.A2AError):                     # a mistyped code later: the old pin stays
+            a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/ZZZZ-ZZZZ#{fp}")
+        self.assertEqual(pin.read_text(), before)
+        self.assertEqual([p.name for p in pin.parent.iterdir()], [pin.name], "no trial file left behind")
+        pin.write_text(self.other_cert())                         # pinned to another certificate: refused
+        with self.assertRaises(a2a.A2AError):
+            a2a.Client(got["url"], got["token"], timeout=5).get("a2a:laptop/1")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_pairing_keeps_or_sets_a_clients_origin_and_never_promotes_a_peer(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('carol', peer=True)}#{fp}")
+        self.assertEqual(a2a.client_origin("carol"), "peer")
+        a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('carol')}#{fp}")   # re-pair: rotated
+        self.assertEqual(a2a.client_origin("carol"), "peer", "a rotation keeps the origin")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_pair_cli_never_lets_a_server_take_another_nodes_name(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        a2a.save_remote("127-0-0-1", "https://127.0.0.1:1", ["claude"])        # a node already named like it
+        code = a2a.pair_start("laptop")
+        p = subprocess.run([sys.executable, str(BIN / "bridge-a2a"), "pair",
+                            f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}"],
+                           capture_output=True, text=True, env=self.cli_env(), timeout=60)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(a2a.load_remotes()["127-0-0-1"]["url"], "https://127.0.0.1:1")
+        self.assertNotIn("laptop", a2a.load_clients(), "refused before the code was spent")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_pair_cli_registers_the_remote_and_prints_the_token_once_without_storing_it(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        code = a2a.pair_start("laptop")
+        p = subprocess.run([sys.executable, str(BIN / "bridge-a2a"), "pair",
+                            f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}", "--node", "desk"],
+                           capture_output=True, text=True, env=self.cli_env(), timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        token = a2a.load_clients()["laptop"]                     # the server's own record of what it issued
+        self.assertIn(f"export AGENT_BRIDGE_A2A_TOKEN_DESK={token}", p.stdout)
+        self.assertEqual(a2a.load_remotes()["desk"]["url"], f"https://127.0.0.1:{srv.server_port}")
+        client_files = [f for f in a2a.A2A_DIR.rglob("*") if f.is_file() and f.name not in ("clients.json",)]
+        self.assertFalse(any(token in f.read_text(errors="replace") for f in client_files),
+                         "the client side never writes the token")
+
+    def test_an_expired_code_is_refused_and_plain_http_off_loopback_never_pairs(self):
+        code = a2a.pair_start("laptop", ttl=-1)
+        with self.assertRaises(a2a.RpcError):
+            a2a.pair_claim(code)
+        self.assertEqual(oct(a2a.PAIRINGS.stat().st_mode & 0o777), "0o600")
+        self.assertNotIn(code.replace("-", ""), a2a.PAIRINGS.read_text(), "only the code's hash is stored")
+        valid = a2a.pair_start("laptop")                          # a good code, so only the transport rule refuses
+        with mock.patch.object(self.srv, "server_address", ("192.168.1.9", self.srv.server_port)):
+            req = urllib.request.Request(self.url + "/pair", data=json.dumps({"code": valid}).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(cm.exception.code, 403)
+        self.assertNotIn("laptop", a2a.load_clients(), "no token over plain HTTP off loopback")
 
     def test_a_batch_holds_one_to_thirty_two_requests(self):
         one = {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": "a2a:alice/1"}}

@@ -211,6 +211,19 @@ export AGENT_BRIDGE_A2A_TOKEN_DESK=…   # the token their `client add` printed;
 bridge-board dispatch --watch 10      # an `any` task crosses only when no local family is free and a node is free
 ```
 
+Across a LAN, pairing replaces the token and certificate handling above with one string:
+
+```bash
+# on the machine that answers: a TLS certificate for its LAN address (the IP must be in subjectAltName)
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem \
+  -subj "/CN=agent-bridge" -addext "subjectAltName=IP:192.168.1.35"
+bridge-a2a serve --bind 192.168.1.35 --cert cert.pem --key key.pem --peers claude -d ~/src/myrepo --detach
+bridge-a2a invite laptop              # prints: bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
+
+# on the machine that asks: verifies and pins the server's certificate, gets a token, registers the remote
+bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'      # prints the export line for its token
+```
+
 How dispatch decides what crosses, the one-hop rule and the route judge are in [docs/FEDERATION.md](docs/FEDERATION.md).
 
 A client sees only its own topic, never chooses the directory, and gets `write` only if the server was started with
