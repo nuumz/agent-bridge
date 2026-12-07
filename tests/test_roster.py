@@ -260,7 +260,8 @@ class Assigned(unittest.TestCase):
         def peer(p, conv):
             return (5, "[[ASK]] which spec?") if "design-critic" in conv else (0, "a finding")
 
-        _, _, _, report, _ = self.run_panel("design-critic=claude,as-built-realist", "claude", peer, "--no-cross")
+        _, _, _, report, _ = self.run_panel("design-critic=claude,as-built-realist", "claude", peer, "--no-cross",
+                                            "--allow-single")     # an ask-back is no voice: one answer needs this
         self.assertIn('`ask-agent claude --conv panel-p-design-critic-claude "<answer>"`', report)
 
 

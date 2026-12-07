@@ -232,8 +232,11 @@ class Run(unittest.TestCase):
         bp = bp or _load("bridge-panel")
         calls = []
 
+        self.prompts = {}
+
         def ask(peer, conv, prompt, o, *a, **k):
             calls.append((peer, conv))
+            self.prompts[conv] = prompt            # the last prompt per thread (the leader's: its synthesis)
             return peer_fn(peer, conv)
 
         err = io.StringIO()
@@ -267,6 +270,7 @@ class Run(unittest.TestCase):
                 contextlib.redirect_stderr(err),
             ):
                 rc = bp.main()
+            self.err = err.getvalue()
             out = root / "panel" / "p"
             status = (
                 json.loads((out / "status.json").read_text())
@@ -379,6 +383,66 @@ class Run(unittest.TestCase):
         self.assertEqual(status["answered"], {"as-built-realist": "claude"})
         self.assertEqual(report, "")
 
+    def test_an_ask_back_is_no_voice_and_the_abort_says_how_to_answer_it(self):
+        def peer(p, conv):
+            if conv.endswith("-leader"):
+                return 0, plan_json("as-built-realist", "design-critic")
+            return (5, "No env named.\n[[ASK]] which environment?") if "design-critic" in conv else (0, "a finding")
+
+        rc, _, status, report, _, _ = self.run_panel("as-built-realist,design-critic=claude", "claude", peer,
+                                                     "--no-cross")
+        self.assertEqual((rc, report), (4, ""))                 # one answer and one question: below two
+        self.assertEqual(status["asked_back"], ["design-critic"])
+        self.assertIn("only 1 role(s) answered (as-built-realist)", self.err)
+        self.assertIn("Asked back: design-critic: which environment? — answer: "
+                      '`ask-agent claude --conv panel-p-design-critic-claude "<answer>"`', self.err)
+        self.assertIn("pass --allow-single", self.err)                    # one answer stands: it may be enough
+
+        rc, _, _, _, _, _ = self.run_panel("as-built-realist,design-critic=claude", "claude",
+                                           lambda p, c: (0, plan_json("as-built-realist", "design-critic"))
+                                           if c.endswith("-leader") else (5, "[[ASK]] which env?"), "--no-cross")
+        self.assertEqual(rc, 4)
+        self.assertNotIn("--allow-single", self.err)                      # no answer: it would abort as well
+        self.assertIn("Re-run when the peer is back", self.err)
+
+    def test_an_ask_back_is_left_out_of_cross_examination_and_the_cross_model_check(self):
+        def peer(p, conv):
+            if conv.endswith("-leader"):
+                return 0, plan_json("as-built-realist", "design-critic", "reliability-critic")
+            return (5, "[[ASK]] which env?") if "reliability-critic" in conv else (0, "a finding")
+
+        rc, calls, status, report, row, _ = self.run_panel(
+            "as-built-realist,design-critic=claude,reliability-critic=copilot", "claude,copilot", peer)
+        self.assertEqual(rc, 0)
+        self.assertEqual(status["asked_back"], ["reliability-critic"])
+        self.assertEqual([c for c in calls if "reliability-critic" in c[1]],
+                         [("copilot", "panel-p-reliability-critic")])    # its thread keeps its question last
+        self.assertEqual(sum("design-critic" in c[1] for c in calls), 2)        # an answer is cross-examined
+        self.assertIn("No cross-model view", report)          # the copilot role asked; every answer ran on claude
+        self.assertEqual(row.call_args.args[-1], ["reliability-critic"])
+        self.assertNotIn("which env?", self.prompts["panel-p-leader"])   # the synthesis never reads it as a finding
+        self.assertNotIn("reliability-critic", row.call_args.args[2])     # nor does the record's role list
+
+    def test_a_fallback_that_asked_back_is_not_listed_as_answering(self):
+        def peer(p, conv):
+            if conv.endswith("-leader"):
+                return 0, plan_json("as-built-realist", "design-critic", "reliability-critic")
+            if "reliability-critic" in conv:
+                return (1, "boom") if p == "copilot" else (5, "[[ASK]] which env?")
+            return 0, "a finding"
+
+        rc, _, status, report, _, _ = self.run_panel(
+            "as-built-realist,design-critic=claude,reliability-critic=copilot", "claude,copilot", peer, "--no-cross")
+        self.assertEqual((rc, status["asked_back"]), (0, ["reliability-critic"]))
+        self.assertNotIn("Roles answered by their fallback peer", report)
+
+    def test_the_ledger_row_names_who_asked_back(self):
+        bp = _load("bridge-panel")
+        o = argparse.Namespace(name="p", peers="claude", fix=False, no_cross=True, agreement="")
+        with mock.patch.object(bp.ledger, "record") as record:
+            bp.ledger_row(o, "k", {"a": "f", "b": "q"}, {"a": "claude"}, {}, {}, 0, 0.0, asked_back=["b"])
+        self.assertEqual(record.call_args.args[0]["asked_back"], ["b"])
+
     def test_with_enough_answers_a_pass_is_reported_and_kept_out_of_the_record(self):
         def peer(p, conv):
             if conv.endswith("-leader"):
@@ -433,6 +497,16 @@ class Mark(unittest.TestCase):
             self.assertIn("passed on panel 'p'", err.getvalue())
             self.assertEqual([r["type"] for r in ledger.rows()], ["panel"])
 
+    def test_a_role_that_asked_back_cannot_be_marked(self):
+        plan = _load("bridge-plan")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ledger, "LEDGER", Path(d) / "l.jsonl"):
+            ledger.record({"type": "panel", "name": "p", "kind": "review-change", "rc": 4,
+                           "answered": {"design-critic": "claude"}, "asked_back": ["design-critic"]})
+            o = argparse.Namespace(target="p", role="design-critic", kept=1, rejected=0, note=None)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(plan.mark(o), 2)
+            self.assertIn("asked back on panel 'p' — a question has no findings", err.getvalue())
+
 
 class Backfill(unittest.TestCase):
     def test_a_rebuilt_panel_row_keeps_who_passed_and_who_was_added(self):
@@ -448,6 +522,7 @@ class Backfill(unittest.TestCase):
                         "answered": {"as-built-realist": "claude"},
                         "passed": {"design-critic": "outside"},
                         "requested": {"design-critic": "why"},
+                        "asked_back": ["spec-reader"],
                     }
                 )
             )
@@ -462,7 +537,8 @@ class Backfill(unittest.TestCase):
                 ledger.backfill()
                 row = next(r for r in ledger.rows() if r.get("type") == "panel")
         self.assertEqual(
-            (row["passed"], row["requested"]), (["design-critic"], ["design-critic"])
+            (row["passed"], row["requested"], row["asked_back"]),
+            (["design-critic"], ["design-critic"], ["spec-reader"]),
         )
 
 
