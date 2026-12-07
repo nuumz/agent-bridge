@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ["AGENT_BRIDGE_KEYCHAIN"] = "off"   # bridgelib.vault: never the user's Keychain from a test
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402

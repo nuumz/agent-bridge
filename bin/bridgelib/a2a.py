@@ -48,7 +48,7 @@ BRIDGE_VERSION = "1.0"          # this transport's own version (the envelope sta
 A2A_DIR = STATE / "a2a"
 CLIENTS = A2A_DIR / "clients.json"            # {"<name>": "<token>" | {"token", "origin": "peer"}} — mode 0600
 SERVER_STATE = A2A_DIR / "server.json"        # the running server: pid, url, families, workdir
-REMOTES = A2A_DIR / "remotes.json"            # {node: {"url", "families": [...]}} — outbound; no token (env only)
+REMOTES = A2A_DIR / "remotes.json"            # {node: {"url", "families": [...]}} — outbound; tokens: bridgelib.vault
 PAIRINGS = A2A_DIR / "pairings.json"          # {"pending": {sha256(code): {"client", "expires"}}, "fails": n} — 0600
 REMOTE_CERTS = A2A_DIR / "remote-certs"       # <host>_<port>.pem: a paired server's certificate, pinned (the only CA)
 PAIR_TTL, PAIR_MAX_FAILS, FP_LEN = 600, 10, 20  # a code lives 10 min; 10 wrong codes void every pending one; 80-bit pin
@@ -339,9 +339,8 @@ NODE_NAME = CLIENT_NAME                        # a node is named like a client: 
 
 def load_remotes(path: Path | None = None) -> dict[str, dict]:
     """The remotes this machine sends to (docs/FEDERATION.md §6): {node: {"url", "families"}}. An entry without an
-    http(s) URL or one family is left out — it could not be sent to. The file holds no secret: a node's token lives
-    only in the environment as AGENT_BRIDGE_A2A_TOKEN_<NODE> (core.a2a_node_token_var), which every peer's
-    environment drops — on disk, any process of this user (a peer's `cat` included) could read it."""
+    http(s) URL or one family is left out — it could not be sent to. The file holds no secret: a node's token is in
+    the macOS Keychain or AGENT_BRIDGE_A2A_TOKEN_<NODE> (bridgelib.vault), never in a file a peer could `cat`."""
     try:
         data = json.loads((path or REMOTES).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -452,6 +451,19 @@ def pair_claim(code: str) -> tuple[str, bool | None]:
         data["fails"] = 0
         save_clients(data, PAIRINGS)
     return entry["client"], entry.get("peer")
+
+
+def lan_ip() -> str | None:
+    """This machine's address on its default route (a UDP connect sends no packet), or None offline."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))                  # TEST-NET-1: never routed, only used to pick the interface
+        ip = s.getsockname()[0]
+        return None if ip.startswith(("0.", "127.")) else ip
+    except OSError:
+        return None
+    finally:
+        s.close()
 
 
 def pinned_cert_path(url: str) -> Path:

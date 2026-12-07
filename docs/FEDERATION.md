@@ -67,7 +67,7 @@ Test: `tests/test_routing_and_closure.py` — each requester class stays queued,
 
 - The adapter forwards `--to` (today the remote always runs its first `--peers` family).
 - `~/.agent-bridge/state/a2a/remotes.json` via `bridge-a2a remote add|list|remove` — as built, URL and families only;
-  each token stays in the environment (`AGENT_BRIDGE_A2A_TOKEN_<NODE>`) and reaches only its node's a2a run.
+  each token is in the macOS Keychain or `AGENT_BRIDGE_A2A_TOKEN_<NODE>` (§9) and reaches only its node's a2a run.
 - A busy key per node that keeps the identity `a2a:task<N>` (PROTOCOL §2 and `is_turn_run` unchanged) and records the
   node on the claimed task.
 - Default-deny egress for a new remote (G5), through policy.json rather than a second rule list — **not built**: today
@@ -157,8 +157,8 @@ receiver's `--include-peer-tasks` (every `a2a:*` turn is already judged on write
   that `dispatch` honours — no fallback to a busy or out-of-quota remote. The check runs before the post, not inside
   its transaction: two racing senders both get in and the second waits in the queue (today's behaviour).
 - **C** several remotes — built: `bridge-a2a remote add|list|remove` (`remotes.json`: URL and families; each token
-  only in the environment as `AGENT_BRIDGE_A2A_TOKEN_<NODE>` — a first version kept it in the file, which a blank
-  review showed any peer could `cat` or use by dropping the hop marker, so it never touches disk);
+  in `AGENT_BRIDGE_A2A_TOKEN_<NODE>`, since §9 also the macOS Keychain — a first version kept it in the file, which a
+  blank review showed any peer could `cat` or use by dropping the hop marker, so it never touches a plain file);
   `dispatch` keeps one run per node (`tasks.node`, busy mark `a2a@<node>`), picks the node's family for the task's
   kind as `--to`, and the adapter sends `--remote <node>`; that run alone gets the node's token as
   `AGENT_BRIDGE_A2A_TOKEN` (`A2A.run_env`), and a node whose token is not in dispatch's environment is skipped; run
@@ -194,8 +194,18 @@ serving machine prints one string, `a2a://host:port/CODE#FP`; `bridge-a2a pair '
 - **The pin only changes on success.** The certificate is tried from a trial file and becomes the pin only when the
   code was accepted; the node name is the client's (`--node`, else the address), never the server's, and never
   overwrites a node at another address, even with `--node` (`remote remove` it first). A TLS server may start with no clients: pairing adds them.
-- **Certificate:** a self-signed one with the LAN IP in `subjectAltName` (README has the `openssl` line); a CA-issued
+- **Certificate:** a self-signed one with the LAN IP in `subjectAltName` (`serve --lan` makes one); a CA-issued
   leaf works too (the pin is a partial-chain anchor). IPv6 addresses cannot be paired yet.
-- **Nothing secret lands on the client's disk.** `pair` registers the remote node (URL and families) and prints the
-  token once as `export AGENT_BRIDGE_A2A_TOKEN_<NODE>=…` — the env-only rule of §8.5 C holds.
+- **The token goes to the macOS Keychain, not a file or a shell.** (user, 2026-12-07: exporting meant restarting the
+  CLI.) `pair` stores it under `agent-bridge-a2a / <node>` through Security.framework (`bridgelib.vault`, ctypes — never
+  on a command line), and `ask-agent a2a` / dispatch read it when they send: nothing to export, nothing to restart.
+  With exactly one remote, `ask-agent a2a` uses it without `AGENT_BRIDGE_A2A_NODE`. The item trusts only the Python
+  that wrote it, so another program reading it (a peer's `security find-generic-password`) makes macOS ask the user;
+  code run by that same Python is trusted alike — the Keychain narrows who reads a token silently, it is no wall
+  against code this user runs with it (neither is the environment: `ps -E`). `AGENT_BRIDGE_A2A_TOKEN_<NODE>` still
+  overrides, and is the store off macOS (`pair --print-token`). `remote token <node>` stores a token given by hand;
+  `remote remove` drops it with the pin.
+- **`serve --lan`** binds the LAN address and serves TLS with a certificate it makes for that address (once; again only
+  when the address changed). **`doctor [node]`** checks the server (running, address, certificate expiry and SAN,
+  macOS firewall) and each remote (pin, token, TLS reachability, token accepted) and prints the fix for each failure.
 - The string is a credential for ten minutes: pass it like a password, over a channel you trust.

@@ -10,7 +10,10 @@
                                      turns origin=peer (default user: you issued the token)
     bridge-a2a remote add <node> --url URL --families claude[,cursor] | list | remove <node>
                                      the remotes dispatch may send to (state/a2a/remotes.json: URL and families; the
-                                     token their operator issued you goes in AGENT_BRIDGE_A2A_TOKEN_<NODE>, env only)
+                                     token is in the macOS Keychain — `pair`, or `remote token <node>`)
+    bridge-a2a remote token <node>   store a token given by hand in the Keychain (asks, not echoed)
+    bridge-a2a serve --lan ...       bind the LAN address with TLS, making the certificate if needed
+    bridge-a2a doctor [node]         check the server and each remote end to end; prints the fix for each failure
     bridge-a2a invite <client> [--peer] [--ttl 600] server: print a one-time pairing string (TLS server only)
     bridge-a2a pair 'a2a://host:port/CODE#FP' [--node N]   client: verify + pin the server's cert, get a token,
                                      register the remote node; the token is printed once, never stored
@@ -40,19 +43,24 @@ Spec of the mapping: docs/PROTOCOL.md §10.4. State: ~/.agent-bridge/state/a2a/.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import getpass
 import json
 import re
 import urllib.parse
 import os
 import select
 import signal
+import sqlite3
+import ssl
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib import a2a, protocol  # noqa: E402
+from bridgelib import a2a, protocol, vault  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (A2A_HOST_VAR, DISABLED, EXIT_BUSY, EXIT_NOT_SERVED, IDENTITY_VAR,  # noqa: E402
                             a2a_node_token_var, detach, hop_active)
@@ -77,7 +85,49 @@ def alive(pid: int | None) -> bool:
 
 
 # ----------------------------------------------------------------------------- serve / stop / status
+def lan_tls(o) -> int:
+    """`serve --lan`: bind this machine's LAN address and serve TLS with a certificate made for it (state/a2a/tls/,
+    365 days, the address in subjectAltName) — made once, made again only when the address changed. An explicit
+    --bind chooses the address (a VPN can own the default route); otherwise the default route's."""
+    if o.bind in ("0.0.0.0", "::"):
+        print("bridge-a2a: --lan needs one address a client can dial (and a certificate can name) — pass --bind "
+              "<this machine's LAN IP>, or leave --bind out", file=sys.stderr)
+        return 2
+    ip = o.bind if o.bind not in LOOPBACK else a2a.lan_ip()
+    if not ip:
+        print("bridge-a2a: --lan found no LAN address (no network?) — pass --bind <this machine's LAN IP>",
+              file=sys.stderr)
+        return 2
+    d = a2a.A2A_DIR / "tls"
+    cert, key = d / "cert.pem", d / "key.pem"
+    sans = {v for k, v in _cert_info(str(cert)).get("subjectAltName", ()) if k == "IP Address"} if cert.is_file() else set()
+    if ip not in sans or not key.is_file():
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        ext = d / "san.cnf"            # -config/-extensions, not -addext: stock macOS LibreSSL lacks -addext
+        ext.write_text(f"[req]\ndistinguished_name=dn\n[dn]\n[san]\nsubjectAltName=IP:{ip}\n", encoding="utf-8")
+        try:
+            made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
+                                   "-keyout", str(key), "-out", str(cert), "-subj", f"/CN=agent-bridge {ip}",
+                                   "-config", str(ext), "-extensions", "san"], capture_output=True, text=True)
+        except FileNotFoundError:
+            print("bridge-a2a: --lan needs openssl to make a certificate (or pass --cert/--key)", file=sys.stderr)
+            return 2
+        finally:
+            ext.unlink(missing_ok=True)
+        if made.returncode != 0:
+            print(f"bridge-a2a: openssl could not make a certificate: {made.stderr.strip()[:300]}", file=sys.stderr)
+            return 2
+        os.chmod(key, 0o600)
+        print(f"[a2a] new certificate for {ip} — clients paired with an older one pair again", file=sys.stderr)
+    print(f"[a2a] --lan: {ip}", file=sys.stderr)
+    o.bind, o.cert, o.key = ip, str(cert), str(key)
+    return 0
+
+
 def serve(o) -> int:
+    if getattr(o, "lan", False) and (rc := lan_tls(o)):
+        return rc
     families = [f for f in o.peers.split(",") if f]
     local = [n for n, a in ADAPTERS.items() if n not in DISABLED and not a.remote]
     bad = [f for f in families if f not in local]
@@ -271,43 +321,155 @@ def pair(o) -> int:
     except a2a.A2AError as exc:
         print(f"bridge-a2a: {exc}", file=sys.stderr)
         return 1
-    var = a2a_node_token_var(node)
     families = [f for f in (got.get("families") or []) if isinstance(f, str)]
     try:
         a2a.save_remote(node, got["url"], families)
         saved = f"remote node {node!r} ({', '.join(families)})"
     except ValueError as exc:                            # the token is issued already: still hand it over
         saved = f"the remote node could not be saved ({exc}) — `bridge-a2a remote add {node} --url {got['url']} ...`"
-    print(f"paired with {got['url']} as client {got.get('client')}; certificate pinned; {saved}.\n"
-          f"Put this in the environment of the shell that runs ask-agent / dispatch (shown once, never stored here):"
-          f"\n\n  export {var}={got['token']}\n  export AGENT_BRIDGE_A2A_NODE={node}"
-          "   # optional: makes `ask-agent a2a` use this node\n")
+    stored = False
+    if vault.available() and not o.print_token:
+        try:
+            vault.put(node, got["token"])
+            stored = True
+        except OSError as exc:
+            print(f"bridge-a2a: the Keychain did not take the token ({exc}) — printing it instead", file=sys.stderr)
+    print(f"paired with {got['url']} as client {got.get('client')}; certificate pinned; {saved}.")
+    if stored:
+        print(f"token stored in the macOS Keychain ({vault.SERVICE} / {node}) — ready now, nothing to export.\n"
+              f"Check it: bridge-a2a doctor {node}\nUse it:   ask-agent a2a \"<question>\"")
+        if os.environ.get(a2a_node_token_var(node)):     # it would win over the new token: every call a 401
+            print(f"\nwarning: {a2a_node_token_var(node)} is set in this shell and overrides the Keychain — "
+                  f"`unset {a2a_node_token_var(node)}` (and drop it from your shell profile)", file=sys.stderr)
+    else:
+        print(f"Put this in the environment of the shell that runs ask-agent / dispatch (shown once, never stored):"
+              f"\n\n  export {a2a_node_token_var(node)}={got['token']}\n")
     return 0
+
+
+# ----------------------------------------------------------------------------- doctor
+def _cert_info(path: str) -> dict:
+    try:
+        return ssl._ssl._test_decode_cert(path)        # noqa: SLF001 — stdlib's own PEM decoder, read-only
+    except (OSError, ssl.SSLError, AttributeError):
+        return {}
+
+
+def _python_app() -> str:
+    """The executable macOS's application firewall sees for this interpreter (a framework build's Python.app)."""
+    app = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    return str(app.resolve()) if app.exists() else os.path.realpath(sys.executable)
+
+
+def doctor(o) -> int:
+    """Check, end to end, what pairing and sending need on this machine, and say how to fix what is not right."""
+    bad = 0
+
+    def line(ok: bool, what: str, fix: str = "") -> None:
+        nonlocal bad
+        bad += not ok
+        print(f"  {'ok ' if ok else 'FIX'}  {what}" + (f"\n         → {fix}" if fix and not ok else ""))
+    st = load_server_state()
+    if st and not o.node:
+        print("server")
+        line(alive(st.get("pid")), f"running ({st.get('url')}, pid {st.get('pid')})", "bridge-a2a serve --lan --detach")
+        host = urllib.parse.urlsplit(st.get("url", "")).hostname or ""
+        if host not in LOOPBACK:
+            ip = a2a.lan_ip()
+            line(ip == host, f"bound to this machine's current LAN address ({host}; now {ip})",
+                 "the address changed: bridge-a2a stop && bridge-a2a serve --lan --detach")
+        cert = st.get("cert")
+        line(bool(cert), "TLS (needed to pair and to keep tokens off the wire)", "serve --lan creates a certificate")
+        if cert:
+            info = _cert_info(cert)
+            left = (ssl.cert_time_to_seconds(info["notAfter"]) - time.time()) / 86400 if info.get("notAfter") else -1
+            line(left > 14, f"certificate valid for {max(0, int(left))} more days",
+                 "remove state/a2a/tls/ and run serve --lan again; every client pairs again")
+            sans = {v for k, v in info.get("subjectAltName", ()) if k == "IP Address"}
+            line(host in LOOPBACK or host in sans, f"certificate names {host} (subjectAltName {', '.join(sans) or '-'})",
+                 "serve --lan makes a certificate for the current address")
+        if sys.platform == "darwin" and host not in LOOPBACK:
+            sfw = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+            state = subprocess.run([sfw, "--getglobalstate"], capture_output=True, text=True).stdout
+            fw = subprocess.run([sfw, "--getappblocked", _python_app()], capture_output=True, text=True).stdout
+            # off: nothing to allow; block-all (state 2): no app is reachable, permitted or not
+            open_ = "State = 0" in state or ("State = 2" not in state and "permitted" in fw)
+            line(open_, "the macOS firewall lets other machines reach this Python",
+                 "bridge-a2a doctor prints this only — allow it in System Settings › Network › Firewall, or: sudo "
+                 f"/usr/libexec/ApplicationFirewall/socketfilterfw --add '{_python_app()}' --unblockapp '{_python_app()}'")
+        print(f"  ..   clients: {', '.join(sorted(a2a.load_clients())) or 'none yet (bridge-a2a invite <name>)'}")
+    remotes = a2a.load_remotes()
+    for node, r in sorted(remotes.items()):
+        if o.node and node != o.node:
+            continue
+        print(f"remote {node} ({r['url']})")
+        pinned = a2a.pinned_cert_path(r["url"]).is_file()
+        line(pinned or not r["url"].startswith("https://"), "certificate pinned", f"pair again: bridge-a2a pair '<string>'")
+        where = vault.where(node)
+        line(where in ("env", "keychain"), f"token ({where})",
+             "the Keychain refused (denied or locked): run this in a terminal and allow it" if where == "keychain-denied"
+             else f"pair again, or: bridge-a2a remote token {node} (asks for it, not echoed)")
+        try:
+            a2a.Client(r["url"], timeout=8).card()
+            line(True, "reachable over TLS, certificate as pinned")
+        except a2a.A2AError as exc:
+            line(False, f"reachable over TLS ({exc})", "check the address, the server, its firewall; or pair again")
+            continue
+        if where in ("env", "keychain"):
+            try:
+                a2a.Client(r["url"], vault.token(node), timeout=8).get("a2a:doctor/0")
+            except a2a.A2AError as exc:
+                line(exc.code != 401, "token accepted" if exc.code != 401 else "token accepted (401)",
+                     f"`unset {a2a_node_token_var(node)}`: a stale exported token wins over the Keychain" if where == "env"
+                     else "the server no longer knows this token: ask for a new invite and pair again")
+    if o.node and o.node not in remotes:
+        print(f"no remote {o.node!r}")
+        return 1
+    if not st and not remotes:
+        print("nothing set up: serve --lan + invite on the answering machine, pair on the asking one (README)")
+    print("all good" if not bad else f"{bad} thing(s) to fix")
+    return 1 if bad else 0
 
 
 # ----------------------------------------------------------------------------- remotes (outbound)
 def remote(o) -> int:
-    """The remotes `dispatch` may send to (docs/FEDERATION.md §6). The file holds the URL and families only: the token
-    the remote's operator gave you (their `client add`) goes in the environment of the shell that runs dispatch, as
-    AGENT_BRIDGE_A2A_TOKEN_<NODE> — never on disk, where any of your processes, a peer's included, could read it."""
+    """The remotes `dispatch` may send to (docs/FEDERATION.md §6). The file holds the URL and families only; a token
+    lives in the macOS Keychain (`pair`, or `remote token <node>` with it on stdin) or in AGENT_BRIDGE_A2A_TOKEN_<NODE>
+    — never in a file a peer could read."""
     if o.rcmd == "add":
         try:
             a2a.save_remote(o.node, o.url, [f.strip() for f in o.families.split(",") if f.strip()])
         except ValueError as exc:
             print(f"bridge-a2a: {exc}", file=sys.stderr)
             return 2
-        print(f"remote {o.node} added — dispatch may send it tasks for {o.families} once its shell has "
-              f"{a2a_node_token_var(o.node)}=<the token their `client add` printed>")
+        print(f"remote {o.node} added — give it its token: `bridge-a2a remote token {o.node}` (on stdin), or "
+              f"{a2a_node_token_var(o.node)} in the environment")
+        return 0
+    if o.rcmd == "token":
+        if o.node not in a2a.load_remotes():
+            print(f"bridge-a2a: no remote {o.node!r}", file=sys.stderr)
+            return 1
+        token = (getpass.getpass(f"token for {o.node} (not echoed): ") if sys.stdin.isatty()
+                 else sys.stdin.readline()).strip()
+        try:
+            if not token:
+                raise OSError("no token given")
+            vault.put(o.node, token)
+        except OSError as exc:
+            print(f"bridge-a2a: {exc}", file=sys.stderr)
+            return 2
+        print(f"token for {o.node} stored in the macOS Keychain")
         return 0
     if o.rcmd == "remove":
         if not a2a.drop_remote(o.node):
             print(f"bridge-a2a: no remote {o.node!r}", file=sys.stderr)
             return 1
-        print(f"remote {o.node} removed")
+        dropped = vault.delete(o.node)
+        print(f"remote {o.node} removed, with its pinned certificate" + (" and its Keychain token" if dropped else ""))
         return 0
     remotes = a2a.load_remotes()
     for node, r in sorted(remotes.items()):
-        print(f"{node}\t{r['url']}\t{','.join(r['families'])}")
+        print(f"{node}\t{r['url']}\t{','.join(r['families'])}\ttoken={vault.where(node)}")
     if not remotes:
         print("(no remotes)")
     return 0
@@ -332,7 +494,17 @@ def _read_stdin_prompt() -> str:
 def send(o) -> int:
     # one hop: inside a bridged run only the a2a run itself (what `ask-agent a2a` spawns) may talk to the remote —
     # a local peer with a shell must not make a second hop over the network with the operator's token
-    if hop_active() and boardlib.family(os.environ.get(IDENTITY_VAR, "")) != "a2a":
+    # A bridged run is recognised by its environment OR by a registered ancestor on the board — the one signal a peer
+    # cannot drop by unsetting a variable — and its identity is the registered one when there is one
+    try:
+        with contextlib.closing(boardlib.connect()) as conn:
+            found = boardlib.bridged_identity(conn)
+    except sqlite3.Error as exc:                     # fail closed with a reason, not a traceback
+        print(f"bridge-a2a: cannot read the board to tell who is sending ({exc}) — refusing", file=sys.stderr)
+        return 3
+    bridged = hop_active() or found is not None
+    who = found[0] if found else os.environ.get(IDENTITY_VAR, "")
+    if bridged and boardlib.family(who) != "a2a":
         print(f"bridge-a2a: refusing — inside a bridged run (one hop only; this is not the a2a run). "
               f"Do the work here.", file=sys.stderr)
         return 3
@@ -352,15 +524,16 @@ def send(o) -> int:
         print("bridge-a2a: empty prompt", file=sys.stderr)
         return 2
     deadline = time.time() + o.timeout
-    # the token is never on disk: the a2a run gets its node's as AGENT_BRIDGE_A2A_TOKEN (A2A.run_env); a person's shell
-    # names it AGENT_BRIDGE_A2A_TOKEN_<NODE>; a peer has neither (core.PRIVATE_ENV_*)
+    # a bridged run uses only the AGENT_BRIDGE_A2A_TOKEN its run was given (the a2a run: A2A.run_env) and never reads
+    # the Keychain; a person's shell uses the node's own token (environment, else the Keychain)
     token = os.environ.get(a2a.TOKEN_VAR)
-    if remote:
-        # a person's shell: only this node's own token — the generic one may be another remote's, and would be handed
-        # to this node's operator. Inside a bridged run the generic one is what run_env set for this node (or "")
-        token = os.environ.get(a2a_node_token_var(o.remote)) or (token if hop_active() else None)
-        if not token and not hop_active():
-            print(f"bridge-a2a: no token for {o.remote} — set {a2a_node_token_var(o.remote)}", file=sys.stderr)
+    if remote and not bridged:
+        # a person's shell: only this node's own token (environment, else the Keychain) — the generic one may be
+        # another remote's, and would be handed to this node's operator
+        token = vault.token(o.remote)
+        if not token:
+            print(f"bridge-a2a: no token for {o.remote} — pair again (`bridge-a2a pair`), or "
+                  f"`bridge-a2a remote token {o.remote}` with the token on stdin", file=sys.stderr)
             return 2
     cli = a2a.Client(url, token, timeout=max(5.0, min(30.0, float(o.timeout))), deadline=deadline)
     norm_url = url.rstrip("/")
@@ -530,6 +703,8 @@ def main() -> int:
     p.add_argument("--allow-write", action="store_true", help="accept metadata.mode=write (dispatch still needs --allow-write)")
     p.add_argument("--max-block", type=int, default=60, help="seconds a blocking message/send may wait")
     p.add_argument("--cert"); p.add_argument("--key")
+    p.add_argument("--lan", action="store_true",
+                   help="bind this machine's LAN address with TLS, making the certificate if needed (then: invite)")
     p.add_argument("--detach", action="store_true"); p.add_argument("--quiet", action="store_true")
     sub.add_parser("stop"); sub.add_parser("status")
     c = sub.add_parser("client").add_subparsers(dest="ccmd", required=True)
@@ -546,12 +721,17 @@ def main() -> int:
     p.add_argument("client"); p.add_argument("--ttl", type=int, default=a2a.PAIR_TTL)
     p.add_argument("--peer", action="store_true", help="the paired client's turns are origin=peer (as client add --peer)")
     p = sub.add_parser("pair", help="client: pair with a server from its invite string")
-    p.add_argument("pairing"); p.add_argument("--node", help="the remote's node name here (default: its host name)")
+    p.add_argument("pairing"); p.add_argument("--node", help="the remote's node name here (default: its address)")
+    p.add_argument("--print-token", action="store_true",
+                   help="print the token for your environment instead of storing it in the macOS Keychain")
     r = sub.add_parser("remote").add_subparsers(dest="rcmd", required=True)
     ra = r.add_parser("add", help="URL and families only; the token goes in AGENT_BRIDGE_A2A_TOKEN_<NODE>")
     ra.add_argument("node"); ra.add_argument("--url", required=True)
     ra.add_argument("--families", required=True, help="the remote's --peers, comma-separated (its card lists them)")
     r.add_parser("list"); r.add_parser("remove").add_argument("node")
+    r.add_parser("token", help="store a node's token in the macOS Keychain (read from stdin)").add_argument("node")
+    p = sub.add_parser("doctor", help="check this machine's server and remotes end to end; says what to fix")
+    p.add_argument("node", nargs="?", help="check one remote only")
     p = sub.add_parser("send")
     p.add_argument("prompt", nargs="*"); p.add_argument("--url")
     p.add_argument("--remote", help="a node from `bridge-a2a remote add`: its URL from the file, its token from "
@@ -568,7 +748,7 @@ def main() -> int:
     p.add_argument("--timeout", type=float, default=900); p.add_argument("--poll", type=float, default=2.0)
     o = ap.parse_args()          # options before `--`, the prompt after it (what the a2a adapter sends)
     return {"serve": serve, "stop": stop, "status": status, "client": client, "card": card, "send": send,
-            "remote": remote, "invite": invite, "pair": pair}[o.cmd](o)
+            "remote": remote, "invite": invite, "pair": pair, "doctor": doctor}[o.cmd](o)
 
 
 if __name__ == "__main__":

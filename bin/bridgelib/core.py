@@ -30,8 +30,9 @@ HOP_VAR = "AGENT_BRIDGE_HOP"
 
 # The caller's own session identity must not reach a peer: a nested `claude` that inherits CLAUDE_CODE_SESSION_ID
 # reports the parent's session as its own (seen 2026-10-15), and the parent's messaging token is nobody else's.
-# AGENT_BRIDGE_A2A_TOKEN_<NODE>: a configured remote's token (docs/FEDERATION.md §8.5 C) — only in the environment of
-# the operator's shell and dispatch, never on disk; the a2a run gets its node's as AGENT_BRIDGE_A2A_TOKEN (A2A.run_env)
+# AGENT_BRIDGE_A2A_TOKEN_<NODE>: a configured remote's token (docs/FEDERATION.md §8.5 C, §9) when the operator keeps
+# it in the environment rather than the Keychain; never in a peer's environment — the a2a run gets its node's token
+# as AGENT_BRIDGE_A2A_TOKEN (A2A.run_env)
 PRIVATE_ENV_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_SESSION_", "CLAUDECODE", "AGENT_BRIDGE_A2A_TOKEN_")
 
 

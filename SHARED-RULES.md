@@ -547,7 +547,7 @@ whatever its env says.
   names `a2a` waits — so a task crosses at most one machine boundary (docs/FEDERATION.md). A remote run for any
   other task `judged_origin` marks needs `claude` in `--agents`, for the route judge. Remotes are nodes —
   `bridge-a2a remote add <node> --url URL --families f1,f2` (`state/a2a/remotes.json`: URL and families, no secret;
-  the node's token only in the environment as `AGENT_BRIDGE_A2A_TOKEN_<NODE>`, a node without it is skipped), else the
+  the node's token in the macOS Keychain or `AGENT_BRIDGE_A2A_TOKEN_<NODE>`, a node without one is skipped), else the
   one `AGENT_BRIDGE_A2A_URL` names (node `env`): one run of ours per node, a node with a busy mark
   (`a2a@<node>`) or `a2a` out of quota is skipped, and with no free node `a2a` is never picked, not even as an `any`
   task's last resort. The claimed task records `node`; the run gets `AGENT_BRIDGE_A2A_NODE` and `AGENT_BRIDGE_A2A_TO`
@@ -618,7 +618,10 @@ whatever its env says.
   bin/ask-copilot     = ask-agent copilot       bin/ask-codex   = ask-agent codex       bin/ask-agy = ask-agent agy
   bin/bridge-a2a      A2A transport: `serve` (the bridge as an Agent2Agent agent over HTTP, loopback + bearer tokens),
                       `send` (the client `ask-agent a2a` runs), `client add|list|remove`, `remote add|list|remove`,
-                      `invite <client>` / `pair <string>` (one-step pairing: cert pinned by fingerprint, one-time
+                      `serve --lan` (LAN address + a certificate made for it), `doctor [node]` (checks and fixes),
+                      `remote token <node>` (a token by hand, into the Keychain),
+                      `invite <client>` / `pair <string>` (one-step pairing: cert pinned by fingerprint, token into the
+                      macOS Keychain via bridgelib/vault.py, AGENT_BRIDGE_KEYCHAIN=off in tests; one-time
                       code for a token; state/a2a/pairings.json 0600, state/a2a/remote-certs/),
                       (the nodes dispatch may send to), `card`, `stop`, `status`
   bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)

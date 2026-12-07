@@ -16,7 +16,7 @@ from typing import Any
 
 from .core import (BOARD_TOOLS, CURSOR_PULL, STATE, BRIDGE_CMDS, CLAUDE_READ_ONLY_BASH, CLAUDE_WORKTREE_BASH,
                    CLAUDE_WRITE_BASH, DISABLED, GIT_DENY, GIT_DISCARD, GIT_OPTION_FORMS, HOME, ROOT, TASK_VAR,
-                   A2A_HOST_VAR, A2A_NODE_VAR, A2A_TO_VAR, a2a_node_token_var,
+                   A2A_HOST_VAR, A2A_NODE_VAR, A2A_TO_VAR,
                    dirty_paths, find_bin, last_json, sum_keys)
 
 class Parsed:
@@ -833,11 +833,23 @@ class A2A(Adapter):
     def run_env(self):
         """A dispatched run to a configured node gets that node's token as AGENT_BRIDGE_A2A_TOKEN — the one token this
         run needs; every AGENT_BRIDGE_A2A_TOKEN_<NODE> is dropped from every peer's environment, this one's included."""
-        node = os.environ.get(A2A_NODE_VAR, "")
+        node = self.node()
         if not node or node == "env":
             return {}
-        # this node's token, or "" — which overrides a generic token kept by env_keep, so another remote's never goes
-        return {self.TOKEN_VAR: os.environ.get(a2a_node_token_var(node), "")}
+        # this node's token (environment override, else the Keychain), or "" — which overrides a generic token kept
+        # by env_keep, so another remote's never goes
+        from . import vault
+        return {self.TOKEN_VAR: vault.token(node) or ""}
+
+    def node(self) -> str:
+        """The remote this run talks to: the one dispatch chose (AGENT_BRIDGE_A2A_NODE), else — for a person's
+        `ask-agent a2a` with no AGENT_BRIDGE_A2A_URL — the only configured remote, if there is exactly one."""
+        node = os.environ.get(A2A_NODE_VAR, "")
+        if node or os.environ.get(self.URL_VAR):
+            return node
+        from . import a2a
+        remotes = list(a2a.load_remotes())
+        return remotes[0] if len(remotes) == 1 else ""
 
     def resolve(self):
         own = ROOT / "bin" / self.binary
@@ -848,7 +860,7 @@ class A2A(Adapter):
         return f"url={url or f'NONE (set {self.URL_VAR})'} token={'set' if os.environ.get(self.TOKEN_VAR) else 'NONE'}"
 
     def _base(self, o):
-        node = os.environ.get(A2A_NODE_VAR, "")
+        node = self.node()
         # a configured remote: `--remote` makes bridge-a2a read its URL from remotes.json; the token is run_env's
         target = ["--remote", node] if node and node != "env" else ["--url", os.environ.get(self.URL_VAR, "")]
         a = ["send", *target, "--mode", o.mode,

@@ -205,7 +205,8 @@ bridge-board dispatch --agents claude,cursor                  # runs what arrive
 export AGENT_BRIDGE_A2A_URL=http://127.0.0.1:8411 AGENT_BRIDGE_A2A_TOKEN=…   # the tunnel's local end
 ask-agent a2a -d ~/src/myrepo "Review src/payment/ for retry bugs. Answer as file:line findings."
 
-# or let dispatch use one or more remotes by name (the file keeps URL and families; the token stays in the env)
+# or let dispatch use one or more remotes by name (the file keeps URL and families; the token goes in the env or,
+# better, the Keychain: `bridge-a2a remote token desk`, or pair — below)
 bridge-a2a remote add desk --url http://127.0.0.1:8411 --families claude,cursor
 export AGENT_BRIDGE_A2A_TOKEN_DESK=…   # the token their `client add` printed; no peer ever sees this variable
 bridge-board dispatch --watch 10      # an `any` task crosses only when no local family is free and a node is free
@@ -214,15 +215,21 @@ bridge-board dispatch --watch 10      # an `any` task crosses only when no local
 Across a LAN, pairing replaces the token and certificate handling above with one string:
 
 ```bash
-# on the machine that answers: a TLS certificate for its LAN address (the IP must be in subjectAltName)
-openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem \
-  -subj "/CN=agent-bridge" -addext "subjectAltName=IP:192.168.1.35"
-bridge-a2a serve --bind 192.168.1.35 --cert cert.pem --key key.pem --peers claude -d ~/src/myrepo --detach
+# on the machine that answers: LAN address + TLS certificate made for it, then one invite per client
+bridge-a2a serve --lan --peers claude -d ~/src/myrepo --detach
 bridge-a2a invite laptop              # prints: bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
+bridge-board dispatch --agents claude --watch 10                        # answers what arrives
 
-# on the machine that asks: verifies and pins the server's certificate, gets a token, registers the remote
-bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'      # prints the export line for its token
+# on the machine that asks: verifies and pins the certificate, stores the token in the macOS Keychain
+bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
+ask-agent a2a "Review src/payment/ for retry bugs."                    # no export, no restart
+
+# either side, when something does not connect: what is wrong and the fix
+bridge-a2a doctor
 ```
+
+Bring your own certificate with `--bind <ip> --cert C --key K` (the IP in its subjectAltName); off macOS,
+`pair --print-token` prints the `export AGENT_BRIDGE_A2A_TOKEN_<NODE>=…` line instead of using the Keychain.
 
 How dispatch decides what crosses, the one-hop rule and the route judge are in [docs/FEDERATION.md](docs/FEDERATION.md).
 

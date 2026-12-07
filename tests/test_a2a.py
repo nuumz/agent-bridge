@@ -6,6 +6,7 @@ CLI's JSON Lines and the `a2a` adapter's reading of them; and `ask-agent a2a` en
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import shutil
@@ -21,7 +22,10 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
+
+os.environ["AGENT_BRIDGE_KEYCHAIN"] = "off"   # bridgelib.vault: never the user's Keychain from a test
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
@@ -134,6 +138,7 @@ class Server(unittest.TestCase):
         for var in list(os.environ):
             if var.startswith("AGENT_BRIDGE_"):
                 os.environ.pop(var)
+        os.environ["AGENT_BRIDGE_KEYCHAIN"] = "off"     # restored to the module's value: never the user's Keychain
         self.token = a2a.add_client("alice")
         self.bob = a2a.add_client("bob")
         self.cfg = a2a.Config("test-bridge", "", ["claude", "cursor"], str(self.work), a2a.load_clients(),
@@ -466,6 +471,109 @@ class Server(unittest.TestCase):
         self.assertFalse(any(token in f.read_text(errors="replace") for f in client_files),
                          "the client side never writes the token")
 
+    # -- the Keychain (bridgelib.vault), here an in-memory stand-in: no test touches the user's Keychain
+    def fake_vault(self) -> dict:
+        from bridgelib import vault
+        store: dict[str, str] = {}
+        for name, fn in (("available", lambda: True), ("get", store.get),
+                         ("put", store.__setitem__), ("delete", lambda n: store.pop(n, None) is not None)):
+            p = mock.patch.object(vault, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        return store
+
+    def bridge_a2a(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("bridge_a2a_mod", str(BIN / "bridge-a2a"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        return mod
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_pair_puts_the_token_in_the_keychain_and_doctor_checks_the_whole_path(self):
+        store, cli = self.fake_vault(), self.bridge_a2a()
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.pair(argparse.Namespace(pairing=f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}",
+                                             node="desk", print_token=False))
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(store["desk"], a2a.load_clients()["laptop"])
+        self.assertNotIn(store["desk"], out.getvalue(), "stored, not printed")
+        self.assertIn("nothing to export", out.getvalue())
+        with redirect_stdout(io.StringIO()) as listed:
+            cli.remote(argparse.Namespace(rcmd="list"))
+        self.assertIn("token=keychain", listed.getvalue())
+        with redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(cli.doctor(argparse.Namespace(node="desk")), 0, report.getvalue())
+        self.assertIn("token accepted", report.getvalue())
+        a2a.save_clients({k: v for k, v in a2a.stored_clients().items() if k != "laptop"})   # the server forgets it
+        with redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(cli.doctor(argparse.Namespace(node="desk")), 1)
+        self.assertIn("ask for a new invite and pair again", report.getvalue())
+        with redirect_stdout(io.StringIO()):
+            cli.remote(argparse.Namespace(rcmd="remove", node="desk"))
+        self.assertNotIn("desk", store, "remove drops the Keychain token")
+        self.assertFalse(a2a.pinned_cert_path(f"https://127.0.0.1:{srv.server_port}").exists(), "and the pin")
+
+    def test_ask_agent_a2a_finds_the_only_remote_and_its_keychain_token_by_itself(self):
+        store = self.fake_vault()
+        store["desk"] = "keychain-token"
+        a2a.save_remote("desk", "https://10.0.0.2:8411", ["claude"])
+        o = argparse.Namespace(mode="ask", timeout=60, model=None, session=None, cont=False)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for var in (a2a.URL_VAR, "AGENT_BRIDGE_A2A_NODE", "AGENT_BRIDGE_A2A_TOKEN_DESK"):
+                os.environ.pop(var, None)
+            self.assertEqual(ADAPTERS["a2a"].argv(o, "p")[:3], ["send", "--remote", "desk"])
+            self.assertEqual(ADAPTERS["a2a"].run_env(), {a2a.TOKEN_VAR: "keychain-token"})
+            a2a.save_remote("lab", "https://10.0.0.3:8411", ["claude"])        # two remotes: no guess
+            self.assertEqual(ADAPTERS["a2a"].node(), "")
+            os.environ["AGENT_BRIDGE_A2A_TOKEN_DESK"] = "env-token"            # the environment overrides
+            os.environ["AGENT_BRIDGE_A2A_NODE"] = "desk"
+            self.assertEqual(ADAPTERS["a2a"].run_env(), {a2a.TOKEN_VAR: "env-token"})
+
+    def test_inside_a_bridged_run_send_never_reads_the_keychain_even_without_the_hop_marker(self):
+        store, cli = self.fake_vault(), self.bridge_a2a()
+        store["desk"] = "keychain-token"
+        a2a.save_remote("desk", "https://127.0.0.1:9", ["claude"])
+        o = argparse.Namespace(remote="desk", url=None, prompt=["x"], timeout=3, context=None, to=None, mode="ask",
+                               shape=None, model=None, add_dir=[], stream=False, pin=False, admission=False, poll=1)
+        os.environ.pop("AGENT_BRIDGE_HOP", None)                  # the peer dropped the hop marker
+        with mock.patch.object(cli.boardlib, "bridged_identity", return_value=("claude:task5", None)), \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.send(o), 3, "its registered ancestor is a claude run: refused")
+        self.assertIn("not the a2a run", err.getvalue())
+        from bridgelib import vault
+        with mock.patch.object(cli.boardlib, "bridged_identity", return_value=("a2a:task1", None)), \
+                mock.patch.object(vault, "token", side_effect=AssertionError("the Keychain was read in a run")), \
+                mock.patch.object(a2a.Client, "card", side_effect=a2a.A2AError("stop here")), \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            os.environ.pop(a2a.TOKEN_VAR, None)
+            self.assertEqual(cli.send(o), 1, "the a2a run itself, given no token, sends none — never the Keychain's")
+
+    def test_the_suite_switch_keeps_every_test_off_the_users_keychain(self):
+        from bridgelib import vault
+        self.assertEqual(os.environ.get("AGENT_BRIDGE_KEYCHAIN"), "off")
+        self.assertFalse(vault.available())
+        self.assertIsNone(vault.get("desk"))
+        with self.assertRaises(OSError):
+            vault.put("desk", "x")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_serve_lan_makes_a_certificate_for_the_address_once(self):
+        cli = self.bridge_a2a()
+        o = argparse.Namespace(lan=True, bind="127.0.0.1", cert=None, key=None)
+        with mock.patch.object(a2a, "lan_ip", return_value="127.0.0.1"), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.lan_tls(o), 0)
+            first = Path(o.cert).read_text()
+            self.assertEqual(oct(Path(o.key).stat().st_mode & 0o777), "0o600")
+            self.assertEqual(cli.lan_tls(o), 0)
+        self.assertEqual(Path(o.cert).read_text(), first, "the same address keeps its certificate")
+        sans = {v for k, v in cli._cert_info(o.cert).get("subjectAltName", ()) if k == "IP Address"}
+        self.assertEqual((o.bind, sans), ("127.0.0.1", {"127.0.0.1"}))
+
     def test_an_expired_code_is_refused_and_plain_http_off_loopback_never_pairs(self):
         code = a2a.pair_start("laptop", ttl=-1)
         with self.assertRaises(a2a.RpcError):
@@ -666,7 +774,8 @@ class Server(unittest.TestCase):
     def cli_env(self, **extra: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("AGENT_BRIDGE_") and not k.lower().endswith("_proxy")}   # loopback, no proxy
-        env.update({"HOME": str(self.home), "USER": "tester", a2a.TOKEN_VAR: self.token})
+        env.update({"HOME": str(self.home), "USER": "tester", a2a.TOKEN_VAR: self.token,
+                    "AGENT_BRIDGE_KEYCHAIN": "off"})
         env.update(extra)
         return env
 
@@ -824,7 +933,7 @@ class Server(unittest.TestCase):
         for shell in (env, {**env, a2a.TOKEN_VAR: "another-remotes-token"}):
             no_token = subprocess.run(argv, capture_output=True, text=True, env=shell, timeout=60)
             self.assertEqual(no_token.returncode, 2, "no node token: refused, and the generic one is never used")
-            self.assertIn("set AGENT_BRIDGE_A2A_TOKEN_BOX_A", no_token.stderr)
+            self.assertIn("no token for box-a — pair again", no_token.stderr)
         self.assertEqual(self.tasks(), 0, "nothing reached the remote")
         p = subprocess.run(argv, capture_output=True, text=True, timeout=60,
                            env={**env, "AGENT_BRIDGE_A2A_TOKEN_BOX_A": self.token})
@@ -1172,7 +1281,8 @@ class Server(unittest.TestCase):
         self.assertIn(ANSWER, p.stdout)
 
     def test_serve_cli_refuses_what_it_must(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BRIDGE_")} | {"HOME": str(self.home)}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BRIDGE_")} | {
+            "HOME": str(self.home), "AGENT_BRIDGE_KEYCHAIN": "off"}
         for args, text in ((["--bind", "0.0.0.0", "--port", "0"], "non-loopback"),
                            (["--peers", "bogus"], "--peers"),
                            (["--peers", "claude,a2a"], "a2a")):      # a relay: a client's text, the operator's token

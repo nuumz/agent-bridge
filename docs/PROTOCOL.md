@@ -379,7 +379,7 @@ Outbound, `bridge-a2a send` (what `ask-agent a2a` runs through the `a2a` adapter
 its task (`tasks/cancel`, best-effort: a network failure leaves it queued, and a task that completed meanwhile is
 reported with its real state and text), prints `result.state = timeout` and exits 1, so a request nobody waits for is
 not left for the remote's human to dispatch later. The remote URL comes from `AGENT_BRIDGE_A2A_URL`, or for a
-configured node (`--remote <node>`) from `remotes.json`; the token from the environment only
+configured node (`--remote <node>`) from `remotes.json`; the token from the environment or the macOS Keychain only
 (`AGENT_BRIDGE_A2A_TOKEN`, or a node's `AGENT_BRIDGE_A2A_TOKEN_<NODE>`), never a command line or a file. A dispatched
 send asks for admission (`metadata.admission`, the table above) and, for a `write` the remote would host,
 `metadata.repo`. The bridge sends text, a mode

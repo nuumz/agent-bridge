@@ -20,6 +20,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
+os.environ["AGENT_BRIDGE_KEYCHAIN"] = "off"   # bridgelib.vault: never the user's Keychain from a test
+
 BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 

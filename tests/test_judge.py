@@ -22,6 +22,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
+os.environ["AGENT_BRIDGE_KEYCHAIN"] = "off"   # bridgelib.vault: never the user's Keychain from a test
+
 BIN = Path(__file__).resolve().parents[1] / "bin"
 FAKEBIN = Path(__file__).resolve().parent / "fakebin"
 sys.path.insert(0, str(BIN))
@@ -135,7 +137,7 @@ class Fakebin(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_BRIDGE_", "FAKEBIN_", "CLAUDE"))}
         env.update({"PATH": f"{self.bindir}{os.pathsep}{env.get('PATH', '')}", "HOME": str(self.home),
-                    "USER": "tester", "FAKEBIN_LOG": str(self.log)})
+                    "USER": "tester", "FAKEBIN_LOG": str(self.log), "AGENT_BRIDGE_KEYCHAIN": "off"})
         p = mock.patch.dict(os.environ, env, clear=True)
         p.start()
         self.addCleanup(p.stop)

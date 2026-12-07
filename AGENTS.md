@@ -12,8 +12,9 @@ change checklist. This file is the short version.
   message envelope of `docs/PROTOCOL.md`: export and schema check), `a2a` (the A2A transport behind `bridge-a2a`: the
   mapping of an A2A task onto a board request, the server handler, the client), `sessions` (live Claude Code sessions
   classed against a request for `bridge-plan target`; reads only), `judge` (the fail-closed policy judge of
-  `docs/ORCHESTRATOR.md` §5.4: dispatched write tasks and plan `next` runs). `bin/boardlib.py` is the SQLite board
-  behind `bridge-board`.
+  `docs/ORCHESTRATOR.md` §5.4: dispatched write tasks and plan `next` runs), `vault` (remote A2A tokens in the macOS
+  Keychain via ctypes; tests set `AGENT_BRIDGE_KEYCHAIN=off` and must never reach the user's Keychain).
+  `bin/boardlib.py` is the SQLite board behind `bridge-board`.
 - `roles/`, `playbooks/`, `work-skills/` — markdown with a flat `key: value` frontmatter; loaded at run time, no code change
   needed to add one. `work-skills.local/` is git-ignored but loaded too, so a test that passes only because of a local
   file there is a CI failure. `agents/` — Claude Code subagent wrappers (`peer-*`), symlinked into `~/.claude/agents/` by `bridge-sync`.
