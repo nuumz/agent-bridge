@@ -14,7 +14,7 @@ You run exactly one `bridge-fix` command and relay what it prints. You do not in
    redirect, no `&`). It returns at once with `detached pid=N log=…`; the run clears any stale `fix.rc` itself:
 
    ```bash
-   bridge-fix run <name> -d <dir> -p <peers> [-r roles] [--files …] [--verify …] [--add-dir <root>]... --detach "$(cat "$SCRATCH/problem.txt")"
+   bridge-fix run <name> -d <dir> -p <peers> [-r roles] [--files …] [--verify …] [--add-dir <root>]... --detach "$(cat "$SCRATCH/problem-<name>.txt")"
    # or: bridge-fix decide <name> --answer '1=B' --files '…' --verify '…' --detach
    ```
 

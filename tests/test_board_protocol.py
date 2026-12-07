@@ -51,17 +51,16 @@ class Board(unittest.TestCase):
                         mock.patch.object(core, "QUOTA_DIR", self.home / ".agent-bridge" / "state" / "quota"),
                         mock.patch.object(a2a, "REMOTES", self.home / ".agent-bridge" / "state" / "a2a" / "remotes.json"),
                         mock.patch.dict(os.environ, {"HOME": str(self.home), "USER": "tester"})]
-        for p in self.patches:
-            p.start()
+        self.addCleanup(self.tmp.cleanup)
+        for p in self.patches:   # undone as cleanups, so after a test's own enterContext(patch.dict(os.environ)):
+            p.start()            # undone first in tearDown, that one would restore this HOME for every later test
+            self.addCleanup(p.stop)
         for var in ("AGENT_BRIDGE_HOP", "AGENT_BRIDGE_IDENTITY", "AGENT_BRIDGE_AGENT", "AGENT_BRIDGE_TASK"):
             os.environ.pop(var, None)
         self.conn = boardlib.connect()
 
     def tearDown(self):
         self.conn.close()
-        for p in self.patches:
-            p.stop()
-        self.tmp.cleanup()
 
     def cli(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(BIN / "bridge-board"), *args], capture_output=True, text=True,
