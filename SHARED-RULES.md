@@ -815,7 +815,16 @@ Claude run rows also carry `turns` and `cache_write` (context the run pulled in)
 from them. `cost` is the run's own cost: Claude reports `total_cost_usd` cumulatively over a resumed session (`--conv`,
 cross-examination, synthesis), so the row keeps that as `cost_session` and subtracts the total the run resumed from. Quality: after verifying a peer's findings, `bridge-plan mark <panel|log> [-r role] --kept N --rejected M`
 appends a `type: verdict` row; `learn` prints kept-rate per peer/role and suggests dropping one below 50% over ≥10
-findings, under a `marked: P/N panels, R/M direct runs` line — how much of the work those rates rest on. The `cited`
+findings, under a `marked: P/N panels, R/M direct runs` line — how much of the work those rates rest on. A
+`bridge-work` row records `repo`, `base` (sha), `base_ref` (the local branch it was cut from; null when `--base` was a
+sha, tag or remote ref, read then against HEAD), `worktree` and `blobs` (each
+touched regular file → the git blob it left, null for a deletion; symlinks and submodules are left out). `learn`
+takes the last run of each name per repo — counted only when that run ended READY — reads `git log <base>..<base_ref>`
+(HEAD when the ref is gone) and the ref's tip for those blobs, and prints `taken (…): landed=N partly=N dropped=N
+pending=N` (zero counts omitted). A file is kept when a commit wrote exactly the content the run left (merged,
+cherry-picked or copied) and the tip still has it; landed: every file kept; partly: some kept, or one taken and
+changed since; pending: nothing taken and the worktree is still there; dropped: nothing taken and it is gone. Under
+half landed of ≥5 decided ones is a suggestion. The `cited`
 column counts `peer review: panel <name>` rows (the name with or without backticks) in `BRIDGE_DOC_ROOTS`, or, when
 that is unset, in the directories the window's runs ran in and the repository `learn` is called from; `learn` names
 the roots it read, and with none to read it prints `-` and `not scanned` and makes no "none cited" suggestion. `learn --backfill` rebuilds run/panel rows from disk; it carries over every row it cannot rebuild: work, fix,

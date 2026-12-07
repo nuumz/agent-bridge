@@ -77,7 +77,8 @@ class Loop(unittest.TestCase):
     """The round loop with scripted peers: a repeated finding after two red verifies hands round 3 to the other peer,
     once, and earns that round even with the default --rounds 2."""
 
-    def run_loop(self, rounds: int, verify_rcs: list[int], reviews: list[str]) -> tuple[dict, list[str], str]:
+    def run_loop(self, rounds: int, verify_rcs: list[int], reviews: list[str],
+                 base_by_sha: bool = False) -> tuple[dict, list[str], str]:
         w = _load()
         calls: list[str] = []
         state = {"n": 0}
@@ -97,11 +98,12 @@ class Loop(unittest.TestCase):
             repo.mkdir()
             env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                    "GIT_COMMITTER_EMAIL": "t@t"}
-            for cmd in (["git", "init", "-q"], ["git", "commit", "-q", "--allow-empty", "-m", "base"]):
+            for cmd in (["git", "init", "-q", "-b", "main"], ["git", "commit", "-q", "--allow-empty", "-m", "base"]):
                 subprocess.run(cmd, cwd=repo, env=env, check=True, capture_output=True)
+            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
             o = argparse.Namespace(name="w", task="t", dir=str(repo), peers="claude,cursor", implementer=None,
-                                   reviewer=None, base=None, files="src/x.py", verify="true", agreement=None,
-                                   rounds=rounds, timeout=5, skill="none", detach=False)
+                                   reviewer=None, base=head.strip() if base_by_sha else None, files="src/x.py",
+                                   verify="true", agreement=None, rounds=rounds, timeout=5, skill="none", detach=False)
             with mock.patch.object(w, "WORK", Path(d) / "work"), mock.patch.object(w, "ask_with_fallback", ask), \
                     mock.patch.object(w, "verify", verify), mock.patch.object(w, "close_threads", lambda n: None), \
                     mock.patch.object(w, "touched", lambda wt, b: ["src/x.py"]), \
@@ -110,7 +112,8 @@ class Loop(unittest.TestCase):
                 w.run(o)
             rounds_json = (Path(d) / "work" / "w" / "rounds.json").read_text()
             report = (Path(d) / "work" / "w" / "report.md").read_text()
-        import json
+            self.row = json.loads((Path(d) / "ledger.jsonl").read_text().splitlines()[-1])
+            self.repo, self.base = repo.resolve(), head.strip()
         return {"rounds": json.loads(rounds_json)}, calls, report
 
     def test_switch_once_and_earn_the_round(self):
@@ -131,6 +134,18 @@ class Loop(unittest.TestCase):
         self.assertEqual(got["rounds"][1]["must_fix"], [])
         self.assertIn("review verdict: APPROVE", report)
         self.assertIn("READY FOR REVIEW", report)
+
+    def test_the_row_names_the_repo_base_worktree_and_each_touched_files_blob_for_learn(self):
+        self.run_loop(2, [0], ["NONE\nBRIDGE_VERDICT=APPROVE"])
+        self.assertEqual((self.row["repo"], self.row["base"]), (str(self.repo), self.base))
+        self.assertEqual(self.row["worktree"], str(self.repo / ".claude" / "worktrees" / "bridge-w"))
+        self.assertEqual(self.row["blobs"], {"src/x.py": None})       # the scripted peer wrote nothing: none left
+        self.assertEqual(self.row["base_ref"], "main")
+
+    def test_a_base_given_as_a_sha_records_no_branch_so_learn_reads_head(self):
+        self.run_loop(2, [0], ["NONE\nBRIDGE_VERDICT=APPROVE"], base_by_sha=True)
+        self.assertEqual(self.row["base"], self.base)
+        self.assertIsNone(self.row["base_ref"])
 
     def test_no_switch_without_a_repeat_or_when_green(self):
         one = "| file:line | finding | severity | must-fix | why |\n|---|---|---|---|---|\n| src/x.py:1 | a | high | yes | x |"

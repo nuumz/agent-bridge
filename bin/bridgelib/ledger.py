@@ -3,12 +3,15 @@
 Rows are appended by `ask-agent` (every run) and `bridge-panel` (every panel, including aborts); `bridge-plan learn`
 aggregates them per kind and `bridge-plan learn --backfill` rebuilds rows from the run logs and panel dirs on disk.
 A run row is a fact about a run — never a verdict about its quality; `peer review:` citations in the docs and
-`type: verdict` rows (`bridge-plan mark`: findings kept / rejected after the caller verified them) supply that.
+`type: verdict` rows (`bridge-plan mark`: findings kept / rejected after the caller verified them) supply that, and
+for a `bridge-work` change, whether it reached the repository (`work_taken`).
 """
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -94,6 +97,57 @@ def run_cost(session: str | None, reported: float | None, started: float, prior:
                 if r.get("session") == session and r.get("cost_session") is not None
                 and _end(r) <= started and r["cost_session"] <= reported), default=0.0)
     return round(reported - base, 6)
+
+
+def final_blobs(wt: Path, files: list[str]) -> dict[str, str | None]:
+    """Each file a `bridge-work` run touched → the git blob id of the content it left, None for a file it deleted. A
+    symlink, a directory or a submodule is left out: `hash-object` would hash what it points at, never what git stores."""
+    kept = [f for f in files if (wt / f).is_file() and not (wt / f).is_symlink()]
+    files = kept + [f for f in files if not os.path.lexists(wt / f)]
+    ids = []
+    if kept:
+        r = subprocess.run(["git", "-C", str(wt), "hash-object", "--", *kept], capture_output=True, text=True)
+        ids = r.stdout.split() if r.returncode == 0 else []
+    if len(ids) != len(kept):
+        return {}
+    return {**{f: None for f in files}, **dict(zip(kept, ids))}
+
+
+def work_taken(row: dict) -> str | None:
+    """What became of a `bridge-work` change, read from git — the bridge never commits, so this is the human's verdict.
+    A file is kept when a commit after the run's base on the branch it was cut from (`base_ref`; HEAD when the row has
+    none or it is gone) wrote exactly the content the run left and that is still the content at the branch tip —
+    committed in the worktree and merged, cherry-picked or copied. `landed`: every file kept; `partly`: some kept, or
+    one was taken and changed since; `pending`: none taken and the worktree is still there; `dropped`: none taken and
+    it is gone. None for a row without the record or a repo git cannot read."""
+    repo, base, blobs = row.get("repo"), row.get("base"), row.get("blobs")
+    if not (repo and base and blobs):
+        return None
+
+    def git(*a: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", repo, "--literal-pathspecs", *a], capture_output=True, text=True)
+
+    ref = row.get("base_ref") or "HEAD"
+    if git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode != 0:
+        ref = "HEAD"
+    log = git("log", "-z", "--no-abbrev", "--no-renames", "--raw", "--format=", f"{base}..{ref}", "--", *blobs)
+    tip = git("ls-tree", "-z", ref, "--", *blobs)
+    if log.returncode != 0 or tip.returncode != 0:
+        return None
+    written, parts = set(), iter(log.stdout.split("\0"))
+    for tok in parts:                                   # -z --raw: ":100644 100644 <old> <new> M" NUL "<path>" NUL
+        f = tok.strip().split()
+        if tok.strip().startswith(":") and len(f) >= 5:
+            written.add((next(parts, ""), None if set(f[3]) == {"0"} else f[3]))
+    at_tip = {}
+    for entry in filter(None, tip.stdout.split("\0")):  # "<mode> blob <sha>" TAB "<path>"
+        meta, _, path = entry.partition("\t")
+        at_tip[path] = meta.split()[2]
+    taken = [p for p, b in blobs.items() if (p, b) in written]
+    kept = [p for p in taken if at_tip.get(p) == blobs[p]]
+    if taken:
+        return "landed" if len(kept) == len(blobs) else "partly"
+    return "pending" if row.get("worktree") and Path(row["worktree"]).exists() else "dropped"
 
 
 def _last_json(path: Path) -> dict:

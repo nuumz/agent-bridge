@@ -1276,6 +1276,18 @@ def learn(o) -> int:
         for sk, (a, t) in by_skill.items():
             if t >= 3 and a / t < 0.5 and sk != "none":
                 suggestions.append(f"implement skill `{sk}`: only {a}/{t} READY — edit work-skills/{sk}.md addenda or triggers")
+        # READY is the bridge's own verdict; whether the change reached the repo is the human's — the last run of a
+        # name in a repo stands for it (a retry re-runs the same worktree), and is counted only when it ended READY
+        last = {(r.get("repo"), r.get("name")): r for r in ws}
+        taken = [t for t in (ledger.work_taken(r) for r in last.values() if r.get("ok")) if t]
+        if taken:
+            n = {k: taken.count(k) for k in ("landed", "partly", "dropped", "pending")}
+            print("  taken (READY changes on the branch they were cut from, as the run left them): "
+                  + " ".join(f"{k}={v}" for k, v in n.items() if v))
+            decided = n["landed"] + n["partly"] + n["dropped"]
+            if decided >= 5 and n["landed"] / decided < 0.5:
+                suggestions.append(f"implement: only {n['landed']}/{decided} READY bridge-work changes landed unchanged "
+                                   "— read what was changed or dropped before tuning the reviewer or --verify")
     # where the money goes inside panels: cost tracks turns × context and what each run pulls in (cache_write)
     by_role: dict[str, list[dict]] = {}
     for r in rows:

@@ -119,10 +119,11 @@ def review_label(reviewer_used: str, implementer_used: str) -> str:
 
 
 def touched(wt: Path, base: str) -> list[str]:
-    r = git(wt, "diff", "--name-only", base, "--")
-    files = set(r.stdout.split())
-    files |= set(git(wt, "ls-files", "--others", "--exclude-standard").stdout.split())
-    return sorted(files)
+    # -z: a name with a space, a tab or a non-ASCII character comes back whole and unquoted
+    r = git(wt, "diff", "--name-only", "-z", base, "--")
+    files = set(r.stdout.split("\0"))
+    files |= set(git(wt, "ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0"))
+    return sorted(files - {""})
 
 
 def outside(files: list[str], allowed: list[str]) -> list[str]:
@@ -652,6 +653,12 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                        "verify_rc_per_round": [r.get("verify_rc") for r in rounds],
                        "repeat_findings": sum(len(r.get("repeat_findings") or []) for r in rounds), "switched": switched,
                        "outside": bad, "duration_s": round(time.time() - t0),
+                       # what `bridge-plan learn` checks the repo's history against (ledger.work_taken)
+                       # base_ref only for a local branch: a sha, tag or remote ref never moves when the change lands
+                       "repo": str(repo), "base": base_sha, "worktree": str(wt),
+                       "base_ref": base if git(repo, "rev-parse", "--symbolic-full-name", base).stdout
+                       .startswith("refs/heads/") else None,
+                       "blobs": ledger.final_blobs(wt, touched(wt, base_sha)),
                        # true only when the settle round's block parsed; absent when no settle round ran
                        **({"settled": settlement["settlement"] is not None} if settlement else {})})
     except Exception:  # noqa: BLE001
