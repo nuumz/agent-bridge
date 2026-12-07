@@ -5,10 +5,15 @@
                      [--allow-write] [--max-block 60] [--cert PEM --key PEM] [--detach] [--quiet]
                                      listen; the agent card is at /.well-known/agent-card.json
     bridge-a2a stop | status         the detached server
-    bridge-a2a client add <name> | list | remove <name>      bearer tokens (state/a2a/clients.json, mode 0600)
+    bridge-a2a client add <name> [--peer] | list | remove <name>
+                                     bearer tokens (state/a2a/clients.json, mode 0600); --peer queues that client's
+                                     turns origin=peer (default user: you issued the token)
+    bridge-a2a remote add <node> --url URL --families claude[,cursor] | list | remove <node>
+                                     the remotes dispatch may send to (state/a2a/remotes.json: URL and families; the
+                                     token their operator issued you goes in AGENT_BRIDGE_A2A_TOKEN_<NODE>, env only)
     bridge-a2a card [--url URL]      print a remote agent's card (default: the local server's)
-    bridge-a2a send [--url URL] [--to FAMILY] [--mode ask|plan|write] [--shape S] [--context ID|last] [--model M]
-                    [--add-dir D]... [--timeout 900] [--poll 2] -- "<prompt>"
+    bridge-a2a send [--url URL | --remote NODE] [--to FAMILY] [--mode ask|plan|write] [--shape S] [--context ID|last] [--model M]
+                    [--add-dir D]... [--admission] [--timeout 900] [--poll 2] -- "<prompt>"
                                      one task on a remote agent; JSON Lines on stdout (card · task · result)
     bridge-a2a --version
 
@@ -20,11 +25,13 @@ tasks/cancel withdraws. A client never chooses the directory (-d is yours), sees
 `write` only under --allow-write. Loopback by default; a non-loopback bind needs at least one client token; without
 --cert/--key the traffic is plain HTTP, so reach a remote machine through an SSH tunnel or put TLS in front.
 
-Outbound: `send` is what `ask-agent a2a` runs (the `a2a` adapter). URL from --url or AGENT_BRIDGE_A2A_URL; the token
-only from AGENT_BRIDGE_A2A_TOKEN — never on a command line, and never in any other peer's environment. Exit 0 completed
+Outbound: `send` is what `ask-agent a2a` runs (the `a2a` adapter). URL from --url, --remote <node> (remotes.json) or
+AGENT_BRIDGE_A2A_URL; the token only from the environment (AGENT_BRIDGE_A2A_TOKEN_<NODE> for --remote in a shell,
+AGENT_BRIDGE_A2A_TOKEN otherwise) — never on a command line or on disk, never in another peer's environment. Exit 0 completed
 · 1 failed / canceled / rejected / timed out (the state and the peer's message go to stderr as `[a2a] <state>: …`; a
 timed-out send withdraws its task with tasks/cancel so the remote never dispatches what nobody waits for) · 2 usage
-· 3 hop guard (inside a bridged run that is not the a2a run itself).
+· 3 hop guard (inside a bridged run that is not the a2a run itself) · 75 / 76 (--admission) the remote refused as busy /
+does not serve this repository — nothing was queued there (docs/FEDERATION.md §5).
 Spec of the mapping: docs/PROTOCOL.md §10.4. State: ~/.agent-bridge/state/a2a/.
 """
 from __future__ import annotations
@@ -42,7 +49,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
 from bridgelib import a2a, protocol  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
-from bridgelib.core import DISABLED, IDENTITY_VAR, detach, hop_active  # noqa: E402
+from bridgelib.core import (A2A_HOST_VAR, DISABLED, EXIT_BUSY, EXIT_NOT_SERVED, IDENTITY_VAR,  # noqa: E402
+                            a2a_node_token_var, detach, hop_active)
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
@@ -153,17 +161,18 @@ def status(_o) -> int:
 def client(o) -> int:
     if o.ccmd == "add":
         try:
-            token = a2a.add_client(o.name)
+            token = a2a.add_client(o.name, peer=o.peer)
         except Exception as exc:  # noqa: BLE001 — BoardError or ValueError: the name is wrong
             print(f"bridge-a2a: {exc}", file=sys.stderr)
             return 2
         print(f"client {o.name} added — its token (shown once, give it to that agent's operator; on their side: "
               f"export {a2a.TOKEN_VAR}=…):\n{token}")
         return 0
-    clients = a2a.load_clients()
+    clients = a2a.stored_clients()
     if o.ccmd == "list":
-        for name in sorted(clients):
-            print(name)
+        table = a2a.client_table()
+        for name in sorted(table):
+            print(f"{name}\torigin={table[name]['origin']}")
         if not clients:
             print("(no clients)")
         return 0
@@ -203,6 +212,34 @@ def card(o) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------------- remotes (outbound)
+def remote(o) -> int:
+    """The remotes `dispatch` may send to (docs/FEDERATION.md §6). The file holds the URL and families only: the token
+    the remote's operator gave you (their `client add`) goes in the environment of the shell that runs dispatch, as
+    AGENT_BRIDGE_A2A_TOKEN_<NODE> — never on disk, where any of your processes, a peer's included, could read it."""
+    if o.rcmd == "add":
+        try:
+            a2a.save_remote(o.node, o.url, [f.strip() for f in o.families.split(",") if f.strip()])
+        except ValueError as exc:
+            print(f"bridge-a2a: {exc}", file=sys.stderr)
+            return 2
+        print(f"remote {o.node} added — dispatch may send it tasks for {o.families} once its shell has "
+              f"{a2a_node_token_var(o.node)}=<the token their `client add` printed>")
+        return 0
+    if o.rcmd == "remove":
+        if not a2a.drop_remote(o.node):
+            print(f"bridge-a2a: no remote {o.node!r}", file=sys.stderr)
+            return 1
+        print(f"remote {o.node} removed")
+        return 0
+    remotes = a2a.load_remotes()
+    for node, r in sorted(remotes.items()):
+        print(f"{node}\t{r['url']}\t{','.join(r['families'])}")
+    if not remotes:
+        print("(no remotes)")
+    return 0
+
+
 class _Killed(Exception):
     """SIGTERM / SIGINT / SIGHUP during a send: withdraw the remote task, then exit 128+signal."""
 
@@ -226,17 +263,33 @@ def send(o) -> int:
         print(f"bridge-a2a: refusing — inside a bridged run (one hop only; this is not the a2a run). "
               f"Do the work here.", file=sys.stderr)
         return 3
-    url = o.url or os.environ.get(a2a.URL_VAR)
+    remote = None
+    if getattr(o, "remote", None):                 # a configured remote: its URL from remotes.json, its token from env
+        remote = a2a.load_remotes().get(o.remote)
+        if remote is None:
+            print(f"bridge-a2a: no remote {o.remote!r} — `bridge-a2a remote add {o.remote} --url URL` first",
+                  file=sys.stderr)
+            return 2
+    url = remote["url"] if remote else (o.url or os.environ.get(a2a.URL_VAR))
     if not url:
-        print(f"bridge-a2a: no URL — pass --url or set {a2a.URL_VAR}", file=sys.stderr)
+        print(f"bridge-a2a: no URL — pass --url or --remote, or set {a2a.URL_VAR}", file=sys.stderr)
         return 2
     text = " ".join(o.prompt).strip() or _read_stdin_prompt()
     if not text:
         print("bridge-a2a: empty prompt", file=sys.stderr)
         return 2
     deadline = time.time() + o.timeout
-    cli = a2a.Client(url, os.environ.get(a2a.TOKEN_VAR), timeout=max(5.0, min(30.0, float(o.timeout))),
-                     deadline=deadline)
+    # the token is never on disk: the a2a run gets its node's as AGENT_BRIDGE_A2A_TOKEN (A2A.run_env); a person's shell
+    # names it AGENT_BRIDGE_A2A_TOKEN_<NODE>; a peer has neither (core.PRIVATE_ENV_*)
+    token = os.environ.get(a2a.TOKEN_VAR)
+    if remote:
+        # a person's shell: only this node's own token — the generic one may be another remote's, and would be handed
+        # to this node's operator. Inside a bridged run the generic one is what run_env set for this node (or "")
+        token = os.environ.get(a2a_node_token_var(o.remote)) or (token if hop_active() else None)
+        if not token and not hop_active():
+            print(f"bridge-a2a: no token for {o.remote} — set {a2a_node_token_var(o.remote)}", file=sys.stderr)
+            return 2
+    cli = a2a.Client(url, token, timeout=max(5.0, min(30.0, float(o.timeout))), deadline=deadline)
     norm_url = url.rstrip("/")
     card_key = os.environ.get(a2a.CARD_KEY_VAR)
     pin_tofu = getattr(o, "pin", False)
@@ -251,7 +304,7 @@ def send(o) -> int:
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, on_signal)
     info: dict = {}
-    tid = ctx = state = None
+    tid = ctx = state = admission = None
     final: dict = {}
     try:
         try:
@@ -265,7 +318,23 @@ def send(o) -> int:
                 raise a2a.CardTrustError(f"{norm_url}: cannot fetch agent card for verification ({exc})") from exc
             print(f"[a2a] no agent card at {url} ({exc}) — sending anyway", file=sys.stderr)
         emit({"type": "card", "agent": info.get("name"), "url": url, "protocolVersion": info.get("protocolVersion")})
-        use_stream = getattr(o, "stream", False) or bool((info.get("capabilities") or {}).get("streaming"))
+        # the repository check is for a write the receiver would host (FEDERATION ruling 6): an ask/plan crosses as it
+        # always did, and an owner-host task carries the files it may change. A write whose checkout has no shareable
+        # identity (no origin, or a local path) cannot be matched there: not served, decided here, nothing sent
+        admission = None
+        if getattr(o, "admission", False):
+            repo = None
+            if o.mode == "write" and os.environ.get(A2A_HOST_VAR) != "owner":
+                repo = a2a.repo_identity(os.getcwd())
+                if repo is None:
+                    emit({"type": "error", "message": "no shareable repository identity here", "code": a2a.NOT_SERVED})
+                    print("[a2a] a write needs a remote that serves this repository, and this checkout has no origin "
+                          "it can be matched by", file=sys.stderr)
+                    return EXIT_NOT_SERVED
+            admission = {"repo": repo}
+        # an admission send is one message/send: its refusal must arrive as an error, never as a stream event
+        use_stream = admission is None and (getattr(o, "stream", False)
+                                            or bool((info.get("capabilities") or {}).get("streaming")))
         if use_stream:
             try:
                 for ev_kind, payload in cli.stream_send(text, deadline, to=o.to, mode=o.mode, shape=o.shape,
@@ -293,7 +362,7 @@ def send(o) -> int:
             elif state not in a2a.STOP_STATES:
                 state = "timeout"
         else:
-            task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir)
+            task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir, admission=admission)
             if task.get("kind") == "message":        # the answer itself, no task to poll (A2A allows it)
                 emit({"type": "result", "state": "completed", "text": a2a.text_parts(task), "task_id": task.get("taskId"),
                       "context_id": task.get("contextId"), "agent": info.get("name"), "url": url})
@@ -325,6 +394,11 @@ def send(o) -> int:
             _cancel(cli, tid)                    # the remote may still be running what we can no longer wait for
         emit({"type": "error", "message": str(exc), "code": exc.code})
         print(f"[a2a] error: {exc}", file=sys.stderr)
+        # an admission refusal — only on the admission send itself, before any task exists there (a code in the
+        # implementation-defined range from a later call, or from another server, means nothing of the kind): nothing
+        # was queued there, so the dispatcher re-queues here (runner.finish)
+        if admission is not None and tid is None:
+            return {a2a.BUSY: EXIT_BUSY, a2a.NOT_SERVED: EXIT_NOT_SERVED}.get(exc.code, 1)
         return 1
     answer = a2a.text_of(final)
     if state == "timeout":
@@ -386,21 +460,37 @@ def main() -> int:
     p.add_argument("--detach", action="store_true"); p.add_argument("--quiet", action="store_true")
     sub.add_parser("stop"); sub.add_parser("status")
     c = sub.add_parser("client").add_subparsers(dest="ccmd", required=True)
-    c.add_parser("add").add_argument("name"); c.add_parser("list"); c.add_parser("remove").add_argument("name")
+    ca = c.add_parser("add")
+    ca.add_argument("name")
+    ca.add_argument("--peer", action="store_true",
+                    help="queue this client's turns origin=peer: they need dispatch --include-peer-tasks and are "
+                         "judged on write (default: user-origin, since you issued the token)")
+    c.add_parser("list"); c.add_parser("remove").add_argument("name")
     p = sub.add_parser("card"); p.add_argument("--url")
     p.add_argument("--pin", action="store_true", help="TOFU-pin the card SHA-256 fingerprint in state/a2a/card-pins.json")
     p.add_argument("--unpin", action="store_true", help="remove the saved TOFU pin for --url")
+    r = sub.add_parser("remote").add_subparsers(dest="rcmd", required=True)
+    ra = r.add_parser("add", help="URL and families only; the token goes in AGENT_BRIDGE_A2A_TOKEN_<NODE>")
+    ra.add_argument("node"); ra.add_argument("--url", required=True)
+    ra.add_argument("--families", required=True, help="the remote's --peers, comma-separated (its card lists them)")
+    r.add_parser("list"); r.add_parser("remove").add_argument("node")
     p = sub.add_parser("send")
     p.add_argument("prompt", nargs="*"); p.add_argument("--url")
+    p.add_argument("--remote", help="a node from `bridge-a2a remote add`: its URL from the file, its token from "
+                                    "AGENT_BRIDGE_A2A_TOKEN (the a2a run) or AGENT_BRIDGE_A2A_TOKEN_<NODE>")
     p.add_argument("--to", help="family on the remote (its card lists them)"); p.add_argument("--mode", default="ask", choices=["ask", "plan", "write"])
     p.add_argument("--shape", help="what the answer must look like (table, file:line, json, diff, decision, command)")
     p.add_argument("--context", help="an A2A contextId to continue, or `last`"); p.add_argument("--model")
     p.add_argument("--add-dir", action="append", default=[], help="a hint for the remote; it grants nothing here")
     p.add_argument("--stream", action="store_true", help="use A2A message/stream SSE (auto-used when card advertises streaming)")
     p.add_argument("--pin", action="store_true", help="TOFU-pin the remote card fingerprint")
+    p.add_argument("--admission", action="store_true",
+                   help="ask the remote to refuse rather than queue: exit 75 when it is busy, 76 when it does not serve "
+                        "this checkout's repository at its HEAD (sends the origin URL and HEAD sha; what dispatch uses)")
     p.add_argument("--timeout", type=float, default=900); p.add_argument("--poll", type=float, default=2.0)
     o = ap.parse_args()          # options before `--`, the prompt after it (what the a2a adapter sends)
-    return {"serve": serve, "stop": stop, "status": status, "client": client, "card": card, "send": send}[o.cmd](o)
+    return {"serve": serve, "stop": stop, "status": status, "client": client, "card": card, "send": send,
+            "remote": remote}[o.cmd](o)
 
 
 if __name__ == "__main__":

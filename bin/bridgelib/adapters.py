@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .core import (BOARD_TOOLS, CURSOR_PULL, STATE, BRIDGE_CMDS, CLAUDE_READ_ONLY_BASH, CLAUDE_WORKTREE_BASH,
-                   CLAUDE_WRITE_BASH, DISABLED, GIT_DENY, GIT_DISCARD, GIT_OPTION_FORMS, HOME, ROOT, dirty_paths,
-                   find_bin, last_json, sum_keys)
+                   CLAUDE_WRITE_BASH, DISABLED, GIT_DENY, GIT_DISCARD, GIT_OPTION_FORMS, HOME, ROOT, TASK_VAR,
+                   A2A_HOST_VAR, A2A_NODE_VAR, A2A_TO_VAR, a2a_node_token_var,
+                   dirty_paths, find_bin, last_json, sum_keys)
 
 class Parsed:
     def __init__(self, result: str, session: str | None = None, tok_in: Any = "?", tok_out: Any = "?",
@@ -42,6 +43,10 @@ class Adapter:
     rules_mirror = ""         # where bridge-sync mirrors ~/.claude/CLAUDE.md for this peer
     remote = False            # the run leaves the machine: no board tools, no local paths or messages in its prompt
     env_keep: tuple[str, ...] = ()   # private variables (core.PRIVATE_ENV_VARS) this peer alone may see
+
+    def run_env(self) -> dict[str, str]:
+        """Variables this run alone gets, added after the private ones are dropped (A2A: its node's token)."""
+        return {}
 
     def resolve(self) -> str | None:
         return find_bin(self.binary, self.skip_bin_substr)
@@ -825,6 +830,15 @@ class A2A(Adapter):
     remote = True
     env_keep = (TOKEN_VAR, CARD_KEY_VAR)
 
+    def run_env(self):
+        """A dispatched run to a configured node gets that node's token as AGENT_BRIDGE_A2A_TOKEN — the one token this
+        run needs; every AGENT_BRIDGE_A2A_TOKEN_<NODE> is dropped from every peer's environment, this one's included."""
+        node = os.environ.get(A2A_NODE_VAR, "")
+        if not node or node == "env":
+            return {}
+        # this node's token, or "" — which overrides a generic token kept by env_keep, so another remote's never goes
+        return {self.TOKEN_VAR: os.environ.get(a2a_node_token_var(node), "")}
+
     def resolve(self):
         own = ROOT / "bin" / self.binary
         return find_bin(self.binary) or (str(own) if own.is_file() else None)
@@ -834,8 +848,17 @@ class A2A(Adapter):
         return f"url={url or f'NONE (set {self.URL_VAR})'} token={'set' if os.environ.get(self.TOKEN_VAR) else 'NONE'}"
 
     def _base(self, o):
-        a = ["send", "--url", os.environ.get(self.URL_VAR, ""), "--mode", o.mode,
+        node = os.environ.get(A2A_NODE_VAR, "")
+        # a configured remote: `--remote` makes bridge-a2a read its URL from remotes.json; the token is run_env's
+        target = ["--remote", node] if node and node != "env" else ["--url", os.environ.get(self.URL_VAR, "")]
+        a = ["send", *target, "--mode", o.mode,
              "--timeout", str(max(int(getattr(o, "timeout", 900)) - 5, 5))]   # the client gives up before the kill
+        if os.environ.get(A2A_TO_VAR):
+            a += ["--to", os.environ[A2A_TO_VAR]]          # the remote family dispatch chose for this task's kind
+        if os.environ.get(A2A_HOST_VAR) == "owner":
+            a += ["--shape", "unified diff"]               # an owner-host task: the diff is applied here
+        if os.environ.get(TASK_VAR, "").isdigit():
+            a.append("--admission")              # dispatched: a busy remote refuses and the task re-queues here
         if o.model:
             a += ["--model", o.model]
         return a                                 # no --add-dir: a local path grant means nothing to the remote (SECURITY.md)

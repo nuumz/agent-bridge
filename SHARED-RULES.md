@@ -57,7 +57,8 @@ settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved sessio
 refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
-**7 peer out of quota** · **8 the judge denied a dispatched write task** · **9 policy.json denied the run** · 127 not installed · 143 killed at `-t`
+**7 peer out of quota** · **8 the judge denied a dispatched write task (failed) or a crossing (re-queued local)** · **9 policy.json denied the run** · 75 / 76 (`a2a`, a dispatched run) the remote refused admission as busy / not
+serving this repository — the task is back in this board's queue · 127 not installed · 143 killed at `-t`
 (SIGTERM to the run's process group, then SIGKILL for whatever in it ignored that). Every failure prints one `[bridge]
 error: <reason>` before the raw dump — a non-zero exit: `killed after Ns` at -t, else the peer's own first stderr line
 that is not a `Warning:` (Copilot prints its untrusted-folder warning before the error), else the error its stream reported; an exit 0 the peer reported as an error: that error (stderr there is warnings) —
@@ -85,6 +86,12 @@ exits 8, which is not a bridge-work fallback code. While the judge runs, ask-age
 dispatch starts no second run of that family. `--dry-run` prints the judge's argv and DATA under `judge` and runs
 neither. A caller's own `-m write` and a task the user or the primary asked for are not judged. The judge is a claude
 call, so `--agents` is its egress gate too: without `claude` there, dispatch leaves such a task queued and says why.
+(a′) **Route** (docs/FEDERATION.md §8.1): any run to a remote family (`a2a`, every mode) for such a task is judged
+the same way before a byte leaves the machine (ledger `checkpoint: route`). A deny — unsafe, unknown, or a judge that
+cannot answer — never fails the work: the task is re-queued `route=local` with its worker row in one transaction
+(`boardlib.requeue`, no reply, the request stays open) and runs on a local family under that family's rails; ask-agent
+exits 8. An allow is recorded as `route=judged`, so a later non-write re-send of the same task (after a BUSY
+re-queue) is not judged again; a write to a remote is judged every time, by checkpoint (a).
 (b) **Plans**: every planner `next` (§10), read runs included. A judge that cannot answer (out of quota, timed out)
 denies like an unsafe answer: the item stays `denied` until `item set`. The judge only takes permission away — the
 deny lists stay the boundary.
@@ -155,7 +162,8 @@ flags, the `-c mcp_servers.*` overrides (documented TOML parsing, undocumented f
 `--json` output is the stream above, then update this paragraph.
 
 **A2A (remote).** `ask-agent a2a` runs `bridge-a2a send --url $AGENT_BRIDGE_A2A_URL --mode <mode> --timeout <t-5>
-[--model M] [--context <id>|last] -- <prompt>`: the bridge's own client fetches the remote agent card,
+[--model M] [--context <id>|last] -- <prompt>` — or, dispatched, `--remote <node>` for `--url`, plus `--admission`,
+`--to <family>` and for an owner-host task `--shape "unified diff"` (§7 dispatch, docs/FEDERATION.md): the bridge's own client fetches the remote agent card,
 sends one `message/send` and polls `tasks/get` until a terminal state, printing JSON Lines (`card`, `task` per state,
 `result`) that the adapter parses — `result.text` is the answer, `result.context_id` the session (`--session` /
 `--conv` continue that context; `-c` continues the last one used for that URL), a state other than `completed` is
@@ -169,8 +177,30 @@ warning, not a failure; the card is fetched without the token and from the URL's
 `env_keep` names what its run alone may see). No deny flag and no hold: the bridge sends text, a mode and a shape — the remote's own rails
 apply. `-w` is not supported; `--add-dir` is not sent (a local path grant means nothing to the remote). A send
 that reaches its `--timeout` withdraws its task (`tasks/cancel`, best-effort: a network failure leaves it queued)
-before exiting 1, so a request nobody waits for is not left for the remote's human to dispatch. A turn `to=a2a`
-that `dispatch` runs gets the request body alone and the bridge posts the remote's reply (§6). The server side
+before exiting 1, so a request nobody waits for is not left for the remote's human to dispatch. A dispatched run
+(`AGENT_BRIDGE_TASK` set) sends `--admission`: the remote refuses instead of queueing when its family already has
+work or is out of quota (`bridge-a2a send` exit 75) or, for a `write` it would host, does not serve this checkout's
+origin at its HEAD (exit 76 — the origin URL and HEAD sha are what leave for that check, and a write from a checkout
+with no shareable origin is exit 76 without sending; an ask or plan is not checked against the repository); on either, the run's task goes back to this board's
+queue with no reply (`boardlib.requeue`), and on 75 `dispatch` routes nothing to that node for `core.BUSY_TTL` (120 s,
+`state/quota/a2a@<node>.busy.json`, not a quota mark: a person's own `ask-agent a2a` is never blocked), while on 76 the task
+is marked `route=local` and runs here (one that named `a2a` is re-addressed to `any`, and the local run that takes
+it answers its turn) — unless it is a `mode: write` task with a `files:` header: then `route=owner`
+(docs/FEDERATION.md §8.2), and the next dispatch sends it as `plan` with `--shape "unified diff"`, no repository check,
+and a prompt of the task plus the content of the files `files:` names (`runner.owner_targets`: existing regular files
+its globs match under `dir`, `*` within one directory; each at most 64 kB, 256 kB in all; a glob that matches nothing,
+an absolute one, a symlink, a path under `.git` or outside `dir`, a file git does not track (ignored or untracked —
+`.env` stays home), an uncommitted change to one of them, or the cap →
+`route=local`). `runner.apply_owner_patch` applies the diff the remote returns on a new branch `bridge/a2a-task<N>` in
+`<repo>/.claude/worktrees/bridge-a2a-task<N>` (paths relative to `dir`, `git apply --directory`), never in the
+checkout, never committed, never run — and then trusts git, not the diff: the worktree's `git status --ignored` (so
+an ignored `.envrc` or `.vscode/` the diff creates is seen) must show only
+in-place modifications of those same target files with their mode unchanged; a new, deleted, renamed or copied file,
+any other path or a mode change refuses it whole, as does a failing `git apply --check`; the worktree is then removed
+and the task fails (the run exits 1). A turn `to=a2a`
+never runs for work that already crossed a machine, and is judged first when the user or the primary did not ask for
+it (§7 dispatch, the route checkpoint (a′)); one that `dispatch` runs
+gets the request body alone and the bridge posts the remote's reply (§6). The server side
 (`bridge-a2a serve`) is in §6 and `docs/PROTOCOL.md` §10.4; verified end to end in `tests/test_a2a.py` against
 the real binary on loopback.
 
@@ -416,8 +446,12 @@ Schema and test vectors under `docs/protocol/` (`tests/test_protocol.py` holds s
 `bridge-a2a client add <name>`) lets a remote A2A agent post on the board as `a2a:<name>`, leader of its own topic
 `a2a:<name>` only: its `message/send` is a `request` there addressed to a family from the operator's `--peers`, i.e. a
 turn that waits for a human's `dispatch`; it reads and withdraws its own requests and nothing else. The server reads the
-token table on every request, so `bridge-a2a client add|remove` takes effect without a restart. The mapping is
-`docs/PROTOCOL.md` §10.4; `to=a2a` on this board is a turn to the remote agent of `AGENT_BRIDGE_A2A_URL`.
+token table on every request, so `bridge-a2a client add|remove` takes effect without a restart. A client's turns are
+`origin=user` (the operator issued the token) unless it was added with `client add --peer`: then they are
+`origin=peer` — run only under `dispatch --include-peer-tasks`, judged on write (clients.json keeps such a client as
+`{"token": …, "origin": "peer"}`, a `user` one as its bare token; any other entry authenticates nobody). The mapping is
+`docs/PROTOCOL.md` §10.4; `to=a2a` on this board is a turn to a remote: a configured node (`bridge-a2a remote add`)
+or the one `AGENT_BRIDGE_A2A_URL` names.
 
 - Push into the user's open Claude Code session (Claude Code channels, research preview): the server of
   `claude@primary` — not a bridged run, not another family, not with `AGENT_BRIDGE_CHANNEL=0` — declares the
@@ -506,7 +540,20 @@ whatever its env says.
   worker).
 - **Nothing on the board spawns an agent.** `bridge-board dispatch --max-agents N --agents a,b [--allow-write DIRS]
   [--include-peer-tasks] [--watch S]` is the only spawner (flock-serialised, refuses inside a bridged run): one
-  live run per family, `mode=write` only inside `--allow-write` dirs, peer-queued tasks only on request. `ask-agent`
+  live run per family, `mode=write` only inside `--allow-write` dirs, peer-queued tasks only on request. A remote
+  family (`a2a`) is never started for a task whose `route` is `hop` or `local`: `_task_insert` sets `hop` when the
+  requester is `a2a:*`, a hop identity, or a `<fam>:task<N>` run whose task crossed or is gone (unknown counts as
+  crossed); the route checkpoint (a′) sets `local`. Such a task is routed among local families only, and one that
+  names `a2a` waits — so a task crosses at most one machine boundary (docs/FEDERATION.md). A remote run for any
+  other task `judged_origin` marks needs `claude` in `--agents`, for the route judge. Remotes are nodes —
+  `bridge-a2a remote add <node> --url URL --families f1,f2` (`state/a2a/remotes.json`: URL and families, no secret;
+  the node's token only in the environment as `AGENT_BRIDGE_A2A_TOKEN_<NODE>`, a node without it is skipped), else the
+  one `AGENT_BRIDGE_A2A_URL` names (node `env`): one run of ours per node, a node with a busy mark
+  (`a2a@<node>`) or `a2a` out of quota is skipped, and with no free node `a2a` is never picked, not even as an `any`
+  task's last resort. The claimed task records `node`; the run gets `AGENT_BRIDGE_A2A_NODE` and `AGENT_BRIDGE_A2A_TO`
+  (the node's first family in the task kind's specialist order), so the adapter sends `--remote <node> --to <family>`
+  and `bridge-a2a` reads the URL from the file and the token from `AGENT_BRIDGE_A2A_TOKEN`, which that run alone gets
+  from its node's variable (`A2A.run_env`); every `AGENT_BRIDGE_A2A_TOKEN_<NODE>` is dropped from every peer. `ask-agent`
   registers every run in `workers` (also hand-started ones, live room peers included) so the cap counts all of them,
   and a one-shot dispatch names on stderr each queued task it did not start and why; a dead worker fails its task,
   an expired lease (1500 s) re-queues a claimed task that has no live worker.
@@ -514,12 +561,13 @@ whatever its env says.
   `to=claude|cursor|copilot|codex|agy|a2a` (a family, not a running identity) is queued as a task in that topic for that family (`request_seq` links them;
   optional header lines `dir:` for the workspace and `mode: ask|plan|write`), and starts when a human runs
   `bridge-board dispatch` (every enabled family by default except `agy`, which runs only when `--agents` names it;
-  `a2a` when `AGENT_BRIDGE_A2A_URL` is set; `--agents`
+  `a2a` when a remote is configured or `AGENT_BRIDGE_A2A_URL` is set; `--agents`
   narrows it and must name known families) — one run, identity `<family>:task<N>`, told it is answering request seq
   N from whom, in
   which shape. Only the user, the primary or the topic's leader may call a turn (each is a full run; a member's
   request to a family is refused — ask the leader); a leader's turn is `origin=user` (the leader was appointed by the
-  user or the primary), so `dispatch` starts it without `--include-peer-tasks`, while a peer leader still pays into
+  user or the primary), so `dispatch` starts it without `--include-peer-tasks` — to a remote family only through the
+  route checkpoint (above) — while a peer leader still pays into
   the 5-open-tasks cap; the request and its task land in one transaction or not at all. `mode: write` needs `dir:`;
   `dir:` is stored resolved. A family turn reaches the dispatched run (`<family>:task<N>`) and nobody else — a live
   peer or the primary of that family is addressed by its identity or role, never by a turn. The dispatched run (or a
@@ -569,7 +617,8 @@ whatever its env says.
   bin/ask-claude      = ask-agent claude        bin/ask-cursor  = ask-agent cursor
   bin/ask-copilot     = ask-agent copilot       bin/ask-codex   = ask-agent codex       bin/ask-agy = ask-agent agy
   bin/bridge-a2a      A2A transport: `serve` (the bridge as an Agent2Agent agent over HTTP, loopback + bearer tokens),
-                      `send` (the client `ask-agent a2a` runs), `client add|list|remove`, `card`, `stop`, `status`
+                      `send` (the client `ask-agent a2a` runs), `client add|list|remove`, `remote add|list|remove`
+                      (the nodes dispatch may send to), `card`, `stop`, `status`
   bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)
                       · a2a.py (the A2A ↔ board mapping, server handler and client)
                       · runner.py (process group + timeout, board registration, threads, execute) · grill.py (grill-plan

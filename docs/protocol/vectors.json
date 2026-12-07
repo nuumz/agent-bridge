@@ -56,6 +56,14 @@
                    "headers": {"shape": "file:line findings", "dir": "/home/alice/src/myrepo", "mode": "ask"}, "citations": []}
     },
     {
+      "name": "write turn naming the files a crossing may change",
+      "envelope": {"v": 1, "topic": "room:design", "seq": 6, "author": "user:alice", "kind": "request", "to": "a2a",
+                   "reply_to": null, "created_at": 1761300600,
+                   "body": "shape: diff\ndir: /home/alice/src/myrepo\nmode: write\nfiles: src/retry.py, src/backoff/*.py\n\nMake retry back off.",
+                   "headers": {"shape": "diff", "dir": "/home/alice/src/myrepo", "mode": "write",
+                               "files": "src/retry.py, src/backoff/*.py"}, "citations": []}
+    },
+    {
       "name": "request to a role, answered later by whoever holds it",
       "envelope": {"v": 1, "topic": "panel:rc-timeout", "seq": 3, "author": "claude#5150", "kind": "request", "to": "@root-cause",
                    "reply_to": null, "created_at": 1761300600, "body": "shape: json\n\nWhich call sets the deadline?",

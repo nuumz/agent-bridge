@@ -5,6 +5,7 @@ withdraws; a client sees only its own tasks; the JSON-RPC and A2A error codes; a
 CLI's JSON Lines and the `a2a` adapter's reading of them; and `ask-agent a2a` end to end through the real binary."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -27,7 +28,7 @@ BIN = ROOT / "bin"
 sys.path.insert(0, str(BIN))
 
 import boardlib
-from bridgelib import a2a, ledger
+from bridgelib import a2a, core, ledger
 from bridgelib.adapters import ADAPTERS
 
 ANSWER = "The retry loop in src/retry.py:12 never backs off."
@@ -122,6 +123,8 @@ class Server(unittest.TestCase):
                         mock.patch.object(a2a, "CLIENTS", a2a_dir / "clients.json"),
                         mock.patch.object(a2a, "SERVER_STATE", a2a_dir / "server.json"),
                         mock.patch.object(a2a, "LAST_CONTEXT", a2a_dir / "last-context.json"),
+                        mock.patch.object(core, "QUOTA_DIR", state / "quota"),    # admission reads quota marks
+                        mock.patch.object(a2a, "REMOTES", a2a_dir / "remotes.json"),
                         mock.patch.dict(os.environ, {"HOME": str(self.home), "USER": "tester"})]
         for p in self.patches:                           # cleanups run last-in first-out: the replier threads are
             p.start()                                    # joined, then the server and the board close, then the
@@ -397,6 +400,28 @@ class Server(unittest.TestCase):
         self.assertEqual(task["metadata"]["board"]["task"], board_task["id"])
         self.assertEqual(self.client().get(task["id"])["status"]["state"], "submitted")
 
+    def test_a_client_the_operator_marked_peer_queues_peer_turns_and_the_mark_survives_a_rewrite(self):
+        carol = a2a.add_client("carol", peer=True)
+        a2a.add_client("dave")                                   # a rewrite of the table after carol's entry
+        self.assertEqual(a2a.client_origin("carol"), "peer")
+        self.assertEqual(a2a.client_origin("alice"), "user")
+        self.assertIsInstance(json.loads(a2a.CLIENTS.read_text())["alice"], str)    # the original form stays
+        task = self.client(carol).send("Review it.")
+        row = self.conn.execute("SELECT origin, requested_by FROM tasks WHERE id=?",
+                                (task["metadata"]["board"]["task"],)).fetchone()
+        self.assertEqual((row["origin"], row["requested_by"]), ("peer", "a2a:carol"))
+        mine = self.client().send("Review it too.")
+        self.assertEqual(self.conn.execute("SELECT origin FROM tasks WHERE id=?",
+                                           (mine["metadata"]["board"]["task"],)).fetchone()["origin"], "user")
+
+    def test_a_hand_edited_client_entry_with_a_bad_origin_authenticates_nobody(self):
+        a2a.CLIENTS.write_text(json.dumps({"alice": {"token": self.token, "origin": "admin"},
+                                           "bob": {"token": self.bob, "origin": "peer"}}))
+        self.assertEqual(sorted(a2a.load_clients()), ["bob"])
+        with self.assertRaises(a2a.A2AError) as cm:
+            self.client().get("a2a:alice/1")
+        self.assertEqual(cm.exception.code, 401)
+
     def test_dispatch_and_reply_drive_the_states(self):
         task = self.client().send("Review it.")
         tid, seq = self.tid(), self.seq_of(task)
@@ -519,6 +544,182 @@ class Server(unittest.TestCase):
         env.update(extra)
         return env
 
+    # -- admission (docs/FEDERATION.md §5): a dispatcher's send is refused rather than queued
+    def git_work(self, origin: str = "git@github.com:acme/app.git") -> str:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        for cmd in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "base"], ["remote", "add", "origin", origin]):
+            subprocess.run(["git", "-C", str(self.work), *cmd], env=env, check=True, capture_output=True)
+        return subprocess.run(["git", "-C", str(self.work), "rev-parse", "HEAD"], capture_output=True,
+                              text=True).stdout.strip()
+
+    def tasks(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+    def test_admission_refuses_a_busy_family_and_queues_nothing_and_a_plain_send_still_queues(self):
+        self.client().send("First.", to="claude", admission={"repo": None})
+        with self.assertRaises(a2a.A2AError) as cm:
+            self.client(self.bob).send("Second.", to="claude", admission={"repo": None})
+        self.assertEqual(cm.exception.code, a2a.BUSY)
+        self.assertEqual(self.tasks(), 1, "a refused send posts nothing")
+        self.client(self.bob).send("Second, queued.", to="claude")             # no admission: today's queueing
+        self.assertEqual(self.tasks(), 2)
+        self.client(self.bob).send("Cursor is free.", to="cursor", admission={"repo": None})
+        core.QUOTA_DIR.mkdir(parents=True, exist_ok=True)
+        core.quota_mark("cursor", "usage limit")
+        with self.assertRaises(a2a.A2AError) as cm:
+            self.client().send("Out of quota.", to="cursor", admission={"repo": None})
+        self.assertEqual(cm.exception.code, a2a.BUSY)
+
+    def test_admission_with_a_repo_needs_the_same_origin_at_a_commit_this_server_has(self):
+        head = self.git_work()
+        same = {"origin": a2a.normalize_origin("https://GitHub.com/acme/app"), "base": head}
+        self.client().send("Same repo.", to="claude", admission={"repo": same})
+        for bad in ({**same, "origin": "github.com/acme/other"}, {**same, "base": "0" * 40},
+                    {**same, "base": "HEAD; rm -rf /"}, "github.com/acme/app"):
+            with self.assertRaises(a2a.A2AError) as cm:
+                self.client().send("Not served.", to="cursor", admission={"repo": bad})
+            self.assertEqual(cm.exception.code, a2a.NOT_SERVED, bad)
+        self.assertEqual(self.tasks(), 1)
+
+    def test_origin_spellings_of_one_repository_normalise_alike_and_a_local_path_is_no_identity(self):
+        for url in ("git@github.com:acme/app.git", "ssh://git@github.com/acme/app", "https://u:p@GitHub.com/acme/app.git/",
+                    "https://github.com/acme/app", "github.com:acme/app"):
+            self.assertEqual(a2a.normalize_origin(url), "github.com/acme/app", url)
+        self.assertEqual(a2a.normalize_origin("gitlab.com:acme/app"), "gitlab.com/acme/app")
+        for local in ("/Users/someone/src/app.git", "file:///Users/someone/src/app", "../app.git", "https://[bad"):
+            self.assertEqual(a2a.normalize_origin(local), "", local)
+        self.git_work(origin="/Users/someone/src/app.git")
+        self.assertIsNone(a2a.repo_identity(self.work), "a clone of a local path sends no repository identity")
+
+    def test_admission_counts_an_any_task_a_family_run_has_claimed(self):
+        tid = boardlib.topic_id(self.conn, "room:x", "user:tester")
+        boardlib.task_add(self.conn, tid, "local work", "b", "user:tester", False, assignee="any")
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='claude:task1'")
+        with self.assertRaises(a2a.A2AError) as cm:
+            self.client().send("Busy?", to="claude", admission={"repo": None})
+        self.assertEqual(cm.exception.code, a2a.BUSY)
+        self.client().send("Cursor is free.", to="cursor", admission={"repo": None})
+
+    def test_a_client_removed_between_the_token_check_and_the_post_counts_as_peer(self):
+        self.assertEqual(a2a.client_origin("nobody"), "peer")
+
+    def test_send_cli_with_admission_exits_75_when_busy_and_76_when_the_repo_is_not_served(self):
+        self.git_work()
+        self.client().send("Taken.", to="claude")
+        argv = [sys.executable, str(BIN / "bridge-a2a"), "send", "--url", self.url, "--to", "claude", "--admission",
+                "--timeout", "20", "--", "Review it."]
+        p = subprocess.run(argv, capture_output=True, text=True, env=self.cli_env(), timeout=60, cwd=str(self.work))
+        self.assertEqual(p.returncode, 75, p.stderr)
+        other = Path(self.tmp.name) / "other"                    # a checkout of another repository
+        subprocess.run(["git", "clone", "-q", str(self.work), str(other)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other), "remote", "set-url", "origin", "git@github.com:acme/other.git"],
+                       check=True, capture_output=True)
+        argv[argv.index("claude")] = "cursor"
+        self.cfg.allow_write = True                              # the receiver-host case of ruling 6 is a write
+        write = argv[:-2] + ["--mode", "write", "--", "Fix it."]
+        p = subprocess.run(write, capture_output=True, text=True, env=self.cli_env(), timeout=60, cwd=str(other))
+        self.assertEqual(p.returncode, 76, p.stderr)
+        self.assertEqual(self.tasks(), 1)
+        bare = Path(self.tmp.name) / "bare"                      # a write from a checkout with no origin: decided here
+        subprocess.run(["git", "init", "-q", str(bare)], check=True, capture_output=True)
+        p = subprocess.run(write, capture_output=True, text=True, env=self.cli_env(), timeout=60, cwd=str(bare))
+        self.assertEqual(p.returncode, 76, p.stderr)
+        self.assertEqual(self.tasks(), 1, "nothing was sent")
+        ask = subprocess.run(argv[:-4] + ["--timeout", "3", "--", "Review it."], capture_output=True, text=True,
+                             env=self.cli_env(), timeout=60, cwd=str(other))
+        self.assertNotIn(ask.returncode, (75, 76), "an ask crosses without a repository check, as it always did")
+        self.assertEqual(self.tasks(), 2)
+
+    def test_an_owner_host_send_asks_admission_without_a_repository(self):
+        self.git_work()
+        other = Path(self.tmp.name) / "other"                    # a checkout this server does not serve
+        subprocess.run(["git", "clone", "-q", str(self.work), str(other)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other), "remote", "set-url", "origin", "git@github.com:acme/other.git"],
+                       check=True, capture_output=True)
+        self.cfg.allow_write = True
+        argv = [sys.executable, str(BIN / "bridge-a2a"), "send", "--url", self.url, "--to", "claude", "--admission",
+                "--timeout", "3", "--mode", "write", "--", "Return a diff."]
+        refused = subprocess.run(argv, capture_output=True, text=True, env=self.cli_env(), timeout=60, cwd=str(other))
+        self.assertEqual(refused.returncode, 76, refused.stderr)
+        argv[argv.index("write")] = "plan"                      # how dispatch sends an owner-host task
+        owner = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd=str(other),
+                               env=self.cli_env(AGENT_BRIDGE_A2A_HOST="owner"))
+        self.assertNotIn(owner.returncode, (75, 76), owner.stderr)    # admitted: the files travel in the prompt
+        self.assertEqual(self.tasks(), 1)
+
+    def test_a_busy_code_after_the_task_was_queued_is_a_plain_failure_never_75(self):
+        # only the admission send itself can be refused: a -32010 from a later tasks/get means the remote kept the task,
+        # so exit 75 there would re-queue it here too and run it twice
+        real, calls = a2a.task_view, {"n": 0}
+
+        def view(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] > 1:                                   # the send's own view passes; every poll after fails
+                raise a2a.RpcError(a2a.BUSY, "busy")
+            return real(*a, **kw)
+        self.git_work()
+        argv = [sys.executable, str(BIN / "bridge-a2a"), "send", "--url", self.url, "--to", "claude", "--admission",
+                "--timeout", "20", "--poll", "0.2", "--", "Review it."]
+        with mock.patch.object(a2a, "task_view", view):
+            p = subprocess.run(argv, capture_output=True, text=True, env=self.cli_env(), timeout=60, cwd=str(self.work))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(self.tasks(), 1, "the task was queued there")
+
+    # -- remotes (docs/FEDERATION.md §6): a file of URLs and families; each token only in AGENT_BRIDGE_A2A_TOKEN_<NODE>
+    def remote_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(BIN / "bridge-a2a"), "remote", *args], capture_output=True,
+                              text=True, env=self.cli_env(), timeout=60)
+
+    def test_remote_add_keeps_no_token_on_disk_and_refuses_what_could_not_be_sent_to(self):
+        p = self.remote_cli("add", "box-a", "--url", self.url, "--families", "claude,cursor")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("AGENT_BRIDGE_A2A_TOKEN_BOX_A", p.stdout, "it says where the token goes")
+        remotes = self.home / ".agent-bridge" / "state" / "a2a" / "remotes.json"
+        self.assertEqual(json.loads(remotes.read_text()), {"box-a": {"url": self.url, "families": ["claude", "cursor"]}})
+        self.assertIn("box-a", self.remote_cli("list").stdout)
+        for bad in (["add", "Box", "--url", self.url, "--families", "claude"],
+                    ["add", "box-b", "--url", "ftp://x", "--families", "claude"],
+                    ["add", "box-b", "--url", self.url, "--families", "a2a"],
+                    ["add", "box-b", "--url", "http://u:secret@127.0.0.1:9", "--families", "claude"]):
+            self.assertEqual(self.remote_cli(*bad).returncode, 2, bad)
+        clash = self.remote_cli("add", "box_a", "--url", self.url, "--families", "claude")
+        self.assertEqual(clash.returncode, 2, "box_a would share box-a's token variable")
+        self.assertIn("AGENT_BRIDGE_A2A_TOKEN_BOX_A", clash.stderr)
+        self.assertEqual(self.remote_cli("remove", "box-a").returncode, 0)
+        self.assertEqual(self.remote_cli("remove", "box-a").returncode, 1)
+
+    def test_send_to_a_named_remote_uses_its_url_from_the_file_and_its_token_from_the_environment(self):
+        self.assertEqual(self.remote_cli("add", "box-a", "--url", self.url, "--families", "claude").returncode, 0)
+        self.reply_when_asked("answer", ANSWER)
+        env = {k: v for k, v in self.cli_env().items() if k not in (a2a.URL_VAR, a2a.TOKEN_VAR)}
+        argv = [sys.executable, str(BIN / "bridge-a2a"), "send", "--remote", "box-a", "--to", "claude",
+                "--timeout", "20", "--poll", "0.2", "--", "Review it."]
+        for shell in (env, {**env, a2a.TOKEN_VAR: "another-remotes-token"}):
+            no_token = subprocess.run(argv, capture_output=True, text=True, env=shell, timeout=60)
+            self.assertEqual(no_token.returncode, 2, "no node token: refused, and the generic one is never used")
+            self.assertIn("set AGENT_BRIDGE_A2A_TOKEN_BOX_A", no_token.stderr)
+        self.assertEqual(self.tasks(), 0, "nothing reached the remote")
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                           env={**env, "AGENT_BRIDGE_A2A_TOKEN_BOX_A": self.token})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout.splitlines()[-1])["text"], ANSWER)
+        unknown = subprocess.run([sys.executable, str(BIN / "bridge-a2a"), "send", "--remote", "nope", "--", "x"],
+                                 capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(unknown.returncode, 2)
+
+    def test_the_adapter_names_the_node_dispatch_chose_and_its_family(self):
+        o = argparse.Namespace(mode="ask", timeout=60, model=None, session=None, cont=False)
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_A2A_NODE": "box-a", "AGENT_BRIDGE_A2A_TO": "cursor",
+                                          "AGENT_BRIDGE_TASK": "7"}):
+            argv = ADAPTERS["a2a"].argv(o, "p")
+        self.assertEqual(argv[:3], ["send", "--remote", "box-a"])
+        self.assertNotIn("--url", argv)
+        self.assertEqual(argv[argv.index("--to") + 1], "cursor")
+        self.assertIn("--admission", argv)
+        with mock.patch.dict(os.environ, {a2a.URL_VAR: "http://h:1"}):
+            self.assertEqual(ADAPTERS["a2a"].argv(o, "p")[:3], ["send", "--url", "http://h:1"])
+
     def test_send_cli_prints_json_lines_the_adapter_reads(self):
         self.reply_when_asked("answer", ANSWER)
         p = subprocess.run([sys.executable, str(BIN / "bridge-a2a"), "send", "--url", self.url, "--to", "claude",
@@ -625,6 +826,40 @@ class Server(unittest.TestCase):
         row = self.conn.execute("SELECT status, result FROM tasks WHERE id=?", (task,)).fetchone()
         self.assertEqual((row["status"], row["result"]), ("done", ANSWER))
         self.assertNotIn(self.token, p.stdout + p.stderr)
+
+    def test_a_dispatched_turn_reaches_a_named_remote_and_no_local_peer_ever_holds_a_remote_token(self):
+        self.assertEqual(self.remote_cli("add", "box-a", "--url", self.url, "--families", "claude").returncode, 0)
+        tid, seq, task = self.turn_to_a2a()
+        self.reply_when_asked("answer", ANSWER)
+        env = {k: v for k, v in self.cli_env().items() if k not in (a2a.URL_VAR, a2a.TOKEN_VAR)}
+        env.update({"AGENT_BRIDGE_TASK": str(task), "AGENT_BRIDGE_IDENTITY": f"a2a:task{task}",
+                    "AGENT_BRIDGE_A2A_NODE": "box-a", "AGENT_BRIDGE_A2A_TO": "claude",
+                    "AGENT_BRIDGE_A2A_TOKEN_BOX_A": self.token})          # the dispatcher's shell holds it
+        p = subprocess.run([sys.executable, str(BIN / "ask-agent"), "a2a", "-d", str(self.work), "-t", "30",
+                            "Review it."], capture_output=True, text=True, env=env, timeout=90)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.conn.execute("SELECT kind FROM messages WHERE topic_id=? AND reply_to=?",
+                                           (tid, seq)).fetchone()["kind"], "answer")
+        self.assertNotIn(self.token, p.stdout + p.stderr)
+        # what each run's environment is built from: the a2a run gets its node's token, under the generic name only;
+        # any other peer gets no remote token at all — so a peer that calls bridge-a2a itself is refused (401)
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_A2A_TOKEN_BOX_A": self.token, "AGENT_BRIDGE_A2A_NODE": "box-a"}):
+            a2a_run = core.peer_env(ADAPTERS["a2a"].run_env(), ADAPTERS["a2a"].env_keep)
+            claude_run = core.peer_env(ADAPTERS["claude"].run_env(), ADAPTERS["claude"].env_keep)
+        self.assertEqual(a2a_run.get(a2a.TOKEN_VAR), self.token)
+        self.assertNotIn("AGENT_BRIDGE_A2A_TOKEN_BOX_A", a2a_run)
+        self.assertNotIn(self.token, claude_run.values())
+        with mock.patch.dict(os.environ, {a2a.TOKEN_VAR: "another-remotes-token", "AGENT_BRIDGE_A2A_NODE": "box-a"}):
+            tokenless = core.peer_env(ADAPTERS["a2a"].run_env(), ADAPTERS["a2a"].env_keep)
+        self.assertEqual(tokenless[a2a.TOKEN_VAR], "", "a node with no token never gets another remote's")
+        spoof = [sys.executable, str(BIN / "bridge-a2a"), "send", "--remote", "box-a", "--timeout", "5", "--", "x"]
+        peer = {**claude_run, "HOME": str(self.home), "AGENT_BRIDGE_IDENTITY": "a2a:task1"}
+        as_run = subprocess.run(spoof, capture_output=True, text=True, timeout=60, env=peer)   # hop marker kept
+        self.assertEqual(as_run.returncode, 1, as_run.stderr)
+        self.assertIn("unauthorized", as_run.stderr)
+        no_hop = subprocess.run(spoof, capture_output=True, text=True, timeout=60,
+                                env={k: v for k, v in peer.items() if k != "AGENT_BRIDGE_HOP"})   # marker dropped
+        self.assertEqual(no_hop.returncode, 2, no_hop.stderr)
 
     def test_a_remote_blocked_fails_the_turn_with_a_missing_line(self):
         tid, seq, task = self.turn_to_a2a()

@@ -20,7 +20,7 @@ BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 
 import boardlib
-from bridgelib import ledger, policy, runner
+from bridgelib import a2a, core, ledger, policy, runner
 from bridgelib.adapters import ADAPTERS, Parsed
 from bridgelib.runner import BoardRun
 
@@ -47,6 +47,9 @@ class Turns(unittest.TestCase):
                         mock.patch.object(ledger, "LEDGER", board_dir / "ledger.jsonl"),   # _score_reply logs here
                         # _execute checks policy.json before anything else: never the user's real one
                         mock.patch.object(policy, "POLICY_PATH", home / ".agent-bridge" / "policy.json"),
+                        # dispatch reads remotes, quota and busy marks: never the user's real ones
+                        mock.patch.object(a2a, "REMOTES", home / ".agent-bridge" / "state" / "a2a" / "remotes.json"),
+                        mock.patch.object(core, "QUOTA_DIR", home / ".agent-bridge" / "state" / "quota"),
                         mock.patch.dict(os.environ, {"HOME": str(home), "USER": "tester"})]
         for p in self.patches:
             p.start()
@@ -172,6 +175,7 @@ class Turns(unittest.TestCase):
         agent.name = "cursor"
         agent.preamble.return_value, agent.prepare.return_value = "", []
         agent.resolve.return_value, agent.argv.return_value = "/bin/true", []
+        agent.run_env.return_value = {}
         board = mock.Mock(env={})
         o = argparse.Namespace(ignore_quota=True, depth="standard", dir=self.tmp.name, board=True, timeout=5)
         with mock.patch.object(runner, "RUNS", Path(self.tmp.name) / "runs"), \
@@ -308,7 +312,8 @@ class Turns(unittest.TestCase):
         # a remote family has no board tools and should learn nothing local: the request, its shape, nothing else
         boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="a2a")
         with mock.patch.object(board.subprocess, "Popen") as popen, mock.patch.object(board.B, "live_workers",
-                                                                                        return_value=[]):
+                                                                                        return_value=[]), \
+                mock.patch.dict(os.environ, {"AGENT_BRIDGE_A2A_URL": "http://127.0.0.1:1"}):   # one remote: node env
             self.assertEqual(board.dispatch_once(self.conn, o, ["a2a"], [], "/bin/ask-agent"), ["#2→a2a"])
         remote = popen.call_args.args[0][-1]
         self.assertIn(REQUEST, remote)

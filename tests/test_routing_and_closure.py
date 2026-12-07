@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 import boardlib  # noqa: E402
-from bridgelib import ledger, runner  # noqa: E402
+from bridgelib import core, ledger, runner  # noqa: E402
 from test_board_protocol import Board, _load  # noqa: E402
 
 USER = "user:tester"
@@ -153,6 +153,128 @@ class TestRoutingAndClosure(Board):
         # Cancel task -> closure becomes ready cleanly
         boardlib.task_cancel(self.conn, task_id, USER)
         self.assertTrue(boardlib.closure_readiness(self.conn, "room:work")["ready"])
+
+    def test_work_that_already_crossed_or_was_sent_home_never_crosses_and_the_rest_may(self):
+        board = _load("bridge-board")
+        tid, _ = boardlib.open_topic(self.conn, "room:fed", USER, False)
+
+        def add(requester: str, assignee: str = "any", peer: bool = False) -> int:
+            return boardlib.task_add(self.conn, tid, f"from {requester}", "b", requester, peer, assignee=assignee)
+
+        turn = add("a2a:bob")
+        held = {
+            "a turn that came over A2A": turn,
+            "the same, naming a2a": add("a2a:bob", "a2a"),
+            "a hop identity": add("claude@hop"),
+            "a child of a run whose task crossed": add(f"claude:task{turn}"),
+            "a child of a run whose task row is gone": add("claude:task999"),
+            "sent home by the route check": add(USER),
+        }
+        self.conn.execute("UPDATE tasks SET route='local' WHERE id=?", (held["sent home by the route check"],))
+        mine = add(USER)
+        crossers = {"the user's": mine, "the primary's, naming a2a": add(CLAUDE, "a2a"),
+                    "a peer's (judged in ask-agent)": add(CURSOR, peer=True),
+                    "a child of the user's run": add(f"claude:task{mine}")}
+        for why, task in held.items():
+            self.assertEqual(self.conn.execute("SELECT route FROM tasks WHERE id=?", (task,)).fetchone()["route"],
+                             "local" if why.startswith("sent home") else "hop", why)
+        o = argparse.Namespace(max_agents=9, include_peer_tasks=True)
+        busy = [{"family": "claude", "identity": "claude:task99", "task_id": None}]   # no local family free
+        started = []
+        with mock.patch.object(board.subprocess, "Popen"), \
+                mock.patch.object(board.B, "live_workers", return_value=busy), \
+                mock.patch.object(board, "quota_block", return_value=False), \
+                mock.patch.dict(os.environ, {"AGENT_BRIDGE_A2A_URL": "http://127.0.0.1:1"}):   # one remote: node env
+            for _ in range(len(held) + len(crossers)):                    # one a2a run per pass
+                started += board.dispatch_once(self.conn, o, ["claude", "a2a"], [], "/bin/ask-agent")
+        self.assertEqual(sorted(started), sorted(f"#{t}→a2a" for t in crossers.values()))
+        status = {r["id"]: r["status"] for r in self.conn.execute("SELECT id, status FROM tasks")}
+        for why, task in held.items():
+            self.assertEqual(status[task], "queued", why)
+
+    def test_an_any_task_never_falls_back_to_a_busy_remote_and_an_old_a2a_row_stays_home(self):
+        board = _load("bridge-board")
+        tid, _ = boardlib.open_topic(self.conn, "room:busy", USER, False)
+        task = boardlib.task_add(self.conn, tid, "user asks", "b", USER, False, assignee="any")
+        old = boardlib.task_add(self.conn, tid, "remote turn", "b", "a2a:bob", False, assignee="any")
+        self.conn.execute("UPDATE tasks SET route=NULL WHERE id=?", (old,))        # a row from before the migration
+        o = argparse.Namespace(max_agents=9, include_peer_tasks=True)
+        busy = [{"family": "claude", "identity": "claude:task99", "task_id": None}]
+        quota = self.home / ".agent-bridge" / "state" / "quota"
+        with mock.patch.object(board.subprocess, "Popen"), mock.patch.object(board.B, "live_workers", return_value=busy), \
+                mock.patch.dict(os.environ, {"AGENT_BRIDGE_A2A_URL": "http://127.0.0.1:1"}):
+            for mark in (lambda: core.busy_mark("a2a@env", "refused"), lambda: core.quota_mark("a2a", "usage limit")):
+                mark()                       # busy, or out of quota: not even the last-resort pick of an `any` task
+                self.assertEqual(board.dispatch_once(self.conn, o, ["claude", "a2a"], [], "/bin/ask-agent"), [])
+                for f in quota.glob("a2a*.json"):
+                    f.unlink()
+            self.assertEqual(board.dispatch_once(self.conn, o, ["claude", "a2a"], [], "/bin/ask-agent"),
+                             [f"#{task}→a2a"], "the user's task crosses once the mark is gone")
+            self.assertEqual(board.dispatch_once(self.conn, o, ["claude", "a2a"], [], "/bin/ask-agent"), [],
+                             "alone in the queue, the pre-migration A2A row still never crosses")
+        self.assertEqual(self.conn.execute("SELECT status FROM tasks WHERE id=?", (old,)).fetchone()[0], "queued")
+
+    def test_two_remotes_run_at_once_each_task_names_its_node_and_a_busy_node_is_skipped(self):
+        board = _load("bridge-board")
+        remotes = self.home / ".agent-bridge" / "state" / "a2a" / "remotes.json"
+        self.enterContext(mock.patch.object(board.a2a, "REMOTES", remotes))
+        board.a2a.save_remote("box-a", "http://127.0.0.1:1", ["copilot", "claude"])
+        board.a2a.save_remote("box-b", "http://127.0.0.1:2", ["cursor"])
+        board.a2a.save_remote("box-c", "http://127.0.0.1:3", ["claude"])     # no token in this shell: never a candidate
+        self.enterContext(mock.patch.dict(os.environ, {"AGENT_BRIDGE_A2A_TOKEN_BOX_A": "SECRET-A",
+                                                       "AGENT_BRIDGE_A2A_TOKEN_BOX_B": "SECRET-B"}))
+        tid, _ = boardlib.open_topic(self.conn, "room:two", USER, False)
+        tasks = [boardlib.task_add(self.conn, tid, f"review the retry loop {i}", "b", USER, False, assignee="a2a")
+                 for i in range(3)]
+        o = argparse.Namespace(max_agents=9, include_peer_tasks=True)
+        core.busy_mark("a2a@box-a", "refused")                       # box-a refused a moment ago: box-b only
+        with mock.patch.object(board.subprocess, "Popen") as popen, \
+                mock.patch.object(board.B, "live_workers", return_value=[]):
+            self.assertEqual(board.dispatch_once(self.conn, o, ["a2a"], [], "/bin/ask-agent"),
+                             [f"#{tasks[0]}→a2a@box-b"])
+            (self.home / ".agent-bridge" / "state" / "quota" / "a2a@box-a.busy.json").unlink()
+            live = [{"family": "a2a", "identity": f"a2a:task{tasks[0]}", "task_id": tasks[0]}]
+            with mock.patch.object(board.B, "live_workers", return_value=live):   # box-b has our run: box-a takes one
+                self.assertEqual(board.dispatch_once(self.conn, o, ["a2a"], [], "/bin/ask-agent"),
+                                 [f"#{tasks[1]}→a2a@box-a"])
+        envs = [c.kwargs["env"] for c in popen.call_args_list]
+        self.assertEqual([(e[core.A2A_NODE_VAR], e.get(core.A2A_TO_VAR)) for e in envs],
+                         [("box-b", "cursor"), ("box-a", "claude")])           # a review prefers claude where offered
+        nodes = {r["id"]: r["node"] for r in self.conn.execute("SELECT id, node FROM tasks")}
+        self.assertEqual((nodes[tasks[0]], nodes[tasks[1]], nodes[tasks[2]]), ("box-b", "box-a", None))
+        for call in popen.call_args_list:   # ask-agent (the bridge) inherits the shell's tokens; a peer never does
+            self.assertNotIn("SECRET", " ".join(call.args[0]), "the token never reaches argv")
+
+    def test_a_turn_to_a2a_sent_home_is_answered_and_closed_by_the_local_run_that_took_it(self):
+        tid, _ = boardlib.open_topic(self.conn, "room:home", USER, False)
+        seq = boardlib.post(self.conn, tid, USER, "shape: text\n\nReview it.", "request", to="a2a")
+        task = self.conn.execute("SELECT id FROM tasks WHERE request_seq=?", (seq,)).fetchone()["id"]
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='a2a:task1' WHERE id=?", (task,))
+        self.assertTrue(boardlib.requeue(self.conn, task, "a2a:task1", None, "local"))
+        self.assertEqual(self.conn.execute("SELECT assignee FROM tasks WHERE id=?", (task,)).fetchone()[0], "any")
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by=? WHERE id=?", (f"claude:task{task}", task))
+        boardlib.post(self.conn, tid, f"claude:task{task}", "Looks fine.", "answer", reply_to=seq)
+        row = self.conn.execute("SELECT status, result FROM tasks WHERE id=?", (task,)).fetchone()
+        self.assertEqual((row["status"], row["result"]), ("done", "Looks fine."), "done by its run, not cancelled")
+
+    def test_requeue_gives_back_only_the_callers_own_claim_and_posts_no_reply(self):
+        tid, _ = boardlib.open_topic(self.conn, "room:rq", USER, False)
+        boardlib.member_add(self.conn, tid, CLAUDE, "leader")
+        seq = boardlib.post(self.conn, tid, CLAUDE, "shape: text\n\nReview it.", "request", to="a2a")
+        task = self.conn.execute("SELECT id FROM tasks WHERE request_seq=?", (seq,)).fetchone()["id"]
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='a2a:task1' WHERE id=?", (task,))
+        self.conn.execute("INSERT INTO workers(pid, identity, family, task_id) VALUES(4242, 'a2a:task1', 'a2a', ?)",
+                          (task,))
+        self.assertFalse(boardlib.requeue(self.conn, task, "a2a:task0", 4242, "local"), "a stale claim changes nothing")
+        self.assertEqual(self.conn.execute("SELECT status FROM tasks WHERE id=?", (task,)).fetchone()[0], "claimed")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM workers").fetchone()[0], 1, "nor the worker row")
+        self.assertTrue(boardlib.requeue(self.conn, task, "a2a:task1", 4242, "local"))
+        row = self.conn.execute("SELECT status, route, claimed_by FROM tasks WHERE id=?", (task,)).fetchone()
+        self.assertEqual(tuple(row), ("queued", "local", None))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM workers").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages WHERE reply_to=?", (seq,)).fetchone()[0], 0,
+                         "no reply: the request stays open")
+        self.assertEqual(boardlib.open_obligations(self.conn, tid)[0]["seq"], seq)
 
     def test_live_roster_injected_and_updated_on_join(self):
         live = _load("bridge-live")

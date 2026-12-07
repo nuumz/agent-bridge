@@ -66,6 +66,7 @@
         "due": {"description": "card: when the default applies.", "type": "string"},
         "dir": {"description": "turn: the workspace the dispatched run starts in (stored resolved).", "type": "string"},
         "mode": {"description": "turn: the run's mode; write needs dir.", "enum": ["ask", "plan", "write"]},
+        "files": {"description": "write turn or task: comma-separated paths or globs under dir — the only files an owner-host crossing may change (docs/FEDERATION.md §8.2).", "type": "string"},
         "owner": {"description": "Informational: the identity the requester expects to answer.", "type": "string"}
       },
       "additionalProperties": {"type": "string"}
