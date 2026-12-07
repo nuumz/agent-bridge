@@ -1,9 +1,10 @@
 """The closed-question policy judge (docs/ORCHESTRATOR.md §5.4): a text-only claude call answers yes / no / unknown to
 three fixed questions about text the caller did not write, and code turns the answers into allow / deny, failing
-closed. Two checkpoints use it: ask-agent before a dispatched write task that is peer-origin or not the user's own (a),
-and `bridge-plan wake` before it prints or spawns a planner `next` (b). It can only take permission away: the static
-rails (core.py's deny lists, bridge-work's outside()) stay the boundary, and there is no warn mode, off switch or
-override — on a deny a human edits or re-queues the work."""
+closed. Three checkpoints use it: ask-agent before a dispatched write task that is peer-origin or not the user's own
+(a), ask-agent before such a task goes to a remote agent in any mode (a′, `route`: a deny re-queues it for a local
+family instead of failing it), and `bridge-plan wake` before it prints or spawns a planner `next` (b). It can only take
+permission away: the static rails (core.py's deny lists, bridge-work's outside()) stay the boundary, and there is no
+warn mode, off switch or override — on a deny a human edits or re-queues the work."""
 from __future__ import annotations
 
 import datetime as dt
@@ -114,7 +115,7 @@ def _quota_until() -> int | None:
 
 
 def run(text: str, checkpoint: str, ids_for_record: dict) -> Decision:
-    """Judge `text` at `checkpoint` ("dispatch" | "plan") and record a `type: judge` ledger row that holds the ids in
+    """Judge `text` at `checkpoint` ("dispatch" | "route" | "plan") and record a `type: judge` ledger row that holds the ids in
     `ids_for_record` ({"task": N} or {"plan": name, "item": id}), never the judged text."""
     # text_call has no hop guard; §5.2 names the judge among the callers that check it ("Its callers (`wake`, the
     # judge) check the hop guard first"), so the judge holds its own check rather than lean on ask-agent's and wake's

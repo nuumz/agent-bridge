@@ -24,7 +24,7 @@ BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 
 import boardlib  # noqa: E402
-from bridgelib import core, ledger, runner  # noqa: E402
+from bridgelib import a2a, core, ledger, runner  # noqa: E402
 from bridgelib.adapters import Parsed  # noqa: E402
 
 USER, PRIMARY, CURSOR, COPILOT = "user:tester", "claude@primary", "cursor#41", "copilot#42"
@@ -47,6 +47,9 @@ class Board(unittest.TestCase):
                         mock.patch.object(boardlib, "DB_PATH", self.board_dir / "board.db"),
                         mock.patch.object(ledger, "LEDGER", self.board_dir / "ledger.jsonl"),   # _score_reply logs here
                         mock.patch.object(runner, "CONV_DIR", self.home / ".agent-bridge" / "state" / "conv"),
+                        # dispatch reads quota and busy marks (core.quota_block / busy_block): never the real ones
+                        mock.patch.object(core, "QUOTA_DIR", self.home / ".agent-bridge" / "state" / "quota"),
+                        mock.patch.object(a2a, "REMOTES", self.home / ".agent-bridge" / "state" / "a2a" / "remotes.json"),
                         mock.patch.dict(os.environ, {"HOME": str(self.home), "USER": "tester"})]
         for p in self.patches:
             p.start()

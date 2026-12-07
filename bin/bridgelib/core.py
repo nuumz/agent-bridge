@@ -30,7 +30,14 @@ HOP_VAR = "AGENT_BRIDGE_HOP"
 
 # The caller's own session identity must not reach a peer: a nested `claude` that inherits CLAUDE_CODE_SESSION_ID
 # reports the parent's session as its own (seen 2026-10-15), and the parent's messaging token is nobody else's.
-PRIVATE_ENV_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_SESSION_", "CLAUDECODE")
+# AGENT_BRIDGE_A2A_TOKEN_<NODE>: a configured remote's token (docs/FEDERATION.md §8.5 C) — only in the environment of
+# the operator's shell and dispatch, never on disk; the a2a run gets its node's as AGENT_BRIDGE_A2A_TOKEN (A2A.run_env)
+PRIVATE_ENV_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_SESSION_", "CLAUDECODE", "AGENT_BRIDGE_A2A_TOKEN_")
+
+
+def a2a_node_token_var(node: str) -> str:
+    """The environment variable that holds remote `node`'s token: `box-a` → AGENT_BRIDGE_A2A_TOKEN_BOX_A."""
+    return "AGENT_BRIDGE_A2A_TOKEN_" + re.sub(r"[^A-Z0-9]", "_", node.upper())
 # credentials and parent-session handles that no peer needs: dropped from every peer's environment unless the adapter
 # names them in `env_keep` (the a2a run is the one that speaks to the remote; a prompt-injected local peer could print
 # them, and a nested `agy` must not inherit the caller's live LS / CSRF / conversation handles while keeping ANTIGRAVITY_HOME)
@@ -402,6 +409,28 @@ def quota_mark(peer: str, line: str) -> None:
     QUOTA_DIR.mkdir(parents=True, exist_ok=True)
     (QUOTA_DIR / f"{peer}.json").write_text(json.dumps(
         {"peer": peer, "at": int(time.time()), "line": line, "until": int(time.time()) + QUOTA_TTL}))
+
+
+A2A_NODE_VAR, A2A_TO_VAR = "AGENT_BRIDGE_A2A_NODE", "AGENT_BRIDGE_A2A_TO"   # set by dispatch for a crossing run
+A2A_HOST_VAR = "AGENT_BRIDGE_A2A_HOST"     # "owner": the remote returns a diff, applied here (FEDERATION §8.2)
+OWNER_FILE_CAP, OWNER_TOTAL_CAP = 64_000, 256_000   # bytes of one named file / of all, sent for an owner-host task
+BUSY_TTL = 120
+EXIT_BUSY, EXIT_NOT_SERVED = 75, 76   # `bridge-a2a send --admission` refused: nothing was queued on the remote
+
+
+def busy_mark(peer: str, line: str, ttl: int = BUSY_TTL) -> None:
+    """A remote that refused a dispatched task as busy (`BUSY`, docs/FEDERATION.md §5): `dispatch` routes nothing to it
+    for `ttl` seconds. Not a quota mark — a human's own `ask-agent a2a` is never blocked by it."""
+    QUOTA_DIR.mkdir(parents=True, exist_ok=True)
+    (QUOTA_DIR / f"{peer}.busy.json").write_text(json.dumps({"peer": peer, "line": line,
+                                                            "until": int(time.time()) + ttl}))
+
+
+def busy_block(peer: str) -> bool:
+    try:
+        return int(json.loads((QUOTA_DIR / f"{peer}.busy.json").read_text()).get("until", 0)) > time.time()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def quota_clear(peer: str) -> bool:

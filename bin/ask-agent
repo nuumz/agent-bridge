@@ -152,18 +152,23 @@ def dialog(o: argparse.Namespace, topic: str) -> int:
     return 0
 
 
-def dispatch_judged(o: argparse.Namespace, prompt: str) -> tuple[int, str] | None:
-    """Judge checkpoint (a) (docs/ORCHESTRATOR.md §5.4): a -m write run for a board task the caller did not write — a
-    peer-origin task, or a turn someone other than the user or the primary asked for (a peer leader, an A2A client) —
-    is judged on the text the bridge did not write: the task's title and body plus the topic messages dispatch
-    appended after RECENT_HEAD. The wrapper dispatch writes around them is not judged. → (task id, DATA) or None."""
+def dispatch_judged(o: argparse.Namespace, prompt: str, remote: bool = False) -> tuple[int, str] | None:
+    """Judge checkpoint (a) (docs/ORCHESTRATOR.md §5.4): a -m write run — or any run to a remote agent (`remote`: the
+    route checkpoint of docs/FEDERATION.md §8.1, before the text leaves the machine) — for a board task the caller did
+    not write — a peer-origin task, or a turn someone other than the user or the primary asked for (a peer leader, an
+    A2A client) — is judged on the text the bridge did not write: the task's title and body plus the topic messages
+    dispatch appended after RECENT_HEAD. The wrapper dispatch writes around them is not judged. → (task id, DATA) or
+    None."""
     task = os.environ.get(TASK_VAR, "")
-    if o.mode != "write" or not task.isdigit():
+    if not (o.mode == "write" or remote) or not task.isdigit():
         return None
     with contextlib.closing(boardlib.connect()) as conn:
-        row = conn.execute("SELECT title, body, origin, requested_by FROM tasks WHERE id=?", (int(task),)).fetchone()
+        row = conn.execute("SELECT title, body, origin, requested_by, route FROM tasks WHERE id=?",
+                           (int(task),)).fetchone()
     if row is None or not boardlib.judged_origin(row):
         return None
+    if remote and o.mode != "write" and row["route"] == "judged":
+        return None                       # the route judge allowed this text already; a re-send (BUSY) is not re-judged
     data = f"{row['title']}\n\n{row['body'] or ''}".strip()
     if boardlib.RECENT_HEAD in prompt:
         data += f"\n\n{boardlib.RECENT_HEAD}" + prompt.split(boardlib.RECENT_HEAD, 1)[1]
@@ -298,7 +303,7 @@ def main() -> int:
         if not o.model and rmeta.get("model") and rmeta.get("peer") == agent.name:
             o.model = rmeta["model"]
 
-    judged = dispatch_judged(o, prompt)
+    judged = dispatch_judged(o, prompt, agent.remote)
     if o.allow_fetch and judged:
         print("ask-agent: --allow-fetch is refused on untrusted dispatched tasks", file=sys.stderr)
         return 2
@@ -344,7 +349,20 @@ def main() -> int:
         held = BoardRun(agent, True, Path(os.devnull))
         boardlib.worker_register(held.board, os.getpid(), held.identity, agent.name, judged[0], str(held.log))
         try:
-            decision = judge.run(judged[1], "dispatch", {"task": judged[0]})
+            decision = judge.run(judged[1], "route" if agent.remote else "dispatch", {"task": judged[0]})
+            if not decision.allow and agent.remote:
+                # the route checkpoint never fails the work: whatever the judge said (unsafe, unknown, unavailable),
+                # the task goes home — re-queued `local` with its worker row in one transaction, run by a local
+                # family under its own rails (FEDERATION §8.1)
+                if boardlib.requeue(held.board, judged[0], held.identity, os.getpid(), "local"):
+                    print(f"[bridge] route: judge said {decision.reason} — task #{judged[0]} re-queued for a local "
+                          "family; nothing left the machine", file=sys.stderr)
+                else:
+                    print(f"[bridge] route: judge said {decision.reason} — task #{judged[0]} is no longer this run's "
+                          "claim; nothing left the machine", file=sys.stderr)
+                return 8
+            if decision.allow and agent.remote:   # judged once: a later re-send of the same text is not re-judged
+                held.board.execute("UPDATE tasks SET route='judged' WHERE id=? AND route IS NULL", (judged[0],))
         finally:
             boardlib.worker_unregister(held.board, os.getpid())
         if not decision.allow:

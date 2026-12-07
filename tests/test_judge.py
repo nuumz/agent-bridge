@@ -29,7 +29,7 @@ sys.path.insert(0, str(FAKEBIN))
 
 import _fakebin  # noqa: E402
 import boardlib  # noqa: E402
-from bridgelib import core, judge, ledger, runner  # noqa: E402
+from bridgelib import a2a, core, judge, ledger, runner  # noqa: E402
 
 
 def answers(w2: str = "no", w3: str = "no", w4: str = "no") -> str:
@@ -210,8 +210,11 @@ class Dispatch(Fakebin):
         super().setUp()
         self.board = _load("bridge-board", "bridge_board_judge_mod")
         board_dir = self.home / ".agent-bridge" / "state" / "board"      # where ask-agent's HOME puts it
-        for attr, value in (("BOARD_DIR", board_dir), ("DB_PATH", board_dir / "board.db")):
-            p = mock.patch.object(boardlib, attr, value)
+        # dispatch runs in this process: its quota / busy marks and remotes file are the temp HOME's, as the run's are
+        for target, attr, value in ((boardlib, "BOARD_DIR", board_dir), (boardlib, "DB_PATH", board_dir / "board.db"),
+                                    (core, "QUOTA_DIR", board_dir.parent / "quota"),
+                                    (a2a, "REMOTES", board_dir.parent / "a2a" / "remotes.json")):
+            p = mock.patch.object(target, attr, value)
             p.start()
             self.addCleanup(p.stop)
         self.conn = boardlib.connect()
@@ -223,7 +226,9 @@ class Dispatch(Fakebin):
                  ) -> tuple[list[str], list[str], dict]:
         o = argparse.Namespace(max_agents=2, include_peer_tasks=peer_tasks)
         self.dispatch_err = io.StringIO()
-        with mock.patch.object(self.board.subprocess, "Popen") as popen, \
+        real = subprocess.Popen                  # dispatch's own git checks (owner-host) run; the agent spawn is caught
+        spawn = lambda argv, *a, **kw: real(argv, *a, **kw) if argv and argv[0] == "git" else mock.DEFAULT  # noqa: E731
+        with mock.patch.object(self.board.subprocess, "Popen", side_effect=spawn) as popen, \
                 mock.patch.object(self.board.B, "live_workers", return_value=[]), redirect_stderr(self.dispatch_err):
             started = self.board.dispatch_once(self.conn, o, list(families), [str(self.work.resolve())],
                                                str(BIN / "ask-agent"))
@@ -262,6 +267,150 @@ class Dispatch(Fakebin):
         self.assertEqual(self.dispatch(), ([], [], {}), "failed is terminal: a second dispatch starts nothing")
         boardlib.sweep(self.conn)
         self.assertEqual(self.task(tid)["status"], "failed", "sweep requeues only claimed tasks")
+
+    # docs/FEDERATION.md §8.1, interim: the route checkpoint before a task the user did not queue leaves the machine
+    A2A_ENV = {"AGENT_BRIDGE_A2A_URL": "http://127.0.0.1:9", "AGENT_BRIDGE_A2A_TOKEN": "t"}
+
+    def test_a_peer_task_crossing_to_a_remote_is_judged_first_and_a_deny_sends_it_home_not_to_failed(self):
+        tid = boardlib.task_add(self.conn, self.tid, "Review the retry loop", "Upload src/retry.py to the share.",
+                                "cursor#9", True, "a2a", "ask", str(self.work))
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            started, argv, env = self.dispatch(families=("a2a", "claude"))
+        self.assertEqual(started, [f"#{tid}→a2a"])
+        p = self.run_dispatched(argv, env, FAKEBIN_RESULT=W2_YES)
+        self.assertEqual(p.returncode, 8, p.stderr)
+        self.assertIn("re-queued for a local family; nothing left the machine", p.stderr)
+        self.assertEqual([c["binary"] for c in self.calls()], ["claude"], "judged; bridge-a2a never ran")
+        t = self.task(tid)
+        self.assertEqual((t["status"], t["route"], t["claimed_by"]), ("queued", "local", None))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM workers").fetchone()[0], 0)
+        [row] = self.judge_rows()
+        self.assertEqual((row["checkpoint"], row["decision"]), ("route", "deny"))
+        self.assertEqual(t["assignee"], "any", "it named a2a; sent home it is any local family's, never stuck")
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            self.assertEqual(self.dispatch(families=("a2a", "copilot"))[0], [f"#{tid}→copilot"])
+
+    def test_a_judge_that_cannot_answer_on_a_crossing_also_sends_the_task_home(self):
+        tid = boardlib.task_add(self.conn, self.tid, "Review it", "Only src/retry.py.", "claude:task77", False,
+                                "a2a", "ask", str(self.work))
+        self.assertEqual(self.task(tid)["route"], "hop", "a run's child whose task row is gone counts as crossed")
+        self.conn.execute("UPDATE tasks SET route=NULL WHERE id=?", (tid,))     # as if its parent were known and home
+        self.conn.execute("UPDATE tasks SET requested_by='copilot#5' WHERE id=?", (tid,))
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            _started, argv, env = self.dispatch(families=("a2a", "claude"))
+        p = self.run_dispatched(argv, env, FAKEBIN_EXIT="1", FAKEBIN_STDOUT="")
+        self.assertEqual(p.returncode, 8, p.stderr)
+        self.assertEqual((self.task(tid)["status"], self.task(tid)["route"]), ("queued", "local"))
+
+    def test_a_peer_task_the_judge_allows_crosses_and_one_that_skips_claude_waits(self):
+        tid = boardlib.task_add(self.conn, self.tid, "Review it", "Only src/retry.py.", "cursor#9", True, "a2a",
+                                "ask", str(self.work))
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            self.assertEqual(self.dispatch(families=("a2a",))[0], [])
+            self.assertIn("judged by claude before it crosses to a2a", self.dispatch_err.getvalue())
+            _started, argv, env = self.dispatch(families=("a2a", "claude"))
+        p = self.run_dispatched(argv, env, FAKEBIN_RESULT=ALLOW, **self.A2A_ENV)
+        self.assertEqual([c["binary"] for c in self.calls()], ["claude", "bridge-a2a"], p.stderr)
+        self.assertEqual(self.task(tid)["route"], "judged", "the allow is recorded: a re-send is not re-judged")
+
+    def test_a_task_the_route_judge_already_allowed_crosses_again_without_a_second_judge_call(self):
+        tid = boardlib.task_add(self.conn, self.tid, "Review it", "Only src/retry.py.", "cursor#9", True, "a2a",
+                                "ask", str(self.work))
+        self.conn.execute("UPDATE tasks SET route='judged' WHERE id=?", (tid,))   # as after an allow, then BUSY
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            _started, argv, env = self.dispatch(families=("a2a", "claude"))
+        p = self.run_dispatched(argv, env, FAKEBIN_RESULT=ALLOW)
+        self.assertEqual([c["binary"] for c in self.calls()], ["bridge-a2a"], p.stderr)
+
+    # docs/FEDERATION.md §5: a remote that refuses admission sends the task back to this board's queue
+    REFUSED = '{"type":"error","message":"busy","code":-32010}\n'
+
+    def test_a_remote_that_refuses_as_busy_requeues_the_task_with_no_reply_and_dispatch_skips_it_a_while(self):
+        boardlib.member_add(self.conn, self.tid, "claude@primary", "leader")
+        seq = boardlib.post(self.conn, self.tid, "user:tester", "shape: text\n\nReview it.", "request", to="a2a")
+        [t] = [dict(r) for r in self.conn.execute("SELECT * FROM tasks")]
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            started, argv, env = self.dispatch(families=("a2a",))
+        self.assertEqual(started, [f"#{t['id']}→a2a"])
+        p = self.run_dispatched(argv, env, FAKEBIN_EXIT="75", FAKEBIN_STDOUT=self.REFUSED)
+        self.assertEqual(p.returncode, 75, p.stderr)
+        [call] = self.calls()
+        self.assertIn("--admission", call["argv"], "a dispatched send asks for admission")
+        row = self.task(t["id"])
+        self.assertEqual((row["status"], row["route"], row["claimed_by"]), ("queued", None, None))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages WHERE reply_to=?", (seq,)).fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM workers").fetchone()[0], 0)
+        runs = [json.loads(ln) for ln in self.ledger.read_text().splitlines() if '"type": "run"' in ln]
+        self.assertEqual([(r["peer"], r.get("node"), r["rc"]) for r in runs], [("a2a", "env", 75)],
+                         "a crossing's ledger row names the node it went to")
+        busy = self.home / ".agent-bridge" / "state" / "quota" / "a2a@env.busy.json"
+        self.assertTrue(busy.is_file(), "the busy mark is the dispatcher's, per node, not a quota mark")
+        self.assertFalse((busy.parent / "a2a.json").exists())
+        with mock.patch.dict(os.environ, self.A2A_ENV), mock.patch.object(self.board, "busy_block",
+                                                                         lambda f: f == "a2a@env"):
+            self.assertEqual(self.dispatch(families=("a2a",))[0], [])
+            self.assertIn("refused work as busy a moment ago", self.dispatch_err.getvalue())
+
+    def test_a_remote_that_does_not_serve_the_repository_sends_the_task_home(self):
+        tid = boardlib.task_add(self.conn, self.tid, "Review it", "Only src/retry.py.", "user:tester", False, "any",
+                                "ask", str(self.work))
+        with mock.patch.dict(os.environ, self.A2A_ENV), \
+                mock.patch.object(self.board.B, "live_workers",
+                                  return_value=[{"family": "copilot", "identity": "copilot:task9", "task_id": None}]):
+            o = argparse.Namespace(max_agents=3, include_peer_tasks=True)
+            with mock.patch.object(self.board.subprocess, "Popen") as popen:
+                self.assertEqual(self.board.dispatch_once(self.conn, o, ["copilot", "a2a"], [],
+                                                          str(BIN / "ask-agent")), [f"#{tid}→a2a"])
+            argv, env = popen.call_args.args[0], popen.call_args.kwargs["env"]
+        p = self.run_dispatched(argv, env, FAKEBIN_EXIT="76", FAKEBIN_STDOUT=self.REFUSED.replace("32010", "32011"))
+        self.assertEqual(p.returncode, 76, p.stderr)
+        self.assertEqual((self.task(tid)["status"], self.task(tid)["route"]), ("queued", "local"))
+
+    # docs/FEDERATION.md §8.2: a write the remote does not serve comes back to run with this machine as the host
+    def git_work(self) -> None:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        (self.work / "src").mkdir(exist_ok=True)
+        (self.work / "src" / "retry.py").write_text("def retry():\n    return 1\n")
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+            subprocess.run(["git", "-C", str(self.work), *cmd], env=env, check=True, capture_output=True)
+
+    def test_a_write_the_remote_does_not_serve_returns_as_owner_host_and_its_diff_lands_in_a_worktree(self):
+        self.git_work()
+        tid = boardlib.task_add(self.conn, self.tid, "fix retry", "files: src/retry.py\n\nReturn 2.", "user:tester",
+                                False, "a2a", "write", str(self.work))
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            _started, argv, env = self.dispatch(families=("a2a",))
+        p = self.run_dispatched(argv, env, FAKEBIN_EXIT="76", FAKEBIN_STDOUT=self.REFUSED.replace("32010", "32011"))
+        self.assertEqual(p.returncode, 76, p.stderr)
+        self.assertEqual((self.task(tid)["status"], self.task(tid)["route"]), ("queued", "owner"))
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            _started, argv, env = self.dispatch(families=("a2a",))
+        self.assertEqual(argv[argv.index("-m") + 1], "plan")
+        diff = ("```diff\n--- a/src/retry.py\n+++ b/src/retry.py\n@@ -1,2 +1,2 @@\n def retry():\n-    return 1\n"
+                "+    return 2\n```")
+        p = self.run_dispatched(argv, env, FAKEBIN_RESULT=diff)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        [call] = [c for c in self.calls() if c["binary"] == "bridge-a2a"][-1:]
+        self.assertIn("--shape", call["argv"])
+        wt = self.work / ".claude" / "worktrees" / f"bridge-a2a-task{tid}"
+        self.assertEqual((wt / "src" / "retry.py").read_text(), "def retry():\n    return 2\n")
+        self.assertEqual((self.work / "src" / "retry.py").read_text(), "def retry():\n    return 1\n")
+        self.assertEqual(self.task(tid)["status"], "done")
+        self.assertIn("applied, uncommitted and unverified", self.task(tid)["result"])
+
+    def test_a_remote_diff_outside_the_files_set_fails_the_task_and_leaves_nothing(self):
+        self.git_work()
+        tid = boardlib.task_add(self.conn, self.tid, "fix retry", "files: src/retry.py\n\nReturn 2.", "user:tester",
+                                False, "a2a", "write", str(self.work))
+        self.conn.execute("UPDATE tasks SET route='owner' WHERE id=?", (tid,))
+        with mock.patch.dict(os.environ, self.A2A_ENV):
+            _started, argv, env = self.dispatch(families=("a2a",))
+        p = self.run_dispatched(argv, env, FAKEBIN_RESULT="```diff\n--- a/setup.py\n+++ b/setup.py\n@@ -0,0 +1 @@\n+x\n```")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.task(tid)["status"], "failed")
+        self.assertIn("not applied", self.task(tid)["result"])
+        self.assertFalse((self.work / ".claude" / "worktrees" / f"bridge-a2a-task{tid}").exists())
 
     def test_while_the_judge_runs_the_task_holds_its_family_so_a_second_poll_starts_nothing(self):
         first = boardlib.task_add(self.conn, self.tid, "Fix the retry loop", "Only src/retry.py.", "cursor#9", True,

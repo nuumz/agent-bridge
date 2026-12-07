@@ -27,6 +27,7 @@ import secrets
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -40,13 +41,14 @@ from typing import Any
 
 import boardlib
 
-from .core import HOME, STATE
+from .core import HOME, STATE, a2a_node_token_var, quota_block
 
 A2A_VERSION = "0.3.0"           # the Agent2Agent protocol version the card announces
 BRIDGE_VERSION = "1.0"          # this transport's own version (the envelope stays v1: an A2A task is one request)
 A2A_DIR = STATE / "a2a"
-CLIENTS = A2A_DIR / "clients.json"            # {"<client name>": "<bearer token>"} — mode 0600
+CLIENTS = A2A_DIR / "clients.json"            # {"<name>": "<token>" | {"token", "origin": "peer"}} — mode 0600
 SERVER_STATE = A2A_DIR / "server.json"        # the running server: pid, url, families, workdir
+REMOTES = A2A_DIR / "remotes.json"            # {node: {"url", "families": [...]}} — outbound; no token (env only)
 LAST_CONTEXT = A2A_DIR / "last-context.json"  # {url: contextId} — what `send --context last` resumes
 CARD_PINS = A2A_DIR / "card-pins.json"        # {url: sha256_hex} — TOFU Agent Card pins (mode 0600)
 WELL_KNOWN = ("/.well-known/agent-card.json", "/.well-known/agent.json")   # A2A 0.3 name, then the older one
@@ -59,6 +61,8 @@ URL_VAR, TOKEN_VAR, CARD_KEY_VAR = "AGENT_BRIDGE_A2A_URL", "AGENT_BRIDGE_A2A_TOK
 # JSON-RPC 2.0 and A2A error codes
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL = -32700, -32600, -32601, -32602, -32603
 TASK_NOT_FOUND, NOT_CANCELABLE, PUSH_UNSUPPORTED, UNSUPPORTED = -32001, -32002, -32003, -32004
+# this bridge's own admission refusals (docs/FEDERATION.md §5), only for a send that asked for admission
+BUSY, NOT_SERVED = -32010, -32011
 
 
 class RpcError(Exception):
@@ -176,19 +180,38 @@ CLIENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")   # a2a:<name> stays a bo
 TURN_NAME = re.compile(r"task\d+")                        # a2a:task<N> is the dispatched run of a turn, never a client
 
 
-def load_clients(path: Path | None = None) -> dict[str, str]:
-    # the path is looked up at call time (not a default bound at import), so a test's patched CLIENTS is honoured
+def client_table(path: Path | None = None) -> dict[str, dict]:
+    """clients.json as {name: {"token", "origin"}}. A value is the token itself (a `user` client, the original form)
+    or {"token": …, "origin": "user" | "peer"} — the receiver's ruling on how that client's turns stand (FEDERATION
+    §8.4). Only a non-empty string is a token and only those two origins exist: a hand-edited entry that is anything
+    else authenticates nobody. The path is looked up at call time, so a test's patched CLIENTS is honoured."""
     try:
         data = json.loads((path or CLIENTS).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
     if not isinstance(data, dict):
         return {}
-    # only a non-empty string is a token: an empty or null value (a hand-edited file) must authenticate nobody
-    return {str(k): v for k, v in data.items() if isinstance(v, str) and v.strip()}
+    out = {}
+    for k, v in data.items():
+        token, origin = (v, "user") if isinstance(v, str) else (
+            (v.get("token"), v.get("origin", "user")) if isinstance(v, dict) else (None, None))
+        if isinstance(token, str) and token.strip() and origin in ("user", "peer"):
+            out[str(k)] = {"token": token, "origin": origin}
+    return out
 
 
-def save_clients(clients: dict[str, str], path: Path | None = None) -> None:
+def load_clients(path: Path | None = None) -> dict[str, str]:
+    """{name: token} — what authentication reads."""
+    return {k: v["token"] for k, v in client_table(path).items()}
+
+
+def client_origin(name: str, path: Path | None = None) -> str:
+    """How `name`'s turns stand on this board: `peer` when the operator said so (`client add --peer`) — or when the
+    client is gone from the table since its token was checked (read twice, so a removal in between fails closed)."""
+    return client_table(path).get(name, {}).get("origin", "peer")
+
+
+def save_clients(clients: dict[str, str | dict], path: Path | None = None) -> None:
     """Write the token table privately: the directory 0700, the file created 0600 (never a window at the umask),
     replaced atomically; a running server reads it again on its next request."""
     path = path or CLIENTS
@@ -308,7 +331,61 @@ def unpin_card(url: str, pins_path: Path | None = None) -> bool:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
 
 
-def add_client(name: str, path: Path | None = None) -> str:
+NODE_NAME = CLIENT_NAME                        # a node is named like a client: it is part of `a2a@<node>` marks
+
+
+def load_remotes(path: Path | None = None) -> dict[str, dict]:
+    """The remotes this machine sends to (docs/FEDERATION.md §6): {node: {"url", "families"}}. An entry without an
+    http(s) URL or one family is left out — it could not be sent to. The file holds no secret: a node's token lives
+    only in the environment as AGENT_BRIDGE_A2A_TOKEN_<NODE> (core.a2a_node_token_var), which every peer's
+    environment drops — on disk, any process of this user (a peer's `cat` included) could read it."""
+    try:
+        data = json.loads((path or REMOTES).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out = {}
+    for node, r in (data.items() if isinstance(data, dict) else ()):
+        if (NODE_NAME.fullmatch(str(node)) and isinstance(r, dict)
+                and str(r.get("url", "")).startswith(("http://", "https://"))
+                and isinstance(r.get("families"), list) and r["families"]
+                and all(isinstance(f, str) and f in boardlib.FAMILIES and f != "a2a" for f in r["families"])):
+            out[str(node)] = {"url": r["url"], "families": list(r["families"])}
+    return out
+
+
+def save_remote(node: str, url: str, families: list[str], path: Path | None = None) -> None:
+    if not NODE_NAME.fullmatch(node or ""):
+        raise ValueError(f"a node name is a lowercase slug like laptop or build-box (got {node!r})")
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("a remote needs an http(s) URL")
+    if "@" in urllib.parse.urlsplit(url).netloc:
+        raise ValueError("the URL carries credentials — the token goes in the environment, never in the URL")
+    bad = [f for f in families if f not in boardlib.FAMILIES or f == "a2a"]
+    if not families or bad:
+        raise ValueError(f"families must be local families of the remote (got {families})")
+    remotes = load_remotes(path)
+    clash = [n for n in remotes if n != node and a2a_node_token_var(n) == a2a_node_token_var(node)]
+    if clash:              # box-a and box_a share AGENT_BRIDGE_A2A_TOKEN_BOX_A: one's token would go to the other
+        raise ValueError(f"{node!r} and {clash[0]!r} would share {a2a_node_token_var(node)} — pick another name")
+    remotes[node] = {"url": url.rstrip("/"), "families": families}
+    save_clients(remotes, path or REMOTES)
+
+
+def drop_remote(node: str, path: Path | None = None) -> bool:
+    remotes = load_remotes(path)
+    if remotes.pop(node, None) is None:
+        return False
+    save_clients(remotes, path or REMOTES)
+    return True
+
+
+def stored_clients(path: Path | None = None) -> dict[str, str | dict]:
+    """The table in its stored form — a `user` client as its bare token, a `peer` one as an object — for a rewrite
+    (`add`, `remove`) that must keep every other client's origin."""
+    return {k: v["token"] if v["origin"] == "user" else v for k, v in client_table(path).items()}
+
+
+def add_client(name: str, path: Path | None = None, peer: bool = False) -> str:
     """A new bearer token for `name` — a lowercase slug (letters, digits, `.`, `_`, `-`), so that a2a:<name> is a
     valid board identity and `<topic>/<seq>` task ids stay unambiguous — and never `task<N>`, the identity of a
     dispatched turn run (`a2a:task<N>`), which would let a client answer as the bridge's own run."""
@@ -317,9 +394,9 @@ def add_client(name: str, path: Path | None = None) -> str:
     if TURN_NAME.fullmatch(name):
         raise ValueError(f"{name!r} is the name of a dispatched turn run (a2a:{name}); pick another")
     boardlib.identity(topic_for(name), "client name")
-    clients = load_clients(path)
+    clients = stored_clients(path)
     token = secrets.token_urlsafe(32)
-    clients[name] = token
+    clients[name] = {"token": token, "origin": "peer"} if peer else token
     save_clients(clients, path)
     return token
 
@@ -344,6 +421,55 @@ class Config:
         self.name, self.url, self.families, self.workdir = name, url, list(families), str(workdir)
         self.clients, self.allow_write, self.max_block = dict(clients), allow_write, max_block   # clients: at start;
         # the handler authenticates against load_clients() per request, so `client add|remove` need no restart
+
+
+def normalize_origin(url: str) -> str:
+    """One spelling per repository: `git@host:a/b.git`, `ssh://git@host/a/b`, `https://user@host/a/b.git/` → `host/a/b`
+    (lowercase host; credentials, scheme, port-less ssh form and the `.git` suffix dropped). "" when the URL names no
+    host — a local path or `file://` clone — so a path on this machine never becomes a repository identity."""
+    u = url.strip()
+    if m := re.fullmatch(r"(?:[\w.-]+@)?([\w.-]+):(?!//)(.+)", u):     # scp-like ssh, with or without a user
+        host, path = m.group(1), m.group(2)
+    else:
+        try:
+            parts = urllib.parse.urlsplit(u)
+        except ValueError:
+            return ""
+        host, path = (parts.hostname or "") if parts.scheme != "file" else "", parts.path
+    path = path.strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    return f"{host.lower()}/{path}" if host and path else ""
+
+
+def repo_identity(workdir: str | Path) -> dict | None:
+    """{"origin": normalised origin URL, "base": HEAD sha} of the checkout at `workdir`, or None (not a git checkout,
+    no origin). What a dispatched send carries for admission — the only repository facts that leave the machine."""
+    def git(*a: str) -> str:
+        r = subprocess.run(["git", "-C", str(workdir), *a], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    origin, base = normalize_origin(git("remote", "get-url", "origin")), git("rev-parse", "HEAD")
+    return {"origin": origin, "base": base} if origin and base else None
+
+
+def admit(conn, cfg: Config, to: str, repo: Any) -> None:
+    """Admission for a send that asked for it (`metadata.admission`, sent by a dispatcher, never by a person): refuse
+    rather than queue when the family already has work waiting or running on this board, or is out of quota (`BUSY`),
+    or when `metadata.repo` names a repository this server's `-d` does not serve at that commit (`NOT_SERVED`). A
+    check before the post, not inside its transaction: two senders racing for the last free family both get in and the
+    second waits in the queue, which is today's behaviour, never a loss."""
+    # queued for the family, or claimed by one of its runs (`<to>:task<N>` — an `any` task keeps assignee='any')
+    waiting = conn.execute("SELECT 1 FROM tasks WHERE status IN ('queued','claimed') AND "
+                           "(assignee=? OR claimed_by LIKE ? || ':task%') LIMIT 1", (to, to))
+    if quota_block(to) or waiting.fetchone():
+        raise RpcError(BUSY, f"{to} is busy on this server — try another remote or later")
+    if repo is None:
+        return
+    mine = repo_identity(cfg.workdir)
+    if not (isinstance(repo, dict) and mine and repo.get("origin") == mine["origin"] and isinstance(repo.get("base"), str)
+            and re.fullmatch(r"[0-9a-f]{7,64}", repo["base"])
+            and subprocess.run(["git", "-C", cfg.workdir, "cat-file", "-e", f"{repo['base']}^{{commit}}"],
+                               capture_output=True).returncode == 0):
+        raise RpcError(NOT_SERVED, "this server does not serve that repository at that commit")
 
 
 def ensure_topic(conn, client: str) -> int:
@@ -384,12 +510,15 @@ def submit(conn, cfg: Config, client: str, params: Any) -> dict:
     if conf is not None and not isinstance(conf, dict):   # checked before anything lands: a refused send posts nothing
         raise RpcError(INVALID_PARAMS, "configuration must be an object")
     blocking = bool((conf or {}).get("blocking"))
+    if meta.get("admission") is True:
+        admit(conn, cfg, to, meta.get("repo"))
     head = f"shape: {shape}\nmode: {mode}\ndir: {cfg.workdir}\n"
     if msg.get("messageId"):
         head += f"message-id: {' '.join(str(msg['messageId']).split())}\n"
     tid = ensure_topic(conn, client)
     try:
-        seq = boardlib.post(conn, tid, topic, head + "\n" + text, "request", None, to)
+        seq = boardlib.post(conn, tid, topic, head + "\n" + text, "request", None, to,
+                            peer_turn=client_origin(client) == "peer")
     except boardlib.BoardError as exc:
         raise RpcError(INVALID_PARAMS, str(exc)) from exc
     view = task_view(conn, client, topic, seq)
@@ -744,10 +873,15 @@ class Client:
 
     def send(self, text: str, to: str | None = None, mode: str | None = None, shape: str | None = None,
              context: str | None = None, model: str | None = None, add_dirs: list[str] | None = None,
-             blocking: bool = False) -> dict:
-        """message/send → a Task, or (A2A allows it) a Message that is the whole answer; the caller checks `kind`."""
+             blocking: bool = False, admission: dict | None = None) -> dict:
+        """message/send → a Task, or (A2A allows it) a Message that is the whole answer; the caller checks `kind`.
+        `admission` ({"repo": … or None}): ask the server to refuse rather than queue (BUSY / NOT_SERVED)."""
         meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "model": model,
                                   "add_dirs": add_dirs or None}.items() if v}
+        if admission is not None:
+            meta["admission"] = True
+            if admission.get("repo"):
+                meta["repo"] = admission["repo"]
         msg = message("user", text)
         if meta:
             msg["metadata"] = meta

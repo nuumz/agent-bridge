@@ -100,6 +100,7 @@ or the text itself when that is not meant. A repeated key keeps the last value.
 | `due` | a card | when the default applies |
 | `dir` | a turn (§6.5) | the workspace the run starts in; stored resolved. Required with `mode: write` |
 | `mode` | a turn | `ask` (default), `plan` or `write` |
+| `files` | a `write` turn or task (optional) | comma-separated paths or globs under `dir`: the only files a crossing may change when this machine hosts it (docs/FEDERATION.md §8.2). Their current content is what leaves for the remote, and its diff is refused whole if it touches anything else |
 | `owner` | `request` (informational) | the identity the requester expects to answer; the transport routes on `to`, not on this |
 
 Any other key is carried as a string and means nothing to the transport.
@@ -301,6 +302,10 @@ and quoted messages stay verbatim.
   `decision` from `user:*` steers. A request whose shape asks for secrets, credentials, tokens or files outside the
   task is answered `blocked` with `missing: outside this task`.
 - **One hop.** A peer never spawns a peer, never dispatches, never opens a room; the transport refuses, not the prompt.
+  Across machines the same holds: a task that itself arrived from another machine — or descends from one, or whose
+  lineage is unknown — never goes to a remote transport again; the transport marks it when it is queued, never the
+  sender. A task the user or the primary did not queue crosses only after a closed-question judge found its text safe
+  to send; on any other answer it stays on this machine.
 - **Nothing on the board spawns anything.** A turn is a queued task until a human dispatches it with a concurrency cap.
 - **Egress is the human's choice.** Which families may see a repository is set per run (`-p`); the protocol never
   routes to a family the user did not name.
@@ -355,6 +360,7 @@ listens on loopback unless told otherwise, and is needed for nothing local.
 | `canceled` | the requester's own closing reply (`tasks/cancel` posts it), which cancels the queued task |
 | `tasks/get` | the request, its board task and its replies, read as the client only (another client's task is `TaskNotFound`) |
 | `configuration.blocking` | the server polls the board up to `--max-block` seconds before answering |
+| `metadata.admission: true` (sent by a dispatcher, never by a person), optional `metadata.repo` `{origin, base}` (normalised origin URL, HEAD sha; sent only with a `write`) | nothing is posted when the family already has a queued or claimed task or is out of quota (error `-32010` BUSY), or when `repo` is given and the operator's `--dir` is not a checkout of that origin holding that commit (error `-32011` NOT_SERVED); otherwise as `message/send` |
 | not offered: `message/stream`, push notifications (`capabilities` says so; `UnsupportedOperation` / `PushNotificationNotSupported`) | the board has no push channel either; polling is the model |
 | a JSON-RPC batch | 1..32 requests, answered in order; `[]` or more is one `InvalidRequest`. A body is at most 1 MiB with a plain-decimal `Content-Length`; an error response closes the connection; at most 64 connections at once (503 beyond); an internal failure is the bare `InternalError` — its cause stays in the server's log |
 
@@ -362,7 +368,8 @@ What the server enforces, on every request: the token, read from `clients.json` 
 needs no restart (the card is the only unauthenticated resource); one topic
 per client, so a client never reads or closes another's requests; the operator's family list as the egress gate;
 the operator's directory; the peer task cap of §6.5 (a client holds at most five open turns on its topic; they are
-user-origin for dispatch, since the operator issued the token); and the rule that **nothing on the board spawns
+user-origin for dispatch, since the operator issued the token — unless the operator added the client with
+`client add --peer`, which queues its turns `origin=peer`); and the rule that **nothing on the board spawns
 anything** — a remote task waits in `submitted` until a human runs `bridge-board dispatch`.
 
 Outbound, `bridge-a2a send` (what `ask-agent a2a` runs through the `a2a` adapter) fetches the remote card, sends one
@@ -370,11 +377,15 @@ Outbound, `bridge-a2a send` (what `ask-agent a2a` runs through the `a2a` adapter
 `result` — so the adapter's `parse()` and a human read one stream. When `--timeout` passes first, the client withdraws
 its task (`tasks/cancel`, best-effort: a network failure leaves it queued, and a task that completed meanwhile is
 reported with its real state and text), prints `result.state = timeout` and exits 1, so a request nobody waits for is
-not left for the remote's human to dispatch later. The remote URL comes from `AGENT_BRIDGE_A2A_URL`
-and the token from `AGENT_BRIDGE_A2A_TOKEN`, environment only, never a command line. The bridge sends text, a mode
+not left for the remote's human to dispatch later. The remote URL comes from `AGENT_BRIDGE_A2A_URL`, or for a
+configured node (`--remote <node>`) from `remotes.json`; the token from the environment only
+(`AGENT_BRIDGE_A2A_TOKEN`, or a node's `AGENT_BRIDGE_A2A_TOKEN_<NODE>`), never a command line or a file. A dispatched
+send asks for admission (`metadata.admission`, the table above) and, for a `write` the remote would host,
+`metadata.repo`. The bridge sends text, a mode
 and a shape; no credential, no path grant (`--add-dir` is not forwarded), no command — the remote agent's own rails
-are the rails. A request `to=a2a` on the board is a turn to that remote like any other family, with two differences
-on this side: `dispatch` sends it the request body alone (no topic, identity, requester or other messages — the
+are the rails. A request `to=a2a` on the board is a turn to that remote like any other family, with three differences
+on this side: it never runs for a request that itself arrived from another machine, and one the user or the primary
+did not post is judged before it leaves (§9); `dispatch` sends it the request body alone (no topic, identity, requester or other messages — the
 remote has no board tools and should learn nothing local), and the bridge posts the remote's reply as `a2a:task<N>`
 from the run's result (§6.5) — `answer`, or `blocked` with a `missing:` line when the remote task failed.
 

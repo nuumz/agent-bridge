@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS tasks   (id INTEGER PRIMARY KEY, topic_id INTEGER NOT
                                     requested_by TEXT, assignee TEXT NOT NULL DEFAULT 'any', priority INTEGER DEFAULT 0,
                                     status TEXT NOT NULL DEFAULT 'queued', claimed_by TEXT, claimed_at INTEGER,
                                     lease_until INTEGER, result TEXT, created_at INTEGER, updated_at INTEGER,
-                                    request_seq INTEGER);
+                                    request_seq INTEGER, route TEXT, node TEXT);
 CREATE TABLE IF NOT EXISTS workers (pid INTEGER PRIMARY KEY, driver_pid INTEGER, identity TEXT, family TEXT,
                                     task_id INTEGER, peer INTEGER DEFAULT 1, started_at INTEGER, log TEXT,
                                     deadline INTEGER);
@@ -151,6 +151,10 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE messages ADD COLUMN addressee TEXT")
     if "request_seq" not in {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}:   # boards before 2026-10-25
         conn.execute("ALTER TABLE tasks ADD COLUMN request_seq INTEGER")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    for col in ("route", "node"):                                                          # boards before 2026-12-07
+        if col not in cols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
     return conn
 
 
@@ -324,7 +328,9 @@ def addressee(to: str | None) -> str | None:
 
 
 def post(conn: sqlite3.Connection, tid: int, author: str, body: str, kind: str = "note",
-         reply_to: int | None = None, to: str | None = None) -> int:
+         reply_to: int | None = None, to: str | None = None, peer_turn: bool = False) -> int:
+    """`peer_turn`: a turn this post calls is queued `origin=peer` — only lowers its standing (an A2A client its
+    operator marked `peer`, FEDERATION §8.4); every other turn is user-sanctioned, see below."""
     if kind not in KINDS:
         raise BoardError(f"kind must be one of {KINDS}")
     if kind == "decision" and not author.startswith("user:"):
@@ -382,8 +388,9 @@ def post(conn: sqlite3.Connection, tid: int, author: str, body: str, kind: str =
             _settle_turn(conn, tid, target, author, kind, body)
         if turn:
             # a turn from a leader is user-sanctioned (the leader was appointed by the user or the primary), so the
-            # task is origin=user and dispatch starts it without --include-peer-tasks
-            _task_insert(conn, tid, body_title(body), body, author, False, to, turn_mode, turn_dir, 0, seq)
+            # task is origin=user and dispatch starts it without --include-peer-tasks — unless the caller lowers it
+            # (peer_turn: an A2A client its operator added with --peer)
+            _task_insert(conn, tid, body_title(body), body, author, peer_turn, to, turn_mode, turn_dir, 0, seq)
         _record_event_in_tx(conn, tid, f"message.{kind}", author, ref_seq=seq,
                             payload={"to": to or "*", "reply_to": reply_to})
     touch_wakeup()
@@ -435,7 +442,12 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
     (failed when it is `blocked`); from anyone else that closes the request (the requester withdrawing, the user) it
     cancels the task so dispatch never spends a run on a settled turn."""
     fam = request["addressee"]
-    by_family = family(author) == fam and ("#" in author or is_turn_run(author)) and author != request["author"]
+    # the run that holds the turn's task answers for it — also a local family's run of a turn to `a2a` that came
+    # home (route=local re-queues it for `any`)
+    holds = conn.execute("SELECT 1 FROM tasks WHERE topic_id=? AND request_seq=? AND status='claimed' AND claimed_by=?",
+                         (tid, request["seq"], author)).fetchone() is not None
+    by_family = ((family(author) == fam and ("#" in author or is_turn_run(author))) or holds) \
+        and author != request["author"]
     if by_family and kind in CLOSING_KINDS:
         status = "failed" if kind == "blocked" else "done"
         row = conn.execute("UPDATE tasks SET status=?, result=?, updated_at=?, lease_until=NULL WHERE topic_id=? AND "
@@ -786,13 +798,50 @@ def _task_checks(conn: sqlite3.Connection, tid: int, peer: bool, mode: str, work
             raise BoardError(f"peer task limit reached for this topic ({PEER_OPEN_TASKS} open)")
 
 
+RUN_TASK_RE = re.compile(r"[a-z][a-z0-9_-]*:task(\d+)")
+
+
+def crossed(conn: sqlite3.Connection, requester: str) -> bool:
+    """Whether work this requester queues has already crossed a machine boundary, so it never crosses again (one hop
+    across machines, FEDERATION §4): an A2A client's turn, a hop identity (a bridged run whose task cannot be told),
+    or the child of a dispatched run whose own task crossed — or whose task row is gone (gc): unknown is crossed."""
+    if requester.startswith("a2a:") or requester.endswith("@hop"):
+        return True
+    m = RUN_TASK_RE.fullmatch(requester)
+    if not m:
+        return False                    # user:*, *@primary, a hand-started <fam>#<pid>, a live peer: never A2A-born
+    parent = conn.execute("SELECT route, requested_by FROM tasks WHERE id=?", (int(m.group(1)),)).fetchone()
+    return parent is None or parent["route"] == "hop" or (parent["requested_by"] or "").startswith("a2a:")
+
+
+def requeue(conn: sqlite3.Connection, task_id: int, claimed_by: str, pid: int | None, route: str | None) -> bool:
+    """Give a claimed task back to the queue — its run never started the work (a remote refused it, or the route check
+    kept it home) — in one transaction: the run's worker row goes with it, so neither `live_workers` (which fails a
+    task whose worker died) nor the lease (which re-queues after 1500 s) touches it again. Posts no reply: the
+    request stays open. `route` (`local`, `node:<n>`) is recorded so the decision is taken once. → whether it was
+    still this run's claim (a stale caller changes nothing)."""
+    with tx(conn):
+        # sent home (`local`): a task that named `a2a` is re-addressed to `any`, or it would wait forever for a remote
+        # it may not reach; the node it was claimed for is cleared either way
+        cur = conn.execute("UPDATE tasks SET status='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL, "
+                           "node=NULL, route=COALESCE(?, route), updated_at=?, assignee=CASE WHEN ?='local' AND "
+                           "assignee='a2a' THEN 'any' ELSE assignee END WHERE id=? AND status='claimed' AND claimed_by=?",
+                           (route, now(), route, task_id, claimed_by))
+        if cur.rowcount:
+            if pid is not None:
+                conn.execute("DELETE FROM workers WHERE pid=?", (pid,))
+            row = conn.execute("SELECT topic_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+            _log(conn, row["topic_id"], f"task #{task_id} re-queued by {claimed_by}" + (f" ({route})" if route else ""))
+    return bool(cur.rowcount)
+
+
 def _task_insert(conn: sqlite3.Connection, tid: int, title: str, body: str, requester: str, peer: bool, assignee: str,
                  mode: str, workdir: str | None, priority: int, request_seq: int | None) -> int:
     """The insert alone — inside the caller's transaction (post() queues a turn with its request in one commit)."""
     cur = conn.execute("INSERT INTO tasks(topic_id, title, body, dir, mode, origin, requested_by, assignee, priority, "
-                       "status, created_at, updated_at, request_seq) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
+                       "status, created_at, updated_at, request_seq, route) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)",
                        (tid, title, body, workdir, mode, "peer" if peer else "user", requester, assignee, priority,
-                        now(), now(), request_seq))
+                        now(), now(), request_seq, "hop" if crossed(conn, requester) else None))
     _log(conn, tid, f"task #{cur.lastrowid} queued by {requester} for {assignee} ({mode}): {title}"
                     + (f" — request seq {request_seq}" if request_seq else ""))
     return cur.lastrowid

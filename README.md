@@ -204,7 +204,14 @@ bridge-board dispatch --agents claude,cursor                  # runs what arrive
 # on the machine that asks
 export AGENT_BRIDGE_A2A_URL=http://127.0.0.1:8411 AGENT_BRIDGE_A2A_TOKEN=…   # the tunnel's local end
 ask-agent a2a -d ~/src/myrepo "Review src/payment/ for retry bugs. Answer as file:line findings."
+
+# or let dispatch use one or more remotes by name (the file keeps URL and families; the token stays in the env)
+bridge-a2a remote add desk --url http://127.0.0.1:8411 --families claude,cursor
+export AGENT_BRIDGE_A2A_TOKEN_DESK=…   # the token their `client add` printed; no peer ever sees this variable
+bridge-board dispatch --watch 10      # an `any` task crosses only when no local family is free and a node is free
 ```
+
+How dispatch decides what crosses, the one-hop rule and the route judge are in [docs/FEDERATION.md](docs/FEDERATION.md).
 
 A client sees only its own topic, never chooses the directory, and gets `write` only if the server was started with
 `--allow-write`. The protocol mapping is in [docs/PROTOCOL.md](docs/PROTOCOL.md) §10.4, the network surface in

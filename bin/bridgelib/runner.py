@@ -86,6 +86,98 @@ def run(binary: str, argv: list[str], cwd: str, timeout: int, log: Path, env_ext
                 signal.signal(s, h)
 
 
+DIFF_RE = re.compile(r"```(?:diff|patch)[ \t]*\n(.*?)```", re.S)
+
+
+def owner_files(body: str) -> list[str]:
+    """The `files:` header of an owner-host task (globs under its dir)."""
+    return [g.strip() for g in boardlib.header(body or "").get("files", "").split(",") if g.strip()]
+
+
+def owner_targets(root: Path, globs: list[str]) -> list[str] | None:
+    """The files an owner-host task may change, relative to `root` (its dir): the existing regular files its globs
+    match (`Path.glob`: `*` stays within one directory). What is sent out and what the returned diff may modify are
+    this one list. None — the task cannot cross — for an absolute or unusable glob, a glob that matches nothing, a
+    symlink, a path under `.git` or outside `root`."""
+    out = []
+    for g in globs:
+        try:                                   # an absolute pattern raises NotImplementedError: no crossing
+            hits = sorted(p for p in root.glob(g) if p.is_file())
+        except (ValueError, NotImplementedError):
+            return None
+        if not hits:
+            return None
+        for p in hits:
+            rel = p.relative_to(root)
+            if p.is_symlink() or root.resolve() not in p.resolve().parents or ".git" in rel.parts:
+                return None
+            out.append(rel.as_posix())
+    return sorted(set(out)) or None
+
+
+def owner_clean(root: Path, targets: list[str]) -> bool:
+    """Every target is a file git tracks, with no uncommitted change: the diff is written against what is sent and
+    applied on HEAD. Tracked-only is also the boundary of what may leave — not `.git/*` however its case is spelled on
+    a case-insensitive disk, not an ignored or untracked file such as `.env`."""
+    ls = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", *targets], capture_output=True, text=True)
+    st = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--", *targets], capture_output=True,
+                        text=True)
+    return (ls.returncode == 0 and set(ls.stdout.split("\0")) - {""} == set(targets)
+            and st.returncode == 0 and not st.stdout.strip())
+
+
+def apply_owner_patch(board, task_id: int, answer: str) -> tuple[bool, str]:
+    """Apply a remote's diff for an owner-host task (docs/FEDERATION.md §8.2) on a new branch `bridge/a2a-task<N>` in
+    a worktree beside the task's checkout, never in the checkout and never committed. What the diff says is not
+    trusted: after `git apply` the worktree itself must show only in-place modifications, mode unchanged, of the
+    task's target files (owner_targets, read at HEAD in the worktree) — any new, deleted, renamed or copied file, any
+    other path or a mode change refuses it whole and removes the worktree. Nothing runs the patched code."""
+    row = board.execute("SELECT dir, body FROM tasks WHERE id=?", (task_id,)).fetchone()
+    globs = owner_files(row["body"] if row else "")
+    if not row or not row["dir"] or not globs:
+        return False, "the task names no dir or no files: set"
+    m = DIFF_RE.search(answer)
+    diff = (m.group(1) if m else answer).strip() + "\n"
+    if "\n--- " not in "\n" + diff and "\ndiff --git " not in "\n" + diff:
+        return False, "the answer holds no unified diff"
+
+    def git(*a: str, cwd: str, **kw) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, **kw)
+    top = git("rev-parse", "--show-toplevel", cwd=row["dir"]).stdout.strip()
+    prefix = git("rev-parse", "--show-prefix", cwd=row["dir"]).stdout.strip()      # dir below the top, "" or "sub/"
+    if not top:
+        return False, f"{row['dir']} is not a git checkout"
+    wt, branch = Path(top) / ".claude" / "worktrees" / f"bridge-a2a-task{task_id}", f"bridge/a2a-task{task_id}"
+    made = git("worktree", "add", "-q", "-b", branch, str(wt), "HEAD", cwd=top)
+    if made.returncode != 0:
+        return False, f"no worktree: {made.stderr.strip()[:200]}"
+
+    def refuse(why: str) -> tuple[bool, str]:
+        git("worktree", "remove", "--force", str(wt), cwd=top)
+        git("branch", "-D", branch, cwd=top)
+        return False, why
+    targets = owner_targets(wt / prefix, globs)
+    if not targets or targets != owner_targets(Path(row["dir"]), globs):   # HEAD's set must be the set that was sent
+        return refuse("its files: set at HEAD is not the set that was sent (a file deleted or added since)")
+    allowed = {prefix + t for t in targets}
+    where = [f"--directory={prefix.rstrip('/')}"] if prefix else []    # the diff's paths are relative to dir
+    for step in (("apply", "--check", *where, "-"), ("apply", *where, "-")):
+        r = git(*step, cwd=str(wt), input=diff)
+        if r.returncode != 0:
+            return refuse(f"git {' '.join(step[:2])} failed: {r.stderr.strip()[:300]}")
+    # --ignored: a file the repo, .git/info/exclude or a global excludes file ignores (.envrc, .vscode/) is shown too
+    status = git("status", "--porcelain", "-z", "--untracked-files=all", "--ignored", cwd=str(wt)).stdout.split("\0")
+    entries = [(e[:2], e[3:]) for e in status if e]
+    bad = [p for code, p in entries if code != " M" or p not in allowed]
+    modes = [ln for ln in git("diff", "--raw", "--no-renames", cwd=str(wt)).stdout.splitlines()
+             if ln.startswith(":") and ln[1:7] != ln[8:14]]
+    if bad or modes or not entries:
+        return refuse("it touches what files: does not allow — " + (", ".join(bad[:5]) if bad else
+                      "a mode change" if modes else "nothing at all"))
+    return True, (f"[bridge] the remote's diff is applied, uncommitted and unverified, in {wt} (branch {branch}) — "
+                  f"read it with `git -C {wt} diff`; merging it is yours")
+
+
 class BoardRun:
     """Registers one bridged run on the shared board (identity + CLI pid) and closes a dispatched task afterwards."""
 
@@ -111,7 +203,7 @@ class BoardRun:
             boardlib.worker_register(self.board, pid, self.identity, self.agent.name, self.task_id, str(self.log),
                                      deadline=self.deadline)
 
-    def finish(self, status: int, parsed: Parsed | None) -> None:
+    def finish(self, status: int, parsed: Parsed | None) -> int | None:
         if self.board is None:
             return
         if self.pid is not None:
@@ -119,6 +211,30 @@ class BoardRun:
         self._withdraw_cards(status)
         if self.task_id is None:
             return
+        if self.agent.remote and status in (_core.EXIT_BUSY, _core.EXIT_NOT_SERVED):
+            # the remote refused admission, so nothing was queued there: the task goes back to this board's queue,
+            # no reply (the request stays open). Busy: dispatch skips that remote for a while. Not served: it runs
+            # here — or, a write that names its files, with this machine as the host (docs/FEDERATION.md §5, §8.2)
+            if status == _core.EXIT_BUSY:            # per node: another remote may still take work
+                node = os.environ.get(_core.A2A_NODE_VAR) or "env"
+                _core.busy_mark(f"{self.agent.name}@{node}", f"task #{self.task_id} refused as busy")
+            route = None
+            if status == _core.EXIT_NOT_SERVED:
+                # a write that names its files can still cross with this machine as the host: the remote returns a
+                # diff of those files, applied here in a worktree (FEDERATION §8.2, ruling 6); anything else runs here
+                row = self.board.execute("SELECT mode, body FROM tasks WHERE id=?", (self.task_id,)).fetchone()
+                owner = row and row["mode"] == "write" and boardlib.header(row["body"] or "").get("files")
+                route = "owner" if owner else "local"
+            boardlib.requeue(self.board, self.task_id, self.identity, None, route)
+            return
+        if self.agent.remote and os.environ.get(_core.A2A_HOST_VAR) == "owner" and status == 0 and parsed \
+                and not parsed.is_error:
+            # the remote answered an owner-host task with a diff: apply it here, in a worktree, inside the file set
+            ok, note = apply_owner_patch(self.board, self.task_id, parsed.result or "")
+            if not ok:                        # the caller's Parsed too: its exit line and ledger row say why
+                status, parsed.result, parsed.is_error = 1, f"the remote's patch was not applied: {note}", True
+            else:
+                parsed.result = f"{note}\n\n{parsed.result}"
         text = (parsed.result or "").strip() if parsed is not None else ""
         ok = status == 0 and parsed is not None and not parsed.is_error
         self._reply(ok, status, text)
@@ -128,6 +244,7 @@ class BoardRun:
                                "done" if ok else "failed")
         except boardlib.BoardError:
             pass
+        return status                         # an owner-host patch that was refused turns a 0 into 1 (above)
 
     def _withdraw_cards(self, status: int) -> None:
         """A card this run posted (board_ask_user) and nobody answered ends with the run: the run's own `[[ASK]]` (or,
@@ -532,6 +649,8 @@ def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | N
             if parsed:
                 parsed.citations = cites               # print_parsed names the ones that did not resolve
             ledger.record({"type": "run", "peer": agent.name, "mode": o.mode,
+                           # which remote a crossing ran on: what a later better-remote judge (FEDERATION §8.1) reads
+                           **({"node": os.environ.get(_core.A2A_NODE_VAR) or "env"} if agent.remote else {}),
                            "kind": getattr(o, "kind", "") or (ranked[0][0] if ranked else "other"),
                            "role": getattr(o, "role", "") or None,
                            "panel": panel.group(1) if panel else None, "conv": getattr(o, "conv", "") or None,
@@ -698,7 +817,8 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
 
     def peer_run(argv: list[str], run_log: Path, **kw: Any) -> int:
         try:
-            return run(binary, argv, o.dir, o.timeout, run_log, board.env, keep=agent.env_keep, **kw)
+            return run(binary, argv, o.dir, o.timeout, run_log, {**board.env, **agent.run_env()}, keep=agent.env_keep,
+                       **kw)
         except SystemExit as exc:            # a signal to ask-agent (a caller's Bash cap, bridge-fix): the run is over
             try:
                 board.finish(exc.code if isinstance(exc.code, int) else 1, None)
@@ -776,8 +896,11 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         save_memory_notes(str(getattr(o, "dir", "") or ""), agent.name, parsed.result)
     if conv:
         conv.record(agent.name, frm, parsed.result, parsed.session, peer=agent.name, author=board.identity)
-    board.finish(0, parsed)
-    return 0, parsed, log
+    rc = board.finish(0, parsed) or 0
+    if rc:
+        print(f"[bridge] error: {parsed.result.splitlines()[0][:240] if parsed.result else 'the run failed'}",
+              file=sys.stderr)
+    return rc, parsed, log
 
 
 _TEXT_SEQ = count(1)        # one process may make several text calls in one second (a wake's judge, per `next`)
