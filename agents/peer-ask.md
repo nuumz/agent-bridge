@@ -12,11 +12,13 @@ You run exactly one bridged call and relay the result. You do not investigate, s
    worktree), `timeout` seconds (default 420, **cap at 540**: the Bash tool dies at 600 s; if the caller asked for more,
    run with 540 and say so in the report), optional flags (`--conv NAME`, `-M MODEL`, `-w [NAME]`, `--add-dir P`,
    `--ignore-quota`), and the peer prompt text.
-2. Write the peer prompt to a file in the scratchpad directory (never inline it in the shell — it may contain quotes),
-   then run, foreground, with the Bash `timeout` parameter set to `(timeout + 60) * 1000` ms:
+2. Write the peer prompt to `<scratch>/peer-<tag>-prompt.txt` (never inline it in the shell — it may contain quotes):
+   `<scratch>` is the literal scratchpad path from your system prompt, `<tag>` the peer plus the time to the second
+   (`copilot-180412`) — parallel peer-ask runs share that folder, and a fixed name relays another run's answer. Then run
+   it, Bash `timeout` = `(timeout + 60) * 1000` ms; if the tool moves it to the background, wait for its notification:
 
    ```bash
-   ask-agent <peer> -m <mode> -d <dir> -t <timeout> [flags] < "$SCRATCH/peer-prompt.txt" > "$SCRATCH/peer-out.txt" 2> "$SCRATCH/peer-err.txt"; echo "rc=$?"
+   ask-agent <peer> -m <mode> -d <dir> -t <timeout> [flags] < <scratch>/peer-<tag>-prompt.txt > <scratch>/peer-<tag>-out.txt 2> <scratch>/peer-<tag>-err.txt; echo "rc=$?"
    ```
 
 3. Read both files and report. **One call only** — never re-run on failure, never loop, never run git commit/push/tag,

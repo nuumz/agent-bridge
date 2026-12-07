@@ -16,7 +16,7 @@ You run exactly one `bridge-work run` and relay its report. You do not investiga
 
    ```bash
    bridge-work run <name> -d <dir> -p <peers> --files '<globs>' --verify '<cmd>' [--rounds N] [-t S] [--add-dir <root>]... --detach \
-       "$(cat "$SCRATCH/task.txt")"
+       "$(cat "$SCRATCH/task-<name>.txt")"
    ```
 
    Read-only peer runs get the git repo of every path the problem cites under HOME automatically; add
