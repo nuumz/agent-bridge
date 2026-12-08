@@ -89,6 +89,31 @@ class ClaudeArgv(unittest.TestCase):
         a = ADAPTERS["claude"].argv(opts(mode="ask"), "q")
         self.assertNotIn("Bash(git restore:*)", a[a.index("--disallowed-tools") + 1])
 
+    def test_dispatched_read_only_task_carries_only_the_read_tools_and_the_board(self):
+        with mock.patch.dict(os.environ, {core.TASK_VAR: "7"}):
+            for mode in ("ask", "plan"):
+                a = ADAPTERS["claude"].argv(opts(mode=mode, board=True), "q")
+                self.assertEqual(a[a.index("--tools") + 1], "Read,Grep,Glob,Bash")
+                self.assertIn("--strict-mcp-config", a)
+                self.assertIn("--disable-slash-commands", a)
+                servers = json.loads(a[a.index("--mcp-config") + 1])["mcpServers"]
+                self.assertEqual(list(servers), ["bridge"])
+                self.assertEqual(servers["bridge"]["args"], ["serve"])
+                self.assertNotIn("--setting-sources", a)              # the user's hooks still guard the run
+                self.assertLess(a.index("--mcp-config"), a.index("--"))   # never swallows the prompt
+
+    def test_other_runs_keep_the_full_tool_set(self):
+        cases = [({core.TASK_VAR: "7"}, opts(mode="write", board=True)),      # a write task needs its edit tools
+                 ({}, opts(mode="ask", board=True)),                          # not dispatched: the caller's own run
+                 ({core.TASK_VAR: "7"}, opts(mode="ask"))]                    # no board: nothing to carry
+        for env, o in cases:
+            with mock.patch.dict(os.environ, env, clear=False):
+                if not env:
+                    os.environ.pop(core.TASK_VAR, None)
+                a = ADAPTERS["claude"].argv(o, "q")
+                self.assertNotIn("--strict-mcp-config", a, (env, o.mode, o.board))
+                self.assertNotIn("--tools", a, (env, o.mode, o.board))
+
 
 class CopilotArgv(unittest.TestCase):
     def test_callers_checkout_denies_discard_verbs(self):

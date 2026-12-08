@@ -28,9 +28,12 @@ class Parsed:
         self.citations: list[dict] = []          # set by the runner: the answer's file:line citations, as scored
 
 
-# the board MCP server a run can carry on its own command line (Copilot, Codex); bridge-sync registers it for the rest
+# the board MCP server a run can carry on its own command line (Copilot, Codex, a dispatched read-only Claude task);
+# bridge-sync registers it for the rest
 BOARD_SERVER = "bridge"
 BOARD_BIN = ROOT / "bin" / "bridge-board"
+# the built-in tools of a dispatched read-only Claude task: what CLAUDE_READ_ONLY_BASH and the read-only preamble use
+CLAUDE_TASK_TOOLS = ("Read", "Grep", "Glob", "Bash")
 
 
 class Adapter:
@@ -137,6 +140,14 @@ class Claude(Adapter):
             # system prompt instead of ~33k cache-written per call (measured on 2.1.326, 2026-11-22)
             a += ["--tools", "", "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands",
                   "--no-session-persistence"]
+        elif o.board and o.mode != "write" and os.environ.get(TASK_VAR, "").isdigit():
+            # a dispatched read-only task (a board or A2A request): the read tools and the board, as for Copilot and
+            # Codex — not the user's other MCP servers (mail, drive), skills or slash commands. First turn 35.4k → 18.2k
+            # tokens, and the board tools load without a ToolSearch turn (measured on a PONG, 2026-12-08). The user's
+            # settings stay: their hooks guard what a run may do
+            board = {"command": str(BOARD_BIN), "args": ["serve"], "env": {"AGENT_BRIDGE_AGENT": self.name}}
+            a += ["--tools", ",".join(CLAUDE_TASK_TOOLS), "--strict-mcp-config",
+                  "--mcp-config", json.dumps({"mcpServers": {BOARD_SERVER: board}}), "--disable-slash-commands"]
         return a
 
     # --fork-session: a resumed run gets a session id of its own, so a peer never writes into the session it resumes

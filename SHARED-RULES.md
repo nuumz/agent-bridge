@@ -56,6 +56,10 @@ settled turns move verbatim to `transcript.archive.md`, the first turn is kept i
 settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved session, no preamble (implies `--no-board`;
 refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
+A dispatched read-only Claude task (`bridge-board dispatch`, `-m ask|plan`, board on — an A2A request included) runs
+with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only MCP server (`--strict-mcp-config`) and no
+skill or slash command; the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k.
+
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task (failed) or a crossing (re-queued local)** · **9 policy.json denied the run** · 75 / 76 (`a2a`, a dispatched run) the remote refused admission as busy / not
 serving this repository — the task is back in this board's queue · 127 not installed · 143 killed at `-t`
