@@ -255,7 +255,8 @@ class TestRoutingAndClosure(Board):
         self.conn.execute("UPDATE tasks SET status='claimed', claimed_by=? WHERE id=?", (f"claude:task{task}", task))
         boardlib.post(self.conn, tid, f"claude:task{task}", "Looks fine.", "answer", reply_to=seq)
         row = self.conn.execute("SELECT status, result FROM tasks WHERE id=?", (task,)).fetchone()
-        self.assertEqual((row["status"], row["result"]), ("done", "Looks fine."), "done by its run, not cancelled")
+        self.assertEqual((row["status"], row["result"]), ("unverified", "Looks fine."),
+                         "closed by its run (L0), not cancelled")
 
     def test_requeue_gives_back_only_the_callers_own_claim_and_posts_no_reply(self):
         tid, _ = boardlib.open_topic(self.conn, "room:rq", USER, False)

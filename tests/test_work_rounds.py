@@ -265,7 +265,9 @@ class Settle(unittest.TestCase):
     work is not READY, run the implementer as a new `-m plan` process that writes a settlement record."""
 
     def run_work(self, rounds: int, settle: bool, verify_rcs: list[int], reviews: list[str],
-                 settle_replies: list[str] | None = None, settle_rc: int = 0) -> dict:
+                 settle_replies: list[str] | None = None, settle_rc: int = 0,
+                 write: list[tuple[int, str]] | None = None,
+                 files: tuple[str, ...] = ("src/x.py",)) -> dict:
         w = _load()
         calls: list[dict] = []
         state = {"review": 0, "write": 0, "plan": 0}
@@ -274,6 +276,8 @@ class Settle(unittest.TestCase):
             calls.append({"mode": mode, "peer": peer, "conv": conv, "prompt": prompt, "kind": kind})
             if mode == "write":
                 state["write"] += 1
+                if write:
+                    return (*write[min(state["write"], len(write)) - 1], "", peer)
                 return 0, f"attempt {state['write']} by {peer}", "", peer
             if mode == "plan":
                 replies = settle_replies or ["(no block)"]
@@ -298,7 +302,7 @@ class Settle(unittest.TestCase):
             led = Path(d) / "ledger.jsonl"
             with mock.patch.object(w, "WORK", Path(d) / "work"), mock.patch.object(w, "ask_with_fallback", ask), \
                     mock.patch.object(w, "verify", verify), mock.patch.object(w, "close_threads", lambda n: None), \
-                    mock.patch.object(w, "touched", lambda wt, b: ["src/x.py"]), \
+                    mock.patch.object(w, "touched", lambda wt, b: list(files)), \
                     mock.patch.object(ledger, "LEDGER", led), mock.patch("sys.stderr"), mock.patch("sys.stdout"):
                 rc = w.run(o)
             out = Path(d) / "work" / "w"
@@ -356,6 +360,23 @@ class Settle(unittest.TestCase):
         self.assertIsNone(w.parse_settlement(f"```bash\necho {block}\n```\n"), "a shell block is never the record")
         self.assertIsNone(w.parse_settlement(f"```json\n{block}\n```\n```json\n{{\"settlement\": [\n```\n"),
                           "an earlier block never stands in for a broken last one")
+
+    def test_an_implementer_that_asked_back_or_changed_nothing_is_never_ready(self):
+        approve = ["NONE\nBRIDGE_VERDICT=APPROVE"]                       # a weak verify passes and the review approves
+        asked = self.run_work(1, False, [0], approve, write=[(5, "[[ASK]] which file holds the parser?")], files=())
+        self.assertIn("NOT DONE — the implementer asked back", asked["report"])
+        self.assertIn("which file holds the parser?", asked["report"])
+        self.assertFalse(asked["work"][0]["ok"])
+        self.assertNotEqual(asked["rc"], 0)
+        edited = self.run_work(1, False, [0], approve, write=[(5, "done\n[[ASK]] keep the old flag?")])
+        self.assertIn("NOT DONE — the implementer asked back", edited["report"])   # a change with an open question
+        empty = self.run_work(1, False, [0], approve, files=())
+        self.assertIn("NOT DONE — nothing changed", empty["report"])
+        self.assertFalse(empty["work"][0]["ok"])
+        # green verify + must-fix in round 1, then the implementer fails in round 2: the must-fix is still open
+        failed = self.run_work(2, False, [0], [_review("distinct finding 0")], write=[(0, "attempt 1"), (1, "quota")])
+        self.assertNotIn("READY FOR REVIEW", failed["report"])
+        self.assertFalse(failed["work"][0]["ok"])
 
     def test_ready_after_the_write_rounds_skips_the_settle_round(self):
         got = self.run_work(3, True, [0], ["NONE\nBRIDGE_VERDICT=APPROVE"])

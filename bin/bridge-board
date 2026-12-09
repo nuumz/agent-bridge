@@ -152,7 +152,9 @@ TOOLS = [
      "(or a specific task_id). One claimed task at a time; finish it with board_task_done.",
      "inputSchema": {"type": "object", "properties": {"task_id": {"type": "integer"}}}},
     {"name": "board_task_done", "description": "Close the task you hold with its result (status done|failed). "
-     "This is the terminal step of a task — after it, stop.",
+     "`done` is your claim: the task closes done only when your result cites file:line evidence that resolves in the "
+     "task's dir, otherwise `unverified` (the reply says which). This is the terminal step of a task — after it, "
+     "stop.",
      "inputSchema": {"type": "object", "required": ["task_id", "result"], "properties": {
          "task_id": {"type": "integer"}, "result": {"type": "string"},
          "status": {"type": "string", "enum": ["done", "failed"], "default": "done"}}}},
@@ -781,6 +783,13 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
                 f"a {fam} run is already live (one per family)"))
             continue
         if fam in ADAPTERS and ADAPTERS[fam].remote and not home and not nodes:
+            if t["busy_refusals"] and B.now() - (t["created_at"] or 0) > B.REMOTE_WAIT_S:
+                # refused as busy and still no free remote an hour after it was queued: it ends, said, not waits on
+                why = (f"no remote took it within {B.REMOTE_WAIT_S // 60} min of being queued — refused "
+                       f"{t['busy_refusals']} time(s) as busy")
+                B.task_fail(conn, t["id"], f"{fam}:task{t['id']}", why)
+                waiting.append(f"task #{t['id']}: {why} — closed failed")
+                continue
             waiting.append(f"task #{t['id']}: " + (
                 "every remote has a live run of ours, refused work as busy a moment ago, or a2a is out of quota — it "
                 "waits" if remote_nodes() else
@@ -828,11 +837,19 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
                 env[TO_VAR] = to
             if owner:                                        # runner.finish applies the diff it gets back
                 env[HOST_VAR] = "owner"
-        with open(log, "w") as lf:
-            # an owner-host write runs as `plan` there: the remote only proposes a diff; the write happens here
-            subprocess.Popen([ask_agent, fam, "-d", workdir, "-m", "plan" if owner else t["mode"], "--", prompt],
-                             cwd=workdir, env=env,
-                             stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            with open(log, "w") as lf:
+                # an owner-host write runs as `plan` there: the remote only proposes a diff; the write happens here
+                subprocess.Popen([ask_agent, fam, "-d", workdir, "-m", "plan" if owner else t["mode"], "--", prompt],
+                                 cwd=workdir, env=env,
+                                 stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            # its dir is gone, ask-agent cannot start: the claimed task ends failed now (a turn: `blocked`), never
+            # left for the sweep to re-queue every lease, and the other queued tasks still get their turn
+            why = f"dispatch could not start {fam}: {type(exc).__name__}: {exc}"
+            B.task_fail(conn, t["id"], identity, why)
+            waiting.append(f"task #{t['id']}: {why} — closed failed")
+            continue
         if node:
             claimed_nodes.add(node)
         else:
@@ -998,7 +1015,7 @@ def main() -> int:
             elif o.tcmd == "list":
                 for r in conn.execute("SELECT t.id, p.name AS topic, t.status, t.assignee, t.mode, t.origin, t.claimed_by, t.title "
                                       "FROM tasks t JOIN topics p ON p.id=t.topic_id ORDER BY t.id"):
-                    print(f"#{r['id']:<4} {r['status']:<9} {r['assignee']:<7} {r['mode']:<5} {r['origin']:<4} "
+                    print(f"#{r['id']:<4} {r['status']:<10} {r['assignee']:<7} {r['mode']:<5} {r['origin']:<4} "
                           f"{(r['claimed_by'] or '-'):<18} [{r['topic']}] {r['title']}")
             else:
                 B.task_cancel(conn, o.id, me)

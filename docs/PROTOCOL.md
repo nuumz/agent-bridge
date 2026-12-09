@@ -357,6 +357,7 @@ listens on loopback unless told otherwise, and is needed for nothing local.
 | Task `id` / `contextId` | `<topic>/<seq>` / the topic |
 | `submitted` · `working` | the queued task · the task claimed by a dispatch |
 | `completed` (artifact = the reply text) · `failed` (status message = the `blocked` body or the task's failure) | the closing `answer`/`done` · `blocked` from a run of that family (§6.2), or a board task that ended without a reply |
+| `metadata.level`: `checked` · `claimed`; `metadata.board.status` `asked` | the board task closed `done` (every file:line the answer cites resolved on the server, L1) · `unverified` (the run's word alone, L0) — a client never reads `completed` as more; a run that asked back is `failed` with its question as the message, to send again with the answer |
 | `canceled` | the requester's own closing reply (`tasks/cancel` posts it), which cancels the queued task |
 | `tasks/get` | the request, its board task and its replies, read as the client only (another client's task is `TaskNotFound`) |
 | `configuration.blocking` | the server polls the board up to `--max-block` seconds before answering |

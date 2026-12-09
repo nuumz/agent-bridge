@@ -42,6 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
 from bridgelib import evidence, grill as grill_plan, ledger, workskills  # noqa: E402
+from bridgelib.runner import ASK_RE  # noqa: E402
 from bridgelib.core import (ROOT, STATE, detach, guarded_rc, hop_active, lang_rule, run_tool,  # noqa: E402
                             share_add_dirs)
 
@@ -584,9 +585,10 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
             print(f"[work] review not usable (rc={rrc}; needs a finished table or NONE) — the result cannot be READY",
                   file=sys.stderr)
         rep = repeated(rounds[-1].get("must_fix", []), fixes) if rounds else []
+        asked = ASK_RE.search(answer or "") if rc == 5 else None
         rounds.append({"round": n, "impl": answer, "files": files, "outside": bad, "verify_rc": vrc, "verify": vtail,
                        "review_rc": rrc, "review": review, "verdict": review_verdict(review), "must_fix": fixes,
-                       "repeat_findings": rep})
+                       "repeat_findings": rep, "asked": asked.group(1) if asked else ("?" if rc == 5 else None)})
         (out / "rounds.json").write_text(json.dumps(rounds, ensure_ascii=False, indent=2))
         if vrc == 0 and not fixes and not bad:
             break                       # review_ok False here still ends the loop: a re-write would not fix a missing review
@@ -604,7 +606,12 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                 switched.append(f"round {n + 1}: {implementer}→{new_impl}")
                 feedback = anti_pattern(rounds[-1], base_sha) + feedback
                 implementer, reviewer = new_impl, new_rev
-    ok = final_rc == 0 and review_ok and not bad and not (rounds and rounds[-1].get("must_fix"))
+    last = rounds[-1] if rounds else {}
+    # an implementer that asked back left the task open, and a round that changed nothing did not do it — whatever a
+    # weak verify command and an approving review of an empty diff say
+    asked_back, unchanged = last.get("asked"), "files" in last and not last["files"]
+    ok = (final_rc == 0 and review_ok and not bad and not last.get("must_fix") and not asked_back
+          and not unchanged and "impl_rc" not in last)          # a failed last round leaves the earlier must-fix open
     settlement, settle_runs, settle_by = None, 0, implementer
     if settle and not ok:                       # the reserve: a new process in -m plan, so read-only from its spawn
         sprompt = settle_prompt(o, git(wt, "diff", "--stat", base_sha, "--").stdout.strip(), final_rc, final_tail)
@@ -619,7 +626,9 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
             parsed = parse_settlement(reply)
         settlement = {"settlement": parsed} if parsed is not None else {"settlement": None, "raw_tail": reply[-1500:]}
         (out / "settlement.json").write_text(json.dumps(settlement, ensure_ascii=False, indent=2))
-    verdict = "READY FOR REVIEW" if ok else ("NOT DONE — no review" if final_rc == 0 and not review_ok and not bad else "NOT DONE")
+    verdict = ("READY FOR REVIEW" if ok else "NOT DONE — the implementer asked back" if asked_back
+               else "NOT DONE — nothing changed" if unchanged
+               else "NOT DONE — no review" if final_rc == 0 and not review_ok and not bad else "NOT DONE")
     who = " · ".join(f"{k}: {', '.join(sorted(v))}" for k, v in used.items() if v) or f"implementer: {implementer} · reviewer: {reviewer}"
     stamp = time.strftime("%Y-%m-%d %H:%M")
     report = (f"# Work `{o.name}` — {stamp} — {verdict}\n\n"
@@ -632,6 +641,7 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
               f"## Result\n\n- verify `{o.verify}` → {'not run (implementer failed)' if final_rc is None else f'exit {final_rc}'}\n- files: {', '.join(rounds[-1].get('files', [])) if rounds else '-'}\n"
               + f"- review verdict: {last_verdict or ('none (no BRIDGE_VERDICT line — table rows decided)' if review_ok else 'no usable review')}\n"
               + (f"- **outside the allowed set**: {', '.join(bad)}\n" if bad else "")
+              + (f"- **the implementer asked back**: {asked_back}\n" if asked_back else "")
               + f"\n```\n{diffstat or '(no diff)'}\n```\n\n### verify output (tail)\n\n```\n{final_tail}\n```\n\n"
               f"## Review ({review_label(review_by, impl_by)})\n\n{review or '(no review)'}\n\n"
               + (f"### still must-fix\n\n" + "\n".join(rounds[-1]['must_fix']) + "\n\n" if rounds and rounds[-1].get("must_fix") else "")

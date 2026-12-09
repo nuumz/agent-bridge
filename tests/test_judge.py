@@ -398,7 +398,7 @@ class Dispatch(Fakebin):
         wt = self.work / ".claude" / "worktrees" / f"bridge-a2a-task{tid}"
         self.assertEqual((wt / "src" / "retry.py").read_text(), "def retry():\n    return 2\n")
         self.assertEqual((self.work / "src" / "retry.py").read_text(), "def retry():\n    return 1\n")
-        self.assertEqual(self.task(tid)["status"], "done")
+        self.assertEqual(self.task(tid)["status"], "unverified")      # a write: no review on the board
         self.assertIn("applied, uncommitted and unverified", self.task(tid)["result"])
 
     def test_a_remote_diff_outside_the_files_set_fails_the_task_and_leaves_nothing(self):

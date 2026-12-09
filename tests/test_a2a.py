@@ -32,8 +32,8 @@ BIN = ROOT / "bin"
 sys.path.insert(0, str(BIN))
 
 import boardlib
-from bridgelib import a2a, core, ledger
-from bridgelib.adapters import ADAPTERS
+from bridgelib import a2a, core, ledger, runner
+from bridgelib.adapters import ADAPTERS, Parsed
 
 ANSWER = "The retry loop in src/retry.py:12 never backs off."
 
@@ -674,7 +674,23 @@ class Server(unittest.TestCase):
         self.assertEqual(done["status"]["state"], "completed")
         self.assertEqual(a2a.text_of(done), ANSWER)
         self.assertEqual([m["role"] for m in done["history"]], ["user", "agent"])
-        self.assertEqual(done["metadata"]["board"]["status"], "done", "the reply closed the board task too")
+        self.assertEqual(done["metadata"]["board"]["status"], "unverified", "the reply closed the board task too")
+        self.assertEqual(done["metadata"]["level"], "claimed")              # completed on the run's word alone
+
+    def test_a_run_that_asked_back_fails_with_its_question(self):
+        task = self.client().send("Review it.")
+        board_task = task["metadata"]["board"]["task"]
+        boardlib.task_claim(self.conn, "claude:task1", "claude", board_task)
+        env = {"AGENT_BRIDGE_IDENTITY": "claude:task1", "AGENT_BRIDGE_TASK": str(board_task)}
+        with mock.patch.dict(os.environ, env):
+            run = runner.BoardRun(ADAPTERS["claude"], True, Path(self.tmp.name) / "run.json", 60)
+        with redirect_stderr(io.StringIO()):
+            run.finish(0, Parsed("[[ASK]] which branch is the release?"))
+        run.board.close()
+        asked = self.client().get(task["id"])
+        self.assertEqual(asked["status"]["state"], "failed")                # a client sends it again with the answer
+        self.assertEqual(asked["metadata"]["board"]["status"], "asked")
+        self.assertIn("which branch is the release?", a2a.text_of(asked))
 
     def test_blocked_fails_and_cancel_withdraws(self):
         task = self.client().send("Review it.")
@@ -1066,7 +1082,7 @@ class Server(unittest.TestCase):
         self.assertEqual(tuple(reply), (f"a2a:task{task}", "answer", ANSWER, "user:tester"))
         self.assertEqual(boardlib.open_requests_to(self.conn, tid, f"a2a:task{task}"), 0)
         row = self.conn.execute("SELECT status, result FROM tasks WHERE id=?", (task,)).fetchone()
-        self.assertEqual((row["status"], row["result"]), ("done", ANSWER))
+        self.assertEqual((row["status"], row["result"]), ("unverified", ANSWER))  # cite unresolved
         self.assertNotIn(self.token, p.stdout + p.stderr)
 
     def test_a_dispatched_turn_reaches_a_named_remote_and_no_local_peer_ever_holds_a_remote_token(self):

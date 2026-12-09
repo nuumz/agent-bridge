@@ -263,8 +263,10 @@ in the global deny for the run (the model routed around a denied Write with `pri
 per run and an allow-list entry cannot override it (`Shell(git log)` allowed + `Shell(*)` denied → git blocked).
 Residual: unrestricted shell can still write via python/node/redirection; the ask preamble tells the peer to stay
 read-only. `--sandbox enabled` is not a read-only mode (it ran `git log` *and* created a file). A dispatched
-`mode=write` cursor task that hits the exit-6 refusal registers no worker row, so its task stays `claimed` until the
-1500 s lease expires and re-queues.
+`mode=write` cursor task that hits the exit-6 refusal registers no worker row; like every dispatched run that ends
+before its peer started (a usage error, quota, role mode, policy, no binary), `ask-agent` closes it `failed` on exit
+(a turn: `blocked` with `missing:`), never left `claimed` for the sweep to re-queue every lease. A nested `ask-agent`
+that a peer starts inside its run (under the hop guard) leaves its parent's task alone.
 
 Verification status (2026-09-12, e2e in a throwaway repo): claude + cursor — read-only mode blocks file creation,
 write mode creates files, `-w` isolates writes, `--session` resumes (code-word recall), hop guard refuses inside a
@@ -580,9 +582,21 @@ whatever its env says.
   task `failed`), `board_task_done` is not needed; a reply by anyone else that closes the request (the requester
   withdrawing) cancels the task. When the run ends without that reply (a remote family has no board tools; a run
   crashed or answered off the board), `ask-agent` posts it from the run's result as `<family>:task<N>` — `answer`, or
-  `blocked` with a `missing:` line when the run failed or the text misses the shape — so a turn always closes its
-  request. A remote family's run (`a2a`) is given the request body alone: no topic, identity, requester or recent
-  messages. The user sees one room; Claude stays in it (`bridge-live`), the other families come in by the turn.
+  `blocked` with a `missing:` line when the run failed, returned no text, asked back (`[[ASK]]` — the question is the
+  `missing:` line) or the text misses the shape — so a turn always closes its request. A plain task closes `failed`
+  on the same grounds, never `done` on the exit code alone; a task dispatch cannot spawn (its dir gone) closes
+  `failed` at once and the dispatch loop goes on.
+  **What a closed task proves** (user rulings 2026-12-08): a run's `done` — its rc 0, its answer, its
+  `board_task_done` — is a claim. The task closes `done` only at L1: a read-only task whose answer cites file:line
+  evidence and every citation resolves in the task's `dir` (or a root its body names). Any other answer closes
+  `unverified` (L0): prose with nothing to check, a citation that does not resolve here (a remote's files included),
+  no `dir`, and every `write` task (no verify or review on the board — `bridge-work` gives those). A run that asked back ends
+  `asked`, its question the result. A task whose lease expires 5 times ends `failed` (not re-queued); a
+  turn a remote refused as busy ends `failed` once it has waited 1 h since it was queued. Each of these closes a
+  turn's request with a `blocked` reply, which stays in `bridge-board needs-you` until a reply to it (or to its
+  request) resolves it. A remote family's run (`a2a`) is given the request body alone: no topic, identity,
+  requester or recent messages. The user sees one room; Claude stays in it (`bridge-live`), the other families come
+  in by the turn.
 - A bridged peer may not open topics (a `dm:` it is one side of excepted), may hold ≤5 open tasks per topic, and must stop after its wait budget: post the
   final answer, then `board_task_done` when it was dispatched (ask-agent closes the task from the parsed answer otherwise).
 - Claude needs `--allowed-tools mcp__bridge` and cannot use MCP tools in plan mode → with the board on, `-m ask|plan`
@@ -1035,6 +1049,8 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    returns a markdown table or `NONE`; `[[ASK]]` (exit 5) or free text is no review (with a `BRIDGE_VERDICT` line, text
    around the table/`NONE` is tolerated — the verdict says the reviewer finished). When the reviewer is the
    implementer (single peer in `-p`), the report labels it `self-review` and the ledger row sets `self_review: true`.
+   An implementer whose last round asked back (`[[ASK]]`, exit 5) or changed no file is **NOT DONE — the implementer
+   asked back** / **NOT DONE — nothing changed**, whatever the verify and the review said (ledger `ok: false`).
    A role whose peer is unavailable (out of quota · binary missing · disabled) **falls back to claude once**, only
    when `claude` is in `-p` (the egress gate); the report header shows `cursor→claude` and the ledger row keeps `used`.
 5. **Loop** — a red verify, a file outside the set, or a must-fix=yes row goes back to the implementer with exactly

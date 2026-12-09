@@ -113,7 +113,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(self.tasks()[0]["status"], "claimed")
         boardlib.post(self.conn, self.tid, CURSOR_RUN, TABLE, "done", reply_to=seq, to=USER)
         self.assertEqual(boardlib.open_requests_to(self.conn, self.tid, CURSOR_RUN), 0)
-        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("done", TABLE))
+        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("unverified", TABLE))  # L0
         self.assertIn("answered request seq", self.conn.execute(
             "SELECT body FROM messages WHERE kind='task' ORDER BY seq DESC LIMIT 1").fetchone()[0])
         seq2 = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")  # a queued turn, answered
@@ -135,7 +135,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(boardlib.open_requests_to(self.conn, self.tid, "a2a:task1"), 1)   # the run sees its turn
         boardlib.post(self.conn, self.tid, "a2a:task1", TABLE, "done", reply_to=seq, to=USER)
         self.assertEqual(boardlib.open_requests_to(self.conn, self.tid, "a2a:task1"), 0)
-        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("done", TABLE))  # not cancelled
+        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("unverified", TABLE))  # L0
 
     def run_of(self, identity: str, task_id: int) -> BoardRun:
         """What ask-agent builds under dispatch: the identity and task id come from the environment."""
@@ -198,7 +198,7 @@ class Turns(unittest.TestCase):
         self.run_of(CURSOR_RUN, 1).finish(0, Parsed(TABLE))
         self.assertEqual(self.replies(seq), [{"author": CURSOR_RUN, "kind": "answer", "body": TABLE, "addressee": USER}])
         self.assertEqual(boardlib.open_requests_to(self.conn, self.tid, CURSOR_RUN), 0)
-        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("done", TABLE))
+        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("unverified", TABLE))  # L0
         seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")     # off shape: blocked
         self.run_of("cursor:task2", 2).finish(0, Parsed("three callers, trust me"))
         (r,) = self.replies(seq)
@@ -230,7 +230,133 @@ class Turns(unittest.TestCase):
         boardlib.post(self.conn, self.tid, "cursor:task6", TABLE, "done", reply_to=seq, to=USER)
         run.finish(0, Parsed(TABLE))
         self.assertEqual(len(self.replies(seq)), 1)
-        self.assertEqual(self.tasks()[5]["status"], "done")
+        self.assertEqual(self.tasks()[5]["status"], "unverified")
+
+    def test_an_asked_back_or_empty_reply_never_closes_a_task_done(self):
+        seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")     # a turn that asks back
+        with redirect_stderr(io.StringIO()):
+            self.run_of(CURSOR_RUN, 1).finish(0, Parsed(f"{TABLE}\n\n[[ASK]] which env?"))
+        (r,) = self.replies(seq)
+        self.assertEqual(r["kind"], "blocked")
+        self.assertIn("missing: an answer — the run asked back: which env?", r["body"])
+        self.assertEqual((self.tasks()[0]["status"], self.tasks()[0]["result"]), ("asked", "asked: which env?"))
+        for n, text in ((2, "[[ASK]] which branch?"), (3, ""), (4, "   \n")):            # plain tasks: no request
+            boardlib.task_add(self.conn, self.tid, f"t{n}", "", USER, False)
+            with redirect_stderr(io.StringIO()):
+                self.run_of(f"claude:task{n}", n).finish(0, Parsed(text))
+            task = self.tasks()[n - 1]
+            self.assertEqual(task["status"], "asked" if text.strip() else "failed", text)
+            self.assertIn("which branch?" if text.strip() else "peer exited 0", task["result"])
+
+    def test_an_answer_closes_done_only_when_its_citations_resolve(self):
+        src = Path(self.tmp.name) / "src"
+        src.mkdir()
+        (src / "x.py").write_text("".join(f"line {i}\n" for i in range(1, 21)))
+        cases = [("ask", "`src/x.py:12` holds the retry loop.", "done"),               # L1: checked here
+                 ("ask", "`src/x.py:99` holds it.", "unverified"),                     # past the file's end
+                 ("ask", "`src/x.py:12` and `src/y.py:3`.", "unverified"),             # one does not resolve
+                 ("ask", "It is the retry loop, trust me.", "unverified"),             # nothing to check: L0
+                 ("write", "Changed `src/x.py:12`.", "unverified")]                    # a change: no review here
+        for n, (mode, answer, want) in enumerate(cases, 1):
+            seq = boardlib.post(self.conn, self.tid, USER, f"dir: {self.tmp.name}\nmode: {mode}\nshape: prose\n\n"
+                                "Where is the retry loop?", "request", to="cursor")
+            boardlib.post(self.conn, self.tid, f"cursor:task{n}", answer, "answer", reply_to=seq, to=USER)
+            self.assertEqual(self.tasks()[n - 1]["status"], want, answer)
+        boardlib.task_add(self.conn, self.tid, "plain", "", USER, False, workdir=self.tmp.name)   # board_task_done
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='cursor:task6' WHERE id=6")
+        self.assertEqual(boardlib.task_done(self.conn, "cursor:task6", 6, "see `src/x.py:3`")["status"], "done")
+
+    def test_a_lease_that_keeps_expiring_ends_the_task_failed_and_says_so(self):
+        seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")
+        for n in range(1, boardlib.MAX_EXPIRIES + 1):
+            self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='cursor:task1', lease_until=1 WHERE id=1")
+            with mock.patch.object(boardlib, "live_workers", return_value=[]):
+                boardlib.sweep(self.conn)
+            want = "queued" if n < boardlib.MAX_EXPIRIES else "failed"
+            self.assertEqual(self.tasks()[0]["status"], want, n)
+        self.assertIn(f"lease expired {boardlib.MAX_EXPIRIES} times", self.tasks()[0]["result"])
+        (r,) = self.replies(seq)                                         # the requester is told, not left waiting
+        self.assertEqual(r["kind"], "blocked")
+        self.assertTrue(any(i["category"] == "blocked" for i in boardlib.needs_you(self.conn)))
+
+    def test_a_turn_a_busy_remote_keeps_refusing_ends_after_the_wait_cap(self):
+        board = _load()
+        seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="a2a")
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='a2a:task1' WHERE id=1")
+        self.assertTrue(boardlib.requeue(self.conn, 1, "a2a:task1", None, None, busy=True))   # refused as busy
+        self.assertEqual(self.tasks()[0]["busy_refusals"], 1)
+        o = argparse.Namespace(max_agents=2, include_peer_tasks=False, watch=True)
+        free = mock.patch.object(board, "free_nodes", return_value=[])                   # every remote busy
+        with free, mock.patch.object(board.subprocess, "Popen") as popen:
+            board.dispatch_once(self.conn, o, ["a2a"], [], "/bin/ask-agent")
+            self.assertEqual(self.tasks()[0]["status"], "queued")                        # young: it waits
+            old = boardlib.now() - boardlib.REMOTE_WAIT_S - 1
+            self.conn.execute("UPDATE tasks SET created_at=? WHERE id=1", (old,))
+            board.dispatch_once(self.conn, o, ["a2a"], [], "/bin/ask-agent")
+        popen.assert_not_called()
+        task = self.tasks()[0]
+        self.assertEqual(task["status"], "failed")
+        self.assertIn("refused 1 time(s) as busy", task["result"])
+        self.assertEqual(self.replies(seq)[0]["kind"], "blocked")
+        boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="a2a")     # refused, but not as busy: waits on
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='a2a:task2', created_at=? WHERE id=2", (old,))
+        self.assertTrue(boardlib.requeue(self.conn, 2, "a2a:task2", None, "owner"))   # NOT_SERVED: an owner host
+        with mock.patch.object(board, "free_nodes", return_value=[]), mock.patch.object(board.subprocess, "Popen"):
+            board.dispatch_once(self.conn, o, ["a2a"], [], "/bin/ask-agent")
+        self.assertEqual(self.tasks()[1]["status"], "queued")
+
+    def test_a_blocked_result_stays_in_needs_you_past_an_unrelated_answer(self):
+        seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")
+        blocked = boardlib.post(self.conn, self.tid, "cursor:task1", "missing: the build log", "blocked", reply_to=seq,
+                                to=USER)
+        other = boardlib.post(self.conn, self.tid, USER, "a question to the room", "question")
+        boardlib.post(self.conn, self.tid, LIVE, "an unrelated answer", "answer", reply_to=other)
+        self.assertEqual([i["seq"] for i in boardlib.needs_you(self.conn) if i["category"] == "blocked"], [blocked])
+        boardlib.post(self.conn, self.tid, USER, "use the CI log", "decision", reply_to=blocked)
+        self.assertEqual([i for i in boardlib.needs_you(self.conn) if i["category"] == "blocked"], [])
+
+    def test_a_run_that_never_started_closes_its_dispatched_task(self):
+        boardlib.task_add(self.conn, self.tid, "t", "", USER, False)
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='cursor:task1' WHERE id=1")
+        env = {k: v for k, v in os.environ.items() if k != "AGENT_BRIDGE_HOP"}
+        env.update({"HOME": self.tmp.name, "AGENT_BRIDGE_KEYCHAIN": "off", "AGENT_BRIDGE_IDENTITY": "cursor:task1",
+                    "AGENT_BRIDGE_TASK": "1"})
+        r = subprocess.run([str(BIN / "ask-agent"), "cursor", "-m", "bogus", "--", "q"], env=env,
+                           capture_output=True, text=True, timeout=60)      # refused before any peer starts
+        self.assertEqual(r.returncode, 2, r.stderr)
+        task = self.tasks()[0]
+        self.assertEqual(task["status"], "failed")              # not left claimed for the sweep to re-queue forever
+        self.assertIn("ask-agent exited 2 before the run ended", task["result"])
+        self.conn.execute("UPDATE tasks SET status='claimed', result=NULL WHERE id=1")   # a peer's nested ask-agent
+        r = subprocess.run([str(BIN / "ask-agent"), "cursor", "-m", "bogus", "--", "q"],
+                           env={**env, "AGENT_BRIDGE_HOP": "1"}, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.tasks()[0]["status"], "claimed")   # the parent run is still working on it
+        seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="claude")       # a turn: blocked
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='claude:task2' WHERE id=2")
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_IDENTITY": "claude:task2", "AGENT_BRIDGE_TASK": "2"}), \
+                mock.patch.object(runner, "_TASK_ENDED", False):           # a fresh process: finish() never ran
+            runner.end_left_claimed(7)
+        (reply,) = self.replies(seq)
+        self.assertEqual(reply["kind"], "blocked")
+        self.assertIn("ask-agent exited 7", reply["body"])
+        self.assertEqual(self.tasks()[1]["status"], "failed")
+        boardlib.task_add(self.conn, self.tid, "busy", "", USER, False)       # a remote refused it: re-queued, then
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='a2a:task3' WHERE id=3")   # re-claimed
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_IDENTITY": "a2a:task3", "AGENT_BRIDGE_TASK": "3"}), \
+                mock.patch.object(runner, "_TASK_ENDED", False):
+            run = BoardRun(ADAPTERS["a2a"], True, Path(self.tmp.name) / "run.json", 60)
+            run.finish(core.EXIT_BUSY, None)
+            self.assertEqual(self.tasks()[2]["status"], "queued")
+            self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='a2a:task3' WHERE id=3")  # a new run
+            runner.end_left_claimed(core.EXIT_BUSY)
+            run.board.close()
+        self.assertEqual(self.tasks()[2]["status"], "claimed")      # the old process leaves the new run's task alone
+        boardlib.task_add(self.conn, self.tid, "queued", "", USER, False)          # not held by the run: untouched
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_IDENTITY": "claude:task4", "AGENT_BRIDGE_TASK": "4"}), \
+                mock.patch.object(runner, "_TASK_ENDED", False):
+            runner.end_left_claimed(1)
+        self.assertEqual(self.tasks()[3]["status"], "queued")
 
     def test_a_family_turn_reaches_the_dispatched_run_only(self):
         seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="claude")
@@ -244,7 +370,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(boardlib.open_requests_to(self.conn, self.tid, "claude:task1"), 1)
         self.assertEqual(self.tasks()[0]["status"], "queued")
         boardlib.post(self.conn, self.tid, "claude#55", TABLE, "done", reply_to=seq)         # a hand-started run: yes
-        self.assertEqual(self.tasks()[0]["status"], "done")
+        self.assertEqual(self.tasks()[0]["status"], "unverified")
 
     def test_a_hand_run_of_the_leaders_family_is_still_scored(self):
         boardlib.member_add(self.conn, self.tid, "cursor#41", "leader")
@@ -349,6 +475,22 @@ class Turns(unittest.TestCase):
             board.dispatch_once(self.conn, o, ["claude"], [], "/bin/ask-agent")
         self.assertIn(f"task #2: mode=write in {Path(self.tmp.name).resolve()} — pass --allow-write", err.getvalue())
         popen.assert_not_called()
+
+    def test_a_run_dispatch_cannot_spawn_fails_its_task_and_dispatch_goes_on(self):
+        board = _load()
+        seq = boardlib.post(self.conn, self.tid, USER, f"dir: {self.tmp.name}\n{REQUEST}", "request", to="cursor")
+        boardlib.task_add(self.conn, self.tid, "plain", "", USER, False, assignee="claude", workdir=self.tmp.name)
+        o = argparse.Namespace(max_agents=3, include_peer_tasks=False)
+        with mock.patch.object(board.subprocess, "Popen", side_effect=FileNotFoundError("no such dir")), \
+                mock.patch.object(board.B, "live_workers", return_value=[]), redirect_stderr(io.StringIO()):
+            started = board.dispatch_once(self.conn, o, ["cursor", "claude"], [], "/bin/ask-agent")
+        self.assertEqual(started, [])                          # both tried: the first failure did not stop the loop
+        turn, plain = self.tasks()
+        self.assertEqual((turn["status"], plain["status"]), ("failed", "failed"))   # never claimed for the sweep
+        (r,) = self.replies(seq)
+        self.assertEqual(r["kind"], "blocked")
+        self.assertIn("no such dir", r["body"])
+        self.assertIn("no such dir", plain["result"])
 
     def test_live_send_gives_a_family_turn_the_rooms_dir(self):
         loader = importlib.machinery.SourceFileLoader("bridge_live_mod", str(BIN / "bridge-live"))

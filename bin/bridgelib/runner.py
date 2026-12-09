@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -28,6 +29,9 @@ from .core import (BOARD_PROTOCOL, DISABLED, POLICY_DENIED_RC, STATE, HOP_VAR, I
                    quota_mark)
 
 ROLES_DIR = ROOT / "roles"
+# set once BoardRun.finish ended this process's dispatched task — closed it, or re-queued it on a remote refusal,
+# after which a dispatcher may re-claim it under the same identity for a new run that end_left_claimed must not touch
+_TASK_ENDED = False
 _CONV_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,}")
 
 CONV_DIR = STATE / "conv"
@@ -211,6 +215,8 @@ class BoardRun:
         self._withdraw_cards(status)
         if self.task_id is None:
             return
+        global _TASK_ENDED
+        _TASK_ENDED = True                   # end_left_claimed: this process is done with the task, whoever holds it
         if self.agent.remote and status in (_core.EXIT_BUSY, _core.EXIT_NOT_SERVED):
             # the remote refused admission, so nothing was queued there: the task goes back to this board's queue,
             # no reply (the request stays open). Busy: dispatch skips that remote for a while. Not served: it runs
@@ -225,7 +231,7 @@ class BoardRun:
                 row = self.board.execute("SELECT mode, body FROM tasks WHERE id=?", (self.task_id,)).fetchone()
                 owner = row and row["mode"] == "write" and boardlib.header(row["body"] or "").get("files")
                 route = "owner" if owner else "local"
-            boardlib.requeue(self.board, self.task_id, self.identity, None, route)
+            boardlib.requeue(self.board, self.task_id, self.identity, None, route, busy=status == _core.EXIT_BUSY)
             return
         if self.agent.remote and os.environ.get(_core.A2A_HOST_VAR) == "owner" and status == 0 and parsed \
                 and not parsed.is_error:
@@ -236,14 +242,18 @@ class BoardRun:
             else:
                 parsed.result = f"{note}\n\n{parsed.result}"
         text = (parsed.result or "").strip() if parsed is not None else ""
-        ok = status == 0 and parsed is not None and not parsed.is_error
-        self._reply(ok, status, text)
+        # a run that asked back, or said nothing, did not do the task: never closed done on its exit code alone
+        asked = ASK_RE.search(text)
+        ok = status == 0 and parsed is not None and not parsed.is_error and bool(text) and not asked
+        self._reply(ok, status, text, asked.group(1) if asked else "")
         try:                                 # dispatched task: close it unless the reply above or the peer already did
             boardlib.task_done(self.board, self.identity, self.task_id,
                                text[:4000] or f"peer exited {status} (see {self.log.with_suffix('.err')})",
                                "done" if ok else "failed")
         except boardlib.BoardError:
             pass
+        if asked and status == 0:            # a question, not a failure: the requester can answer and send it again
+            boardlib.mark_asked(self.board, self.task_id, self.identity, asked.group(1))
         return status                         # an owner-host patch that was refused turns a 0 into 1 (above)
 
     def _withdraw_cards(self, status: int) -> None:
@@ -271,7 +281,7 @@ class BoardRun:
             print(f"[bridge] withdrew the run's open card {r['name']} seq {r['seq']} — it asked: {asked[:300]}",
                   file=sys.stderr)
 
-    def _reply(self, ok: bool, status: int, text: str) -> None:
+    def _reply(self, ok: bool, status: int, text: str, asked: str = "") -> None:
         """A dispatched task that is a turn owes its request a closing reply. The run usually posts it itself
         (board_post reply_to=<seq>); when it did not — a remote family has no board tools, a run crashed or
         answered off the board — the bridge posts the run's result as the run: `answer` with the text, or `blocked`
@@ -290,6 +300,7 @@ class BoardRun:
             ok = False
         text = raw_text or "(the run returned no text)"
         why = (f"an answer — the run returned no text (exit {status})" if not raw_text
+               else f"an answer — the run asked back: {asked}" if asked
                else f"an answer — the run ended with exit {status}" if status
                else "an answer — the run reported an error")
         if ok:
@@ -609,6 +620,31 @@ def find_matching_convs(workdir: str | None = None, kind: str = "", peer: str = 
         })
     scored.sort(key=lambda x: (-x["score"], -x["updated"], x["conv"]))
     return scored[:max(1, limit)]
+
+
+def end_left_claimed(rc: int) -> None:
+    """ask-agent's last act under dispatch: a task this run still holds `claimed` ended before its run did — a refusal
+    before the peer started (quota, role mode, policy, no binary, a usage error) or an error. It is closed failed (a
+    turn: a `blocked` reply) as finish() closes a run that ended; left claimed, the sweep re-queues it at every lease
+    expiry and the same refusal follows, with nobody told."""
+    task, identity = os.environ.get(TASK_VAR, ""), os.environ.get(IDENTITY_VAR, "")
+    # rc 0 ran nothing to close (--dry-run, --list, --help) or finish() closed it; under the hop guard this is a nested
+    # ask-agent a peer started, and the task is its parent's, still live
+    if rc == 0 or _TASK_ENDED or not task.isdigit() or not identity or _core.hop_active():
+        return
+    try:
+        with contextlib.closing(boardlib.connect()) as conn:
+            if conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='claimed' AND claimed_by=?",
+                            (int(task), identity)).fetchone() is None:
+                return                       # finish() closed it, the peer did, or it went back to the queue
+        run = BoardRun(ADAPTERS[boardlib.family(identity)], True, Path(os.devnull))
+        try:
+            run.finish(rc, Parsed(f"ask-agent exited {rc} before the run ended on the board — the reason is "
+                                  f"in the dispatch log task{task}-*.log", is_error=True))
+        finally:
+            run.board.close()
+    except Exception as err:  # noqa: BLE001 — the exit code must survive a board failure
+        print(f"[bridge] warning: could not close task #{task} on the board: {err}", file=sys.stderr)
 
 
 def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None,

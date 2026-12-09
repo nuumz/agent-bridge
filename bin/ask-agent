@@ -51,7 +51,8 @@ from bridgelib import judge  # noqa: E402
 from bridgelib.adapters import ADAPTERS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
                             TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
-from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, execute, find_matching_convs,  # noqa: E402
+from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, end_left_claimed,  # noqa: E402
+                              execute, find_matching_convs,
                               list_convs, load_role, print_parsed, protocol, resolve_depth)
 
 # a prompt that leans on an earlier turn; sent with no --conv/--session it reaches a fresh session that has none of
@@ -416,4 +417,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _rc = 1
+    try:
+        _rc = main()
+    except SystemExit as _exit:              # a usage error or a signal: its code is what the task records
+        _rc = _exit.code if isinstance(_exit.code, int) else 1
+        raise
+    finally:
+        end_left_claimed(_rc)                # a dispatched task never stays claimed for the sweep to re-queue
+    raise SystemExit(_rc)

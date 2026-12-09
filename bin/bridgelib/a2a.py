@@ -699,9 +699,11 @@ def task_view(conn, client: str, topic: str, seq: int) -> dict:
         state = "completed" if closer["kind"] in ("answer", "done") else "failed"
         result_text, ts = closer["body"], closer["created_at"]
     elif task is not None:
-        state = {"queued": "submitted", "claimed": "working", "done": "completed", "failed": "failed",
-                 "cancelled": "canceled"}.get(task["status"], "unknown")
-        if task["status"] in ("done", "failed"):
+        # unverified: answered, but nothing in it was checked here (L0); asked: the run asked back, the question is
+        # the note — a client sends the task again with the answer (user ruling 2026-12-08: no input-required)
+        state = {"queued": "submitted", "claimed": "working", "done": "completed", "unverified": "completed",
+                 "failed": "failed", "asked": "failed", "cancelled": "canceled"}.get(task["status"], "unknown")
+        if task["status"] in ("done", "unverified", "failed", "asked"):
             result_text = task["result"] or ""
         if task["updated_at"]:
             ts = task["updated_at"]
@@ -722,7 +724,13 @@ def task_view(conn, client: str, topic: str, seq: int) -> dict:
             "history": history,
             "metadata": {"to": fam, "mode": head.get("mode"), "shape": head.get("shape"),
                          "board": {"topic": topic, "seq": seq, "task": task["id"] if task else None,
-                                   "status": task["status"] if task else None}}}
+                                   "status": task["status"] if task else None},
+                         # what the answer proves: checked = every file:line it cites resolved here (L1); claimed = the
+                         # run's word alone (L0) — a client never reads `completed` as more than that
+                         "level": LEVELS.get(task["status"]) if task else None}}
+
+
+LEVELS = {"done": "checked", "unverified": "claimed"}
 
 
 def public_note(text: str) -> str:

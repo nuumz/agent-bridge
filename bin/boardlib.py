@@ -30,6 +30,8 @@ DB_PATH = BOARD_DIR / "board.db"
 ONLINE_S = 120            # agent counts as online when its last heartbeat is younger than this
 PEER_TTL_S = 180          # peer registry entry expires without heartbeat after this (or immediately if pid dies)
 LEASE_S = 1500            # claim lease: ask-agent default timeout (900 s) + recovery run + margin
+MAX_EXPIRIES = 5          # lease expiries before a task ends failed instead of re-queueing (user ruling 2026-12-08)
+REMOTE_WAIT_S = 3600      # a task a remote refused as busy fails once it has waited this long (user ruling 2026-12-08)
 PATH_LEASE_DEFAULT_S = 600
 PATH_LEASE_MIN_S = 10
 PATH_LEASE_MAX_S = 3600
@@ -61,7 +63,8 @@ CREATE TABLE IF NOT EXISTS tasks   (id INTEGER PRIMARY KEY, topic_id INTEGER NOT
                                     requested_by TEXT, assignee TEXT NOT NULL DEFAULT 'any', priority INTEGER DEFAULT 0,
                                     status TEXT NOT NULL DEFAULT 'queued', claimed_by TEXT, claimed_at INTEGER,
                                     lease_until INTEGER, result TEXT, created_at INTEGER, updated_at INTEGER,
-                                    request_seq INTEGER, route TEXT, node TEXT);
+                                    request_seq INTEGER, route TEXT, node TEXT,
+                                    expiries INTEGER NOT NULL DEFAULT 0, busy_refusals INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS workers (pid INTEGER PRIMARY KEY, driver_pid INTEGER, identity TEXT, family TEXT,
                                     task_id INTEGER, peer INTEGER DEFAULT 1, started_at INTEGER, log TEXT,
                                     deadline INTEGER);
@@ -155,6 +158,9 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     for col in ("route", "node"):                                                          # boards before 2026-12-07
         if col not in cols:
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+    for col in ("expiries", "busy_refusals"):                                                 # boards before 2026-12-08
+        if col not in cols:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -381,11 +387,19 @@ def post(conn: sqlite3.Connection, tid: int, author: str, body: str, kind: str =
             and conn.execute(f"SELECT 1 FROM messages m WHERE m.topic_id=? AND m.seq=? AND {OPEN_REQUEST}",
                              (tid, target["seq"])).fetchone() is not None):
         _score_reply(conn, tid, author, kind, body, target)
+    settles = target is not None and target["kind"] == "request" and target["addressee"] in FAMILIES
+    proves = None
+    if settles and kind in ("answer", "done"):
+        # what the answer proves reads files (a citation's basename lookup walks the task's dir): read it here,
+        # never under the write lock below — dir, mode and body of a task never change
+        task = conn.execute("SELECT dir, mode, body FROM tasks WHERE topic_id=? AND request_seq=? AND "
+                            "status IN ('queued','claimed')", (tid, target["seq"])).fetchone()
+        proves = closing_status(task, body) if task is not None else None
     with tx(conn):
         seq = insert_message(conn, tid, author, kind, body, reply_to, to)
         conn.execute("UPDATE tasks SET lease_until=? WHERE status='claimed' AND claimed_by=?", (now() + LEASE_S, author))
-        if target is not None and target["kind"] == "request" and target["addressee"] in FAMILIES:
-            _settle_turn(conn, tid, target, author, kind, body)
+        if settles:
+            _settle_turn(conn, tid, target, author, kind, body, proves or "unverified")
         if turn:
             # a turn from a leader is user-sanctioned (the leader was appointed by the user or the primary), so the
             # task is origin=user and dispatch starts it without --include-peer-tasks — unless the caller lowers it
@@ -437,7 +451,8 @@ def body_title(body: str) -> str:
     return (rest[0] if rest else (lines[0].strip() if lines else "request"))[:120]
 
 
-def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, author: str, kind: str, body: str) -> None:
+def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, author: str, kind: str, body: str,
+                 proves: str = "unverified") -> None:
     """A reply to a family turn: from that family's dispatched (or hand-started `<fam>#pid`) run it finishes the task
     (failed when it is `blocked`); from anyone else that closes the request (the requester withdrawing, the user) it
     cancels the task so dispatch never spends a run on a settled turn."""
@@ -449,10 +464,14 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
     by_family = ((family(author) == fam and ("#" in author or is_turn_run(author))) or holds) \
         and author != request["author"]
     if by_family and kind in CLOSING_KINDS:
-        status = "failed" if kind == "blocked" else "done"
-        row = conn.execute("UPDATE tasks SET status=?, result=?, updated_at=?, lease_until=NULL WHERE topic_id=? AND "
-                           "request_seq=? AND status IN ('queued','claimed') RETURNING id",
-                           (status, body[:400], now(), tid, request["seq"])).fetchone()
+        task = conn.execute("SELECT * FROM tasks WHERE topic_id=? AND request_seq=? AND status IN ('queued','claimed')",
+                            (tid, request["seq"])).fetchone()
+        if task is None:
+            return
+        status = "failed" if kind == "blocked" else proves      # closing_status, read before the lock (post)
+        row = conn.execute("UPDATE tasks SET status=?, result=?, updated_at=?, lease_until=NULL WHERE id=? AND "
+                           "status IN ('queued','claimed') RETURNING id",
+                           (status, body[:400], now(), task["id"])).fetchone()
         if row:
             _log(conn, tid, f"task #{row['id']} {status} by {author}: answered request seq {request['seq']}")
         return
@@ -758,14 +777,23 @@ def sweep(conn: sqlite3.Connection) -> None:
     """Expired leases with no live worker go back to the queue; dead workers fail their task (via live_workers).
     Also sweeps expired advisory path leases and dead/stale peer registry rows."""
     busy = {r["task_id"] for r in live_workers(conn) if r["task_id"]}
+    spent = []
     with tx(conn):
-        for r in conn.execute("SELECT id, topic_id, claimed_by FROM tasks WHERE status='claimed' AND lease_until<?",
-                              (now(),)).fetchall():
+        for r in conn.execute("SELECT id, topic_id, claimed_by, expiries FROM tasks WHERE status='claimed' AND "
+                              "lease_until<?", (now(),)).fetchall():
             if r["id"] in busy:
                 continue
+            if r["expiries"] + 1 >= MAX_EXPIRIES:  # the same end keeps coming back: stop re-queueing, say so
+                spent.append(r)
+                continue
             conn.execute("UPDATE tasks SET status='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL, "
-                         "updated_at=? WHERE id=?", (now(), r["id"]))
-            _log(conn, r["topic_id"], f"task #{r['id']} lease expired for {r['claimed_by']} — back in the queue")
+                         "expiries=expiries+1, updated_at=? WHERE id=?", (now(), r["id"]))
+            _log(conn, r["topic_id"], f"task #{r['id']} lease expired for {r['claimed_by']} — back in the queue "
+                                      f"({r['expiries'] + 1}/{MAX_EXPIRIES})")
+    for r in spent:
+        conn.execute("UPDATE tasks SET expiries=? WHERE id=?", (MAX_EXPIRIES, r["id"]))
+        task_fail(conn, r["id"], r["claimed_by"], f"its lease expired {MAX_EXPIRIES} times with no run ending it "
+                                                  f"(last held by {r['claimed_by']}) — re-queueing stopped")
     sweep_leases(conn)
     sweep_peers(conn)
 
@@ -780,6 +808,8 @@ def task_add(conn: sqlite3.Connection, tid: int, title: str, body: str, requeste
              assignee: str = "any", mode: str = "ask", workdir: str | None = None, priority: int = 0,
              request_seq: int | None = None) -> int:
     _task_checks(conn, tid, peer, mode, workdir, requester)
+    # stored resolved, as a turn's `dir:` is: what a closing answer proves is checked there from another process's cwd
+    workdir = str(Path(workdir).expanduser().resolve()) if workdir else workdir
     with tx(conn):
         return _task_insert(conn, tid, title, body, requester, peer, assignee, mode, workdir, priority, request_seq)
 
@@ -814,19 +844,22 @@ def crossed(conn: sqlite3.Connection, requester: str) -> bool:
     return parent is None or parent["route"] == "hop" or (parent["requested_by"] or "").startswith("a2a:")
 
 
-def requeue(conn: sqlite3.Connection, task_id: int, claimed_by: str, pid: int | None, route: str | None) -> bool:
+def requeue(conn: sqlite3.Connection, task_id: int, claimed_by: str, pid: int | None, route: str | None,
+            busy: bool = False) -> bool:
     """Give a claimed task back to the queue — its run never started the work (a remote refused it, or the route check
     kept it home) — in one transaction: the run's worker row goes with it, so neither `live_workers` (which fails a
     task whose worker died) nor the lease (which re-queues after 1500 s) touches it again. Posts no reply: the
     request stays open. `route` (`local`, `node:<n>`) is recorded so the decision is taken once. → whether it was
-    still this run's claim (a stale caller changes nothing)."""
+    still this run's claim (a stale caller changes nothing). `busy`: a remote refused it as busy — counted, so
+    dispatch ends a task still refused REMOTE_WAIT_S after it was queued."""
     with tx(conn):
         # sent home (`local`): a task that named `a2a` is re-addressed to `any`, or it would wait forever for a remote
         # it may not reach; the node it was claimed for is cleared either way
         cur = conn.execute("UPDATE tasks SET status='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL, "
-                           "node=NULL, route=COALESCE(?, route), updated_at=?, assignee=CASE WHEN ?='local' AND "
+                           "node=NULL, route=COALESCE(?, route), busy_refusals=busy_refusals+?, updated_at=?, "
+                           "assignee=CASE WHEN ?='local' AND "
                            "assignee='a2a' THEN 'any' ELSE assignee END WHERE id=? AND status='claimed' AND claimed_by=?",
-                           (route, now(), route, task_id, claimed_by))
+                           (route, int(busy), now(), route, task_id, claimed_by))
         if cur.rowcount:
             if pid is not None:
                 conn.execute("DELETE FROM workers WHERE pid=?", (pid,))
@@ -867,16 +900,64 @@ def task_claim(conn: sqlite3.Connection, me: str, family: str, task_id: int | No
 def _finish(conn, task_id: int, me: str, result: str, status: str, force: bool = False) -> sqlite3.Row:
     cond = "" if force else " AND claimed_by=?"
     row = conn.execute(f"UPDATE tasks SET status=?, result=?, updated_at=?, lease_until=NULL "
-                       f"WHERE id=? AND status='claimed'{cond} RETURNING id, topic_id, title",
+                       f"WHERE id=? AND status='claimed'{cond} RETURNING id, topic_id, title, status",
                        (status, result, now(), task_id, *(() if force else (me,)))).fetchone()
     if row:
         _log(conn, row["topic_id"], f"task #{task_id} {status} by {me}: {result[:400]}")
     return row
 
 
+def closing_status(task: sqlite3.Row | dict, text: str) -> str:
+    """What an answer that closes `task` proves (docs/ORCHESTRATOR.md "done"): `done` only at L1 — a read-only task
+    whose answer cites code and every citation resolves in the task's dir (or a root its body names). Any other answer
+    is the run's claim (L0) and closes `unverified`: prose with nothing to check, a citation that does not resolve
+    here (a remote's own files included), a task with no dir, and a write task, whose change gets no verify or review
+    on the board (bridge-work gives those). The user ruled L0 is not done (2026-12-08)."""
+    workdir = task["dir"]
+    if task["mode"] == "write" or not workdir or not Path(workdir).is_dir():
+        return "unverified"
+    rows = evidence.verify_citations(workdir, {"answer": text},
+                                     evidence.named_roots(task["body"] or "", (), workdir))
+    return "done" if rows and all(r["status"] == "ok" for r in rows) else "unverified"
+
+
+def task_fail(conn: sqlite3.Connection, task_id: int, author: str, why: str) -> bool:
+    """End an open task `failed` now, for what will never run: dispatch could not spawn it, its lease kept expiring,
+    it waited past REMOTE_WAIT_S for a remote. A turn gets its `blocked` reply as `author` (its run), so the request
+    closes with it and the requester is told; the row is closed either way. → whether this call closed it."""
+    row = conn.execute("SELECT topic_id, request_seq, requested_by FROM tasks WHERE id=? AND "
+                       "status IN ('queued','claimed')", (task_id,)).fetchone()
+    if row is None:
+        return False
+    if row["request_seq"]:
+        try:
+            post(conn, row["topic_id"], author, f"missing: an answer — {why}", "blocked",
+                 reply_to=row["request_seq"], to=row["requested_by"])
+        except BoardError:
+            pass                                 # the request closed meanwhile: the row below still ends
+    with tx(conn):
+        cur = conn.execute("UPDATE tasks SET status='failed', result=?, updated_at=?, lease_until=NULL WHERE id=? AND "
+                           "status IN ('queued','claimed')", (why[:4000], now(), task_id))
+        if cur.rowcount:
+            _log(conn, row["topic_id"], f"task #{task_id} failed: {why[:400]}")
+    return True
+
+
+def mark_asked(conn: sqlite3.Connection, task_id: int, me: str, question: str) -> None:
+    """A task its run closed `failed` because the run asked back is `asked`, the question its result: the requester
+    (an A2A client too) can tell a question from a failure and send the task again with the answer."""
+    with tx(conn):
+        conn.execute("UPDATE tasks SET status='asked', result=?, updated_at=? WHERE id=? AND status='failed' AND "
+                     "claimed_by=?", (f"asked: {question}"[:4000], now(), task_id, me))
+
+
 def task_done(conn: sqlite3.Connection, me: str, task_id: int, result: str, status: str = "done") -> dict:
     if status not in ("done", "failed"):
         raise BoardError("status must be done or failed")
+    if status == "done":                     # the run's word is a claim: what the answer proves decides (L1 or L0)
+        task = conn.execute("SELECT * FROM tasks WHERE id=? AND status='claimed' AND claimed_by=?",
+                            (task_id, me)).fetchone()
+        status = closing_status(task, result) if task is not None else status   # not held: _finish refuses below
     with tx(conn):
         row = _finish(conn, task_id, me, result, status)
     if row is None:
@@ -2171,13 +2252,15 @@ def needs_you(conn: sqlite3.Connection, *, topic_filter: str | None = None) -> l
             "take_the_wheel": _take_the_wheel_cmd(c["topic"], c["seq"], c["author"], c["body"]),
         })
 
-    # 2. Recent unresolved `blocked` messages in open topics (no later message in topic resolved it)
+    # 2. Unresolved `blocked` messages in open topics: no later answer/done/decision replies to it, or to the request
+    # it answered — an unrelated answer in a busy room does not make a non-done result drop out of view
     blocked_rows = conn.execute(
         "SELECT t.name AS topic, m.seq, m.author, m.body, m.reply_to FROM messages m "
         "JOIN topics t ON t.id=m.topic_id "
         "WHERE t.closed_at IS NULL AND m.kind='blocked' "
         "AND NOT EXISTS (SELECT 1 FROM messages x WHERE x.topic_id=m.topic_id AND x.seq>m.seq "
-        "AND x.kind IN ('answer','done','decision')) ORDER BY m.id ASC"
+        "AND x.kind IN ('answer','done','decision') AND (x.reply_to=m.seq OR "
+        "(m.reply_to IS NOT NULL AND x.reply_to=m.reply_to))) ORDER BY m.id ASC"
     ).fetchall()
     for b in blocked_rows:
         if topic_filter and b["topic"] != topic_filter:
