@@ -497,6 +497,21 @@ class Mark(unittest.TestCase):
             self.assertIn("passed on panel 'p'", err.getvalue())
             self.assertEqual([r["type"] for r in ledger.rows()], ["panel"])
 
+    def test_a_mark_of_the_whole_panel_is_recorded_with_a_warning_the_roster_cannot_use_it(self):
+        plan = _load("bridge-plan")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ledger, "LEDGER", Path(d) / "l.jsonl"):
+            ledger.record({"type": "panel", "name": "p", "kind": "review-change", "rc": 0,
+                           "answered": {"design-critic": "claude", "root-cause": "copilot"}})
+            o = argparse.Namespace(target="p", role=None, kept=3, rejected=1, note=None)
+            with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(plan.mark(o), 0)
+            self.assertIn("--role <one of design-critic, root-cause>", err.getvalue())
+            self.assertEqual(ledger.rows()[-1]["kept"], 3)
+            o.role = "root-cause"
+            with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(plan.mark(o), 0)
+            self.assertNotIn("warning", err.getvalue())
+
     def test_a_role_that_asked_back_cannot_be_marked(self):
         plan = _load("bridge-plan")
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ledger, "LEDGER", Path(d) / "l.jsonl"):

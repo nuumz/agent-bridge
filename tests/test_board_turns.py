@@ -296,6 +296,32 @@ class Turns(unittest.TestCase):
         self.assertIn("`accept:`", prompt)                             # the run is told the row format
         self.assertIn("`accept:`", _load().task_prompt(self.tasks()[0], "a2a:task1", remote=True))
 
+    def test_every_end_a_run_gives_a_task_is_a_closed_ledger_row(self):
+        head = f"dir: {self.tmp.name}\nmode: ask\nshape: prose\naccept: a; b\n\nWhere?"
+        seq = boardlib.post(self.conn, self.tid, USER, head, "request", to="cursor")             # task 1: a turn
+        boardlib.post(self.conn, self.tid, "cursor:task1", "| 1 | met | x |\n| 2 | not met | y |", "answer",
+                      reply_to=seq, to=USER)
+        for n in (2, 3, 4, 5):
+            boardlib.task_add(self.conn, self.tid, f"t{n}", "", USER, False)
+        self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='claude:task'||id WHERE id IN (2, 3)")
+        boardlib.task_done(self.conn, "claude:task2", 2, "fine")                                  # board_task_done
+        with redirect_stderr(io.StringIO()):
+            self.run_of("claude:task3", 3).finish(0, Parsed("[[ASK]] which env?"))               # failed, then asked
+        boardlib.task_fail(self.conn, 4, "claude:task4", "its dir is gone")                       # no run ended it
+        boardlib.task_cancel(self.conn, 5, USER)
+        turn = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")         # task 6: a turn
+        boardlib.task_fail(self.conn, 6, "cursor:task6", "no remote took it")                     # its blocked too
+        self.assertEqual(self.replies(turn)[0]["kind"], "blocked")
+        closed = [(r["task"], r["peer"], r["status"], r.get("criteria"), r.get("met"))
+                  for r in ledger.rows() if r["type"] == "closed"]
+        self.assertEqual(closed, [(1, "cursor:task1", "unverified", 2, 1),
+                                  (2, "claude:task2", "unverified", None, None),
+                                  (3, "claude:task3", "failed", None, None), (3, "claude:task3", "asked", None, None)])
+        born = {t["id"]: t["created_at"] for t in self.tasks()}
+        self.assertTrue(all(r["created"] == born[r["task"]] for r in ledger.rows() if r["type"] == "closed"))
+        self.assertEqual([r["peer"] for r in ledger.rows() if r["type"] == "blocked"], [],
+                         "task_fail's blocked reply is no peer's block")
+
     def test_a_lease_that_keeps_expiring_ends_the_task_failed_and_says_so(self):
         seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")
         for n in range(1, boardlib.MAX_EXPIRIES + 1):

@@ -893,7 +893,8 @@ session cards survive. Every run and panel appends a row to `ledger.jsonl`; `bri
 Claude run rows also carry `turns` and `cache_write` (context the run pulled in) — `learn` prints panel cost per role
 from them. `cost` is the run's own cost: Claude reports `total_cost_usd` cumulatively over a resumed session (`--conv`,
 cross-examination, synthesis), so the row keeps that as `cost_session` and subtracts the total the run resumed from. Quality: after verifying a peer's findings, `bridge-plan mark <panel|log> [-r role] --kept N --rejected M`
-appends a `type: verdict` row; `learn` prints kept-rate per peer/role and suggests dropping one below 50% over ≥10
+appends a `type: verdict` row (a panel mark without `-r` is recorded with a warning: it names no role or peer, so
+the roster cannot weigh it); `learn` prints kept-rate per peer/role and suggests dropping one below 50% over ≥10
 findings, under a `marked: P/N panels, R/M direct runs` line — how much of the work those rates rest on. A
 `bridge-work` row records `repo`, `base` (sha), `base_ref` (the local branch it was cut from; null when `--base` was a
 sha, tag or remote ref, read then against HEAD), `worktree` and `blobs` (each
@@ -907,7 +908,7 @@ half landed of ≥5 decided ones is a suggestion. The `cited`
 column counts `peer review: panel <name>` rows (the name with or without backticks) in `BRIDGE_DOC_ROOTS`, or, when
 that is unset, in the directories the window's runs ran in and the repository `learn` is called from; `learn` names
 the roots it read, and with none to read it prints `-` and `not scanned` and makes no "none cited" suggestion. `learn --backfill` rebuilds run/panel rows from disk; it carries over every row it cannot rebuild: work, fix,
-verdict, blocked and shape_miss rows, `bridge-live` turns, and every row of a run or panel whose log or dir gc
+verdict, blocked, shape_miss, closed and taken rows, `bridge-live` turns, and every row of a run or panel whose log or dir gc
 already deleted or pruned to its card (until 2026-11-16 it dropped those, most of a month's rows) — a panel name
 run twice keeps both attempts. A rebuilt row keeps from the live one its exit status and every field the
 files left empty (citations, `dir`, a Codex/A2A `ask` or duration, a session …); a recovered run is one row, read from its `.recover` log; a
@@ -919,10 +920,20 @@ much the run did), `cites` (file:line citations in the answer that resolve / mad
 `citations_rev` is the resolver's current `evidence.RESOLVER_REV` — bumped with any resolver change, because an older
 resolver's misses were not the peer's; every run row carries `citations_ok/total`, `citations_rev`, `tool_calls`,
 `tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`, `error`), `miss` (replies refused for
-missing the requested shape), `blk` (blocked replies), `decl` (the same request missed twice), `kept` (verdicts).
-Board rows carry a peer family, no role, so they sit under `board`. Suggestions name the better peer in the same row
+missing the requested shape), `blk` (blocked replies), `decl` (the same request missed twice), `kept` (verdicts),
+`done` (board tasks closed `done` of those a run ended: every end of a task — done, unverified, asked, failed — is a
+`type: closed` ledger row with `task`, `peer`, `mode`, `status` and, for an `accept:` request, `criteria`/`met`; a
+task's last row stands, keyed by `task`+`created` as ids are reused after gc; a cancel writes none, nor does an end
+no run gave — dispatch could not start it, its lease cap, the remote wait — whose `blocked` reply is no `blocked`
+row either) and `took` (plan items you accepted of those you accepted or dropped:
+`bridge-plan accept` or `item drop` of an item whose outcome is done, answered or unverified is a `type: taken` row
+with the outcome's `kind`, `role` and `peer` — the implementer for work, `panel` for a panel; an item's last row
+stands, keyed by `plan`+`born`+`item` as a plan gc deleted and opened again numbers its items anew; the planner's ops and an item never run write none). Board rows carry a peer family, no role, so they sit
+under `board`. Suggestions name the better peer in the same row
 (≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3), two shape misses, asked back in
-more than half the runs; two or more access ask-backs suggest the grant instead — `--add-dir`, the diff or `git show`
+more than half the runs, none of ≥3 runs that did not ask back ending rc 0 (a missing CLI, its login or quota — read the `.err` lines),
+under half of ≥5 board tasks closed `done` (ask for file:line evidence or an `accept:`
+line), under half of ≥3 taken items accepted; two or more access ask-backs suggest the grant instead — `--add-dir`, the diff or `git show`
 output inlined in the brief, or claude for a review pinned to a git ref (its read-only mode runs git). `bridge-plan "<request>"` prints one `scorecard` line when another peer ended rc=0 at least
 20 points more often on that kind over 3+ runs — a lead; `-p` stays the human's choice. For a panel it prints a
 **roster** — one `roster   <role> -> <peer> — <why>` line per role of the playbook's `panel_roles` — and the command

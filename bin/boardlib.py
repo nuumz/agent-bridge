@@ -474,6 +474,7 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
                            (status, body[:400], now(), task["id"])).fetchone()
         if row:
             _log(conn, tid, f"task #{row['id']} {status} by {author}: answered request seq {request['seq']}")
+            _closed(conn, row["id"], body, author)
         return
     still_open = conn.execute(f"SELECT 1 FROM messages m WHERE m.topic_id=? AND m.seq=? AND {OPEN_REQUEST}",
                               (tid, request["seq"])).fetchone() is not None
@@ -492,7 +493,11 @@ def _score_reply(conn: sqlite3.Connection, tid: int, author: str, kind: str, bod
     name = conn.execute("SELECT name FROM topics WHERE id=?", (tid,)).fetchone()[0]
     row = {"peer": author, "topic": name, "request_seq": request["seq"], "requested_by": request["author"]}
     if kind == "blocked":
-        _ledger({"type": "blocked", **row, "missing": header(body).get("missing", "")[:200]})
+        # task_fail's blocked reply ends a task no run gave an end to: it says nothing of the peer (as `_closed`)
+        if not (_NO_RUN and conn.execute(
+                f"SELECT 1 FROM tasks WHERE topic_id=? AND request_seq=? AND id IN ({','.join('?' * len(_NO_RUN))})",
+                (tid, request["seq"], *_NO_RUN)).fetchone()):
+            _ledger({"type": "blocked", **row, "missing": header(body).get("missing", "")[:200]})
         return
     criteria = evidence.accept_criteria(header(request["body"]).get("accept"))
     unjudged = [str(n) for n in range(1, len(criteria) + 1) if n not in evidence.accept_rows(criteria, body)]
@@ -533,6 +538,28 @@ def _ledger(row: dict) -> None:
         ledger.record(row)
     except Exception:  # noqa: BLE001 — the ledger never breaks a post
         pass
+
+
+_NO_RUN: set[int] = set()      # tasks task_fail is ending now: what never ran says nothing of a peer
+
+
+def _closed(conn: sqlite3.Connection, task_id: int, text: str | None = None, by: str | None = None) -> None:
+    """A `closed` ledger row for a task its run ended (done, unverified, asked, failed): what the board proved about
+    the run, which `bridge-plan learn --team` reads per peer — rc 0 only says the process ended. A task closed twice
+    (failed, then asked) has two rows; the last one stands. `text`: the closing answer, read for `accept:` verdicts;
+    `by`: the run that answered a turn it never claimed. A task task_fail ends (no run started or ended it) has none."""
+    if task_id in _NO_RUN:
+        return
+    t = conn.execute("SELECT id, topic_id, claimed_by, assignee, mode, status, body, created_at FROM tasks WHERE id=?",
+                     (task_id,)).fetchone()
+    if t is None:
+        return
+    criteria = evidence.accept_criteria(header(t["body"] or "").get("accept"))
+    met = sum(ok for ok, _ in evidence.accept_rows(criteria, text).values()) if criteria and text else 0
+    # `created`: a task id alone is reused once gc deletes the newest task or the board is made anew
+    _ledger({"type": "closed", "task": t["id"], "created": t["created_at"], "topic": t["topic_id"],
+             "peer": by or t["claimed_by"] or t["assignee"], "mode": t["mode"], "status": t["status"],
+             **({"criteria": len(criteria), "met": met} if criteria else {})})
 
 
 def _for_me(me: str, roles: list[str]) -> tuple[str, tuple]:
@@ -911,6 +938,7 @@ def _finish(conn, task_id: int, me: str, result: str, status: str, force: bool =
                        (status, result, now(), task_id, *(() if force else (me,)))).fetchone()
     if row:
         _log(conn, row["topic_id"], f"task #{task_id} {status} by {me}: {result[:400]}")
+        _closed(conn, task_id, result)
     return row
 
 
@@ -943,17 +971,21 @@ def task_fail(conn: sqlite3.Connection, task_id: int, author: str, why: str) -> 
                        "status IN ('queued','claimed')", (task_id,)).fetchone()
     if row is None:
         return False
-    if row["request_seq"]:
-        try:
-            post(conn, row["topic_id"], author, f"missing: an answer — {why}", "blocked",
-                 reply_to=row["request_seq"], to=row["requested_by"])
-        except BoardError:
-            pass                                 # the request closed meanwhile: the row below still ends
-    with tx(conn):
-        cur = conn.execute("UPDATE tasks SET status='failed', result=?, updated_at=?, lease_until=NULL WHERE id=? AND "
-                           "status IN ('queued','claimed')", (why[:4000], now(), task_id))
-        if cur.rowcount:
-            _log(conn, row["topic_id"], f"task #{task_id} failed: {why[:400]}")
+    _NO_RUN.add(task_id)                         # no run ended it: no `closed` row, its turn's blocked reply included
+    try:
+        if row["request_seq"]:
+            try:
+                post(conn, row["topic_id"], author, f"missing: an answer — {why}", "blocked",
+                     reply_to=row["request_seq"], to=row["requested_by"])
+            except BoardError:
+                pass                             # the request closed meanwhile: the row below still ends
+        with tx(conn):
+            cur = conn.execute("UPDATE tasks SET status='failed', result=?, updated_at=?, lease_until=NULL WHERE id=? "
+                               "AND status IN ('queued','claimed')", (why[:4000], now(), task_id))
+            if cur.rowcount:
+                _log(conn, row["topic_id"], f"task #{task_id} failed: {why[:400]}")
+    finally:
+        _NO_RUN.discard(task_id)
     return True
 
 
@@ -961,8 +993,9 @@ def mark_asked(conn: sqlite3.Connection, task_id: int, me: str, question: str) -
     """A task its run closed `failed` because the run asked back is `asked`, the question its result: the requester
     (an A2A client too) can tell a question from a failure and send the task again with the answer."""
     with tx(conn):
-        conn.execute("UPDATE tasks SET status='asked', result=?, updated_at=? WHERE id=? AND status='failed' AND "
-                     "claimed_by=?", (f"asked: {question}"[:4000], now(), task_id, me))
+        if conn.execute("UPDATE tasks SET status='asked', result=?, updated_at=? WHERE id=? AND status='failed' AND "
+                        "claimed_by=?", (f"asked: {question}"[:4000], now(), task_id, me)).rowcount:
+            _closed(conn, task_id)
 
 
 def task_done(conn: sqlite3.Connection, me: str, task_id: int, result: str, status: str = "done") -> dict:

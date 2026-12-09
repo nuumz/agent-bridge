@@ -774,6 +774,28 @@ class ItemCli(PlanCase):
         self.assertIsNone(self.rows()[2]["denied"])
         self.assertEqual(self.status(2), "open")
 
+    def test_the_users_accept_or_drop_of_a_finished_item_is_a_taken_row(self):
+        self.goal()
+        for t in ("Asked", "Never run", "Work", "Answered"):
+            self.add(t, "work" if t == "Work" else "ask")
+        self.run_row(2, kind="review-change", role="design-critic")
+        ledger.record({"type": "work", "name": "plan-x-4", "ok": True, "verify_rc": 0, "implementer": "copilot",
+                       "kind": "implement"})
+        (self.state / "work" / "plan-x-4").mkdir(parents=True)
+        self.run_row(5, peer="claude")
+        self.assertEqual(self.cli("accept", "x", "2")[0], 0)
+        self.assertEqual(self.cli("item", "x", "drop", "3")[0], 0)     # never ran: says nothing of a peer
+        self.assertEqual(self.cli("item", "x", "drop", "4")[0], 0)
+        self.assertEqual(self.cli("item", "x", "drop", "4")[0], 0)     # dropped again: one row
+        self.wake(ops({"op": "drop", "id": 5, "why": "covered by #2"}))  # the planner's drop is not the user's
+        self.assertEqual(self.rows()[5]["state"], "dropped")
+        taken = [(r["item"], r["outcome"], r["status"], r["source"], r["kind"], r["role"], r["peer"])
+                 for r in ledger.rows() if r["type"] == "taken"]
+        self.assertEqual(taken, [(2, "accepted", "unverified", "run", "review-change", "design-critic", "claude"),
+                                 (4, "dropped", "done", "work", "implement", None, "copilot")])
+        born = self.plan.plan_born(self.conn(), self.tid())
+        self.assertEqual({r["born"] for r in ledger.rows() if r["type"] == "taken"}, {born})
+
     def test_a_goal_without_claude_in_p_is_refused_before_anything_is_written(self):
         rc, _o, err = self.cli("goal", "x", "-d", str(self.repo), "-p", "copilot", "Ship the retry fix")
         self.assertEqual(rc, 2, err)

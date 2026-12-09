@@ -75,6 +75,46 @@ class Team(unittest.TestCase):
         self.assertRegex(text, r"root-cause\s+claude\s+3 100%\s+0\s+0\s+0\.10\s+-\s+9/9\s+0\s+0\s+0\s+-")
         self.assertRegex(text, r"board\s+cursor\s+0\s+-\s+0\s+0\s+-\s+-\s+-\s+3\s+0\s+1\s+-")
 
+    def test_a_peer_none_of_whose_runs_ended_rc_0_is_named(self):
+        rows = [run("copilot", role="design-critic", rc=127)] * 3 + [run("claude", role="design-critic")] * 3
+        tips = self.plan.team_suggestions(self.plan.scorecard(rows))
+        self.assertIn("design-critic on copilot: none of its 3 runs ended rc 0 — read their .err lines (a missing "
+                      "CLI, its login or quota) before it runs again — prefer claude", tips)
+        self.assertFalse(any("none of its" in t for t in self.plan.team_suggestions(self.plan.scorecard(rows[:2]))))
+        self.assertFalse(any(t.startswith("design-critic on claude") for t in tips))
+        asked = [run("copilot", role="design-critic", rc=5, ask="which branch?")] * 3    # the brief lacks an input
+        tips = self.plan.team_suggestions(self.plan.scorecard(asked))
+        self.assertTrue(any("asked back in 3/3" in t for t in tips), tips)
+        self.assertFalse(any("none of its" in t for t in tips), tips)
+
+    def test_closed_and_taken_rows_count_once_each_the_last_one_standing(self):
+        closed = [{"type": "closed", "ts": 1, "task": 1, "peer": "cursor:task1", "status": "failed"},
+                  {"type": "closed", "ts": 2, "task": 1, "peer": "cursor:task1", "status": "asked"},   # replaces it
+                  *({"type": "closed", "ts": 3, "task": n, "peer": "cursor#9", "status": "unverified"}
+                    for n in (2, 3, 4)),
+                  {"type": "closed", "ts": 4, "task": 5, "peer": "cursor:task5", "status": "done"}]
+        taken = [{"type": "taken", "ts": 5, "plan": "p", "item": n, "outcome": o, "kind": "review-change",
+                  "role": "design-critic", "peer": "copilot"} for n, o in ((2, "accepted"), (3, "dropped"),
+                                                                          (4, "dropped"))]
+        taken.append({**taken[0], "ts": 6, "outcome": "dropped"})                 # the user dropped #2 after all
+        sc = self.plan.scorecard(closed + taken)
+        board, critic = sc[("board", "cursor")], sc[("design-critic", "copilot")]
+        self.assertEqual((board["closed"], board["closed_done"]), (5, 1))
+        self.assertEqual((critic["taken"], critic["accepted"]), (3, 0))
+        again = [{**closed[-1], "created": 99}, {**taken[0], "born": 99, "outcome": "accepted"}]   # ids reused after gc
+        sc2 = self.plan.scorecard(closed + taken + again)
+        self.assertEqual((sc2[("board", "cursor")]["closed"], sc2[("design-critic", "copilot")]["taken"]), (6, 4))
+        tips = self.plan.team_suggestions(sc)
+        self.assertTrue(any(t.startswith("cursor: only 1/5 board tasks closed done") for t in tips), tips)
+        self.assertTrue(any(t.startswith("design-critic on copilot: you accepted 0/3") for t in tips), tips)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.plan.team(closed + taken, 30)
+        self.assertRegex(out.getvalue(), r"board\s+cursor\s.*\s1/5\s+-\n")
+        self.assertRegex(out.getvalue(), r"design-critic\s+copilot\s.*\s-\s+0/3\n")
+        self.assertFalse(any("board tasks closed done" in t for t in self.plan.team_suggestions(
+            self.plan.scorecard(closed[:4]))), "fewer than 5 closed tasks: no lead")
+
     def test_retried_identical_misses_are_one_and_the_better_peer_is_the_best_one(self):
         rows = [{"type": "shape_miss", "ts": t, "peer": "cursor#1", "topic": "r", "request_seq": 3, "body_hash": "same"}
                 for t in (1, 2, 3)]

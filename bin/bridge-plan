@@ -867,14 +867,19 @@ ACCESS_ASK_RE = re.compile(r"(?<![\w.])(?:~|/)[\w.@+-]*/|authori[sz]ed|denied|ou
 def scorecard(rows: list[dict]) -> dict[tuple[str, str], dict]:
     """Per (role|kind, peer): what the ledger can prove about a peer's work — runs and rc, ask-backs, cost, citations
     that resolved, replies that missed the requested shape, blocks, declines (the same request missed twice), and the
-    user's verdicts. Board rows carry a peer family and no role, so they land under ("board", family)."""
+    user's verdicts. Board rows carry a peer family and no role, so they land under ("board", family); there a
+    `closed` row says how its task ended (the last row of a task stands). A `taken` row is the user's accept or drop
+    of a plan item that had an outcome (L3), under that outcome's role or kind and its peer (the last row of an item
+    stands)."""
     sc: dict[tuple[str, str], dict] = {}
 
     def cell(key):
         return sc.setdefault(key, {"runs": 0, "ok": 0, "asked_back": 0, "asked_access": 0, "cost": [], "tools": [],
                                    "cites_ok": 0, "cites_total": 0, "shape_miss": 0, "blocked": 0, "declined": 0,
-                                   "kept": 0, "verdicts": 0, "panels": set()})
+                                   "kept": 0, "verdicts": 0, "panels": set(), "closed": 0, "closed_done": 0,
+                                   "taken": 0, "accepted": 0})
     misses: dict[tuple[str, str, int], set] = {}
+    ended = {(r.get("task"), r.get("created")): r for r in rows if r.get("type") == "closed"}  # last row stands
     for r in rows:
         t = r.get("type")
         if t == "run":
@@ -902,6 +907,14 @@ def scorecard(rows: list[dict]) -> dict[tuple[str, str], dict]:
             c["verdicts"] += r.get("kept", 0) + r.get("rejected", 0)
             if r.get("panel"):                   # how many panels the rate rests on: one marked panel is one sample
                 c["panels"].add(r["panel"])
+    for r in {(r.get("plan"), r.get("born"), r.get("item")): r for r in rows if r.get("type") == "taken"}.values():
+        c = cell((r.get("role") or r.get("kind") or "plan", r.get("peer") or "?"))   # a later drop undoes an accept
+        c["taken"] += 1
+        c["accepted"] += r.get("outcome") == "accepted"
+    for r in ended.values():
+        c = cell(("board", family(r.get("peer"))))
+        c["closed"] += 1
+        c["closed_done"] += r.get("status") == "done"
     for (fam, _, _), bodies in misses.items():
         if len(bodies) >= 2:
             cell(("board", fam))["declined"] += 1
@@ -936,6 +949,15 @@ def team_suggestions(sc: dict[tuple[str, str], dict]) -> list[str]:
         if c["runs"] >= 3 and c["asked_back"] / c["runs"] > 0.5:
             out.append(f"{role} on {peer}: asked back in {c['asked_back']}/{c['runs']} runs — the request lacks an "
                        f"input it needs (see `bridge-plan` missing inputs){hint}")
+        failed = c["runs"] - c["asked_back"]      # an ask-back (rc 5) is the lead above, not a broken CLI
+        if failed >= 3 and not c["ok"]:           # never ran at all: a missing CLI, auth or quota, not the work
+            out.append(f"{role} on {peer}: none of its {failed} runs ended rc 0 — read their .err lines (a missing "
+                       f"CLI, its login or quota) before it runs again{hint}")
+        if c["closed"] >= 5 and c["closed_done"] / c["closed"] < 0.5:
+            out.append(f"{peer}: only {c['closed_done']}/{c['closed']} board tasks closed done (a cited answer that "
+                       "resolved) — ask its requests for file:line evidence or an `accept:` line")
+        if c["taken"] >= 3 and c["accepted"] / c["taken"] < 0.5:
+            out.append(f"{role} on {peer}: you accepted {c['accepted']}/{c['taken']} of its finished plan items")
         if c["asked_access"] >= 2:
             out.append(f"{role} on {peer}: {c['asked_access']} ask-backs asked for access, not for a fact — grant the "
                        "root with --add-dir or inline the diff / `git show` output in the brief"
@@ -952,16 +974,21 @@ def team(rows: list[dict], days: int) -> int:
     print(f"scorecard — last {days} days, per (role|kind, peer); what a script could check, never the peer's own word")
     print(f"cites: only rows scored by citation resolver rev {evidence.RESOLVER_REV} · acc: ask-backs that asked for "
           "access (a path outside the run's roots, a shell or MCP its mode denies)")
+    print("done: board tasks closed done (L1) of those its runs ended · took: finished plan items you accepted of "
+          "those you accepted or dropped (L3)")
     print(f"{'role|kind':22} {'peer':8} {'runs':>4} {'ok%':>4} {'ask':>3} {'acc':>3} {'med $':>6} {'tools':>5} "
-          f"{'cites':>9} {'miss':>4} {'blk':>3} {'decl':>4} {'kept':>7}")
+          f"{'cites':>9} {'miss':>4} {'blk':>3} {'decl':>4} {'kept':>7} {'done':>7} {'took':>7}")
     for (role, peer), c in sorted(sc.items()):
         okp = f"{round(100 * c['ok'] / c['runs'])}%" if c["runs"] else "-"
         cites = f"{c['cites_ok']}/{c['cites_total']}" if c["cites_total"] else "-"
         kept = f"{c['kept']}/{c['verdicts']}" if c["verdicts"] else "-"
         med = f"{statistics.median(c['cost']):.2f}" if c["cost"] else "-"
         tools = f"{statistics.median(c['tools']):.0f}" if c["tools"] else "-"
+        done = f"{c['closed_done']}/{c['closed']}" if c["closed"] else "-"
+        took = f"{c['accepted']}/{c['taken']}" if c["taken"] else "-"
         print(f"{role[:22]:22} {peer[:8]:8} {c['runs']:4} {okp:>4} {c['asked_back']:3} {c['asked_access']:3} {med:>6} "
-              f"{tools:>5} {cites:>9} {c['shape_miss']:4} {c['blocked']:3} {c['declined']:4} {kept:>7}")
+              f"{tools:>5} {cites:>9} {c['shape_miss']:4} {c['blocked']:3} {c['declined']:4} {kept:>7} {done:>7} "
+              f"{took:>7}")
     print("\nsuggestions (a lead — the human edits the playbook, the role file or -p):")
     for s in team_suggestions(sc) or ["- none"]:
         print("- " + s if not s.startswith("- ") else s)
@@ -1014,6 +1041,9 @@ def mark(o) -> int:
                   file=sys.stderr)
             return 2
         row = {"panel": o.target, "kind": panel.get("kind"), "role": o.role, "peer": answered.get(o.role)}
+        if not o.role:
+            print(f"bridge-plan: warning: a mark of the whole panel names no role or peer, so the roster cannot weigh "
+                  f"it — mark each role: --role <one of {', '.join(answered) or 'its roles'}>", file=sys.stderr)
     else:
         stem = Path(o.target).name.removesuffix(".json")
         run = next((r for r in reversed(rows) if r.get("type") == "run" and r.get("log")
@@ -2076,6 +2106,8 @@ def item(o, conn) -> int:
         if o.id == 1:
             raise PlanError(2, f"bridge-plan: #1 is the goal — close it with `bridge-plan accept {name} 1`")
         fields: dict = {"state": "dropped"}
+        if byid[o.id]["state"] != "dropped":
+            record_taken(conn, name, o.id, "dropped")   # read before the state changes: a dropped item has no outcome
     else:                                       # set: also clears a judge denial, so the item may run again
         fields = {"denied": None}
         if o.title:
@@ -2101,6 +2133,27 @@ def item(o, conn) -> int:
     return 0
 
 
+def record_taken(conn, name: str, item_id: int, outcome: str) -> None:
+    """A `taken` ledger row for the user's accept or drop of an item that has an outcome (done, answered or
+    unverified): the L3 signal `learn --team` reads per (role|kind, peer). The planner's ops and an item never run say
+    nothing of a peer, so they write none."""
+    tid, rows, _meta = load_plan(conn, name)
+    r = next(x for x in rows if x["id"] == item_id)
+    if r["kind"] == "goal":
+        return
+    wk, lrows, born = boardlib.wakes(conn, tid), ledger.rows(), plan_born(conn, tid)
+    status = derive_rows(name, [r], wk, lrows, born)[item_id]["status"]
+    spawn = next((w for w in wk if w["n"] == r["run_wake"]), None) if r["run_wake"] else None
+    row = latest_outcome(lrows, item_tag(name, item_id), spawn["at"] if spawn else born)
+    if status not in ("done", "answered", "unverified") or row is None:
+        return
+    peer = {"run": row.get("peer"), "work": row.get("implementer"), "panel": "panel"}.get(row["type"])
+    # `born`: gc deletes a closed plan, and one opened again under its name numbers its items from #2 again
+    ledger.record({"type": "taken", "plan": name, "born": born, "item": item_id, "outcome": outcome,
+                   "status": status, "source": row["type"], "kind": row.get("kind"),
+                   "role": role_of(row) if row["type"] == "run" else None, "peer": peer})
+
+
 def accept(o, conn) -> int:
     name = o.name
     boardlib.reopen_topic(conn, plan_topic(name))      # first, as in item()
@@ -2113,6 +2166,7 @@ def accept(o, conn) -> int:
                            + "; ".join(f"#{r['id']} {r['title']}: {why}" + (f" ({tail})" if tail else "")
                                        for r, why, tail in unmet)
                            + f" (to waive one: `bridge-plan item {name} drop <id>`)")
+    record_taken(conn, name, o.id, "accepted")      # read before the state changes: an accepted item derives `done`
     with boardlib.tx(conn):
         boardlib.checklist_set(conn, tid, o.id, {"state": "accepted"})
     print(f"{plan_topic(name)} #{o.id} accepted: {row['title']}")
