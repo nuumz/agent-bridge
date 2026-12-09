@@ -392,6 +392,32 @@ def shape_met(shape: str | None, text: str) -> bool | None:
     return any(all(SHAPES[k].search(unfenced if k in UNFENCED else text) for k in g) for g in groups)
 
 
+# `accept: <criterion>; <criterion>` on a request (docs/PROTOCOL.md §6.3): the reply judges each criterion in a table row
+# whose first cell is its number (`2`, `#2`, `2.`, `**2**`) and exactly one other cell reads `met` or `not met`; the
+# cells after the verdict are its evidence — a cell before it echoes the criterion, the requester's words, and a
+# file:line there proves nothing. Read with fenced code stripped, like a table shape.
+ACCEPT_ROW = re.compile(r"^[ \t]*\|[ \t]*\**#?(\d+)\.?\**[ \t]*\|(.*)\|[ \t\r]*$", re.M)
+VERDICTS = {"met": True, "not met": False}
+
+
+def accept_criteria(value: str | None) -> list[str]:
+    """The criteria of an `accept:` header value, in order (numbered from 1); empty parts are dropped."""
+    return [c.strip() for c in (value or "").split(";") if c.strip()]
+
+
+def accept_rows(criteria: list[str], text: str) -> dict[int, tuple[bool, str]]:
+    """criterion number → (met, evidence) for each row of `text` that judges one of `criteria`; a later row for the
+    same number replaces an earlier one. A row with no verdict cell, or more than one, judges nothing."""
+    out: dict[int, tuple[bool, str]] = {}
+    for m in ACCEPT_ROW.finditer(re.sub(r"```.*?```", "", text or "", flags=re.S)):
+        n = int(m.group(1))
+        cells = [c.strip() for c in m.group(2).split("|")]
+        at = [i for i, c in enumerate(cells) if c.strip("*_` ").lower() in VERDICTS]
+        if 1 <= n <= len(criteria) and len(at) == 1:
+            out[n] = VERDICTS[cells[at[0]].strip("*_` ").lower()], " | ".join(c for c in cells[at[0] + 1:] if c)
+    return out
+
+
 # a fenced block on its own lines: the opening fence's tag, then the body up to the first closing fence line — matched
 # line by line, so the closing fence of an earlier ```bash block never opens the next one
 FENCE_RE = re.compile(r"^[ \t]*```[ \t]*([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

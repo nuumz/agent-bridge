@@ -713,10 +713,14 @@ def pick_specialist_family(t: dict, families: list[str], busy_families: set[str]
 def task_prompt(t: dict, identity: str, remote: bool = False, conn=None) -> str:
     """What a dispatched run is told. Includes topic listeners/counterparts and close criteria so every run
     knows its audience, expected reply shape, and how to close ownership cleanly."""
+    # an `accept:` line lists criteria the reply must judge one table row each (docs/PROTOCOL.md §6.3)
+    accept = (" Its `accept:` line lists criteria separated by `;`: judge every one in a table row "
+              "`| <n> | met or not met | <evidence, file:line> |`, numbered from 1 in that order."
+              if B.header(t.get("body") or "").get("accept") else "")
     if remote:
         if t.get("request_seq"):
             return ("Answer the request below in the shape its `shape:` line asks for; the bridge delivers your "
-                    f"reply to the requester. If you cannot, start your reply with `missing: <what you lack>`."
+                    f"reply to the requester.{accept} If you cannot, start your reply with `missing: <what you lack>`."
                     f"\n\nREQUEST:\n{t['body'] or ''}")
         return f"Do the task below and report the result; the bridge records it.\n\nTASK: {t['title']}\n\n{t['body'] or ''}"
     audience_note = ""
@@ -734,7 +738,7 @@ def task_prompt(t: dict, identity: str, remote: bool = False, conn=None) -> str:
         return (head + f"This task is a turn: request seq {t['request_seq']} on that topic, from {t['requested_by']}, "
                 f"addressed to your family. board_read(topic, mine=true) for the thread; answer in the request's "
                 f"`shape:` with board_post(topic, body, kind=answer|done|blocked, reply_to={t['request_seq']}, "
-                f"to=\"{t['requested_by']}\") — that reply closes the request and this task. A question for the "
+                f"to=\"{t['requested_by']}\") — that reply closes the request and this task.{accept} A question for the "
                 f"requester: board_post kind=question to them, then board_wait (mention); unanswered after two waits "
                 f"means post blocked with a `missing:` line and stop.\n\nREQUEST:\n{t['body'] or ''}")
     return (head + "Use board_read/board_post on that topic for questions and progress; address a question or handoff "

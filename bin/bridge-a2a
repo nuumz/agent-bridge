@@ -18,7 +18,7 @@
     bridge-a2a pair 'a2a://host:port/CODE#FP' [--node N]   client: verify + pin the server's cert, get a token,
                                      register the remote node; the token is printed once, never stored
     bridge-a2a card [--url URL]      print a remote agent's card (default: the local server's)
-    bridge-a2a send [--url URL | --remote NODE] [--to FAMILY] [--mode ask|plan|write] [--shape S] [--context ID|last] [--model M]
+    bridge-a2a send [--url URL | --remote NODE] [--to FAMILY] [--mode ask|plan|write] [--shape S] [--accept 'C1; C2'] [--context ID|last] [--model M]
                     [--add-dir D]... [--admission] [--timeout 900] [--poll 2] -- "<prompt>"
                                      one task on a remote agent; JSON Lines on stdout (card · task · result)
     bridge-a2a --version
@@ -591,7 +591,8 @@ def send(o) -> int:
         if use_stream:
             try:
                 for ev_kind, payload in cli.stream_send(text, deadline, to=o.to, mode=o.mode, shape=o.shape,
-                                                        context=context, model=o.model, add_dirs=o.add_dir, poll=o.poll):
+                                                        context=context, model=o.model, add_dirs=o.add_dir, poll=o.poll,
+                                                        accept=getattr(o, "accept", None)):
                     if ev_kind == "chunk":
                         emit({"type": "chunk", "text": payload})
                     elif ev_kind == "task":
@@ -615,7 +616,8 @@ def send(o) -> int:
             elif state not in a2a.STOP_STATES:
                 state = "timeout"
         else:
-            task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir, admission=admission)
+            task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir, admission=admission,
+                            accept=getattr(o, "accept", None))
             if task.get("kind") == "message":        # the answer itself, no task to poll (A2A allows it)
                 emit({"type": "result", "state": "completed", "text": a2a.text_parts(task), "task_id": task.get("taskId"),
                       "context_id": task.get("contextId"), "agent": info.get("name"), "url": url})
@@ -745,6 +747,8 @@ def main() -> int:
                                     "AGENT_BRIDGE_A2A_TOKEN (the a2a run) or AGENT_BRIDGE_A2A_TOKEN_<NODE>")
     p.add_argument("--to", help="family on the remote (its card lists them)"); p.add_argument("--mode", default="ask", choices=["ask", "plan", "write"])
     p.add_argument("--shape", help="what the answer must look like (table, file:line, json, diff, decision, command)")
+    p.add_argument("--accept", help="criteria separated by `;`: the answer judges each met or not met with evidence, "
+                                    "and the task is done only when every one is met with a citation that resolves")
     p.add_argument("--context", help="an A2A contextId to continue, or `last`"); p.add_argument("--model")
     p.add_argument("--add-dir", action="append", default=[], help="a hint for the remote; it grants nothing here")
     p.add_argument("--stream", action="store_true", help="use A2A message/stream SSE (auto-used when card advertises streaming)")

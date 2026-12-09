@@ -494,10 +494,17 @@ def _score_reply(conn: sqlite3.Connection, tid: int, author: str, kind: str, bod
     if kind == "blocked":
         _ledger({"type": "blocked", **row, "missing": header(body).get("missing", "")[:200]})
         return
-    if evidence.shape_met(shape, body) is False:
+    criteria = evidence.accept_criteria(header(request["body"]).get("accept"))
+    unjudged = [str(n) for n in range(1, len(criteria) + 1) if n not in evidence.accept_rows(criteria, body)]
+    if evidence.shape_met(shape, body) is False or unjudged:
         digest = hashlib.sha1(body.strip().encode()).hexdigest()[:12]
         if not _logged("shape_miss", row, digest):          # the same wrong body retried is one miss, not three
-            _ledger({"type": "shape_miss", **row, "shape": shape, "body_hash": digest})
+            _ledger({"type": "shape_miss", **row, "shape": shape, "body_hash": digest,
+                     **({"unjudged": unjudged} if unjudged else {})})
+        if unjudged:
+            raise BoardError(f"incomplete: the request's `accept:` has no verdict row for criterion "
+                             f"{', '.join(unjudged)} — one table row per criterion: `| <n> | met or not met | "
+                             f"<evidence, file:line> |`, or post blocked with a `missing:` line")
         raise BoardError(f"incomplete: the request asks for `{shape}` — reply in that shape, or post blocked with a "
                          f"`missing:` line saying what stops you")
 
@@ -912,10 +919,17 @@ def closing_status(task: sqlite3.Row | dict, text: str) -> str:
     whose answer cites code and every citation resolves in the task's dir (or a root its body names). Any other answer
     is the run's claim (L0) and closes `unverified`: prose with nothing to check, a citation that does not resolve
     here (a remote's own files included), a task with no dir, and a write task, whose change gets no verify or review
-    on the board (bridge-work gives those). The user ruled L0 is not done (2026-12-08)."""
+    on the board (bridge-work gives those). The user ruled L0 is not done (2026-12-08). A task whose body has `accept:`
+    criteria is done only when its answer judges every one `met` with a citation in that row's evidence."""
     workdir = task["dir"]
     if task["mode"] == "write" or not workdir or not Path(workdir).is_dir():
         return "unverified"
+    criteria = evidence.accept_criteria(header(task["body"] or "").get("accept"))
+    if criteria:
+        verdicts = evidence.accept_rows(criteria, text)
+        if len(verdicts) < len(criteria) or not all(met and evidence.CITE_RE.search(ev)
+                                                    for met, ev in verdicts.values()):
+            return "unverified"
     rows = evidence.verify_citations(workdir, {"answer": text},
                                      evidence.named_roots(task["body"] or "", (), workdir))
     return "done" if rows and all(r["status"] == "ok" for r in rows) else "unverified"

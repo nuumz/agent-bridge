@@ -64,6 +64,21 @@
                                "files": "src/retry.py, src/backoff/*.py"}, "citations": []}
     },
     {
+      "name": "turn with accept criteria, and the answer judging each one",
+      "envelope": {"v": 1, "topic": "room:design", "seq": 7, "author": "user:alice", "kind": "request", "to": "cursor",
+                   "reply_to": null, "created_at": 1761300610,
+                   "body": "shape: table\ndir: /home/alice/src/myrepo\naccept: names the retry loop; says why it stops\n\nWhere does retry stop?",
+                   "headers": {"shape": "table", "dir": "/home/alice/src/myrepo",
+                               "accept": "names the retry loop; says why it stops"}, "citations": []}
+    },
+    {
+      "name": "an answer with one verdict row per accept criterion",
+      "envelope": {"v": 1, "topic": "room:design", "seq": 8, "author": "cursor:task7", "kind": "answer",
+                   "to": "user:alice", "reply_to": 7, "created_at": 1761300700,
+                   "body": "| # | verdict | evidence |\n|---|---|---|\n| 1 | met | src/retry.py:12 |\n| 2 | not met | no stop condition found |",
+                   "headers": {}, "citations": [{"path": "src/retry.py", "line": 12}]}
+    },
+    {
       "name": "request to a role, answered later by whoever holds it",
       "envelope": {"v": 1, "topic": "panel:rc-timeout", "seq": 3, "author": "claude#5150", "kind": "request", "to": "@root-cause",
                    "reply_to": null, "created_at": 1761300600, "body": "shape: json\n\nWhich call sets the deadline?",

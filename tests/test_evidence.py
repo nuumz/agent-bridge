@@ -402,6 +402,22 @@ class Shape(unittest.TestCase):
         self.assertTrue(evidence.shape_met("command", "run `make test` first"))
         self.assertTrue(evidence.shape_met("command", "```console\n$ ls\n```"))
 
+    def test_accept_rows_read_one_verdict_per_numbered_criterion(self):
+        crit = evidence.accept_criteria(" tests pass ;; README says how ; ")
+        self.assertEqual(crit, ["tests pass", "README says how"])
+        self.assertEqual(evidence.accept_criteria(None), [])
+        answer = ("| # | met | evidence |\n|---|---|---|\n| 1 | **met** | `src/x.py:3` |\n"
+                  "| #2 | Not met | no README section yet |\n| 3 | met | out of range |\n"
+                  "| 9 | met | not a criterion |\n```\n| 2 | met | quoted, not the answer |\n```")
+        self.assertEqual(evidence.accept_rows(crit, answer),
+                         {1: (True, "`src/x.py:3`"), 2: (False, "no README section yet")})
+        self.assertEqual(evidence.accept_rows(crit, "| 1 | met or not met | ? |\n| 2 | met | met |"), {},
+                         "a row is judged by exactly one verdict cell")
+        self.assertEqual(evidence.accept_rows(crit, "| 1 | not met | a |\n| 1 | met | b.py:1 |"),
+                         {1: (True, "b.py:1")}, "the last row for a criterion wins")
+        self.assertEqual(evidence.accept_rows(crit, "| **1.** | names `a.py:2` | met | b.py:1 |\r\n| 2 | met | c |\r\n"),
+                         {1: (True, "b.py:1"), 2: (True, "c")}, "evidence is what follows the verdict; CRLF, 1., **1**")
+
     def test_unknown_or_missing_shape_is_not_judged(self):
         self.assertIsNone(evidence.shape_met("a short paragraph", "anything"))
         self.assertIsNone(evidence.shape_met("", "anything"))

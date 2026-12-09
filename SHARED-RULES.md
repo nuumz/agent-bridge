@@ -590,8 +590,11 @@ whatever its env says.
   `board_task_done` — is a claim. The task closes `done` only at L1: a read-only task whose answer cites file:line
   evidence and every citation resolves in the task's `dir` (or a root its body names). Any other answer closes
   `unverified` (L0): prose with nothing to check, a citation that does not resolve here (a remote's files included),
-  no `dir`, and every `write` task (no verify or review on the board — `bridge-work` gives those). A run that asked back ends
-  `asked`, its question the result. A task whose lease expires 5 times ends `failed` (not re-queued); a
+  no `dir`, and every `write` task (no verify or review on the board — `bridge-work` gives those). A task whose
+  request carries `accept:` criteria closes `done` only when its answer also judges every criterion `met` with a
+  file:line in a cell after that row's verdict (docs/PROTOCOL.md §6.3); a `not met` row closes it `unverified`, and
+  an answer with no row for a criterion is refused like a shape miss. A run that asked back ends `asked`, its
+  question the result. A task whose lease expires 5 times ends `failed` (not re-queued); a
   turn a remote refused as busy ends `failed` once it has waited 1 h since it was queued. Each of these closes a
   turn's request with a `blocked` reply, which stays in `bridge-board needs-you` until a reply to it (or to its
   request) resolves it. A remote family's run (`a2a`) is given the request body alone: no topic, identity,
@@ -1006,9 +1009,17 @@ printed as not runnable. Each run is recorded in two transactions — `run_wake`
 start hook — and its rc goes into `wakes.ops` in the final transaction; a run that exits before `execute()` (no
 ledger row) is `failed` with that rc, and a wake that died mid-run leaves its items `running` (pid alive with the
 hint, never re-run) or `lost` (re-issuable). The wake exits 0 whatever the workers' rc (their outcome is the next
-diff); a denied `next` does not stop the batch's other runs. `--loop` (implies `--cards`) wakes again until a wake
-exits ≠ 0 (that exit), every item but the goal is done or dropped (0; the goal is never run and only the user closes
-it), or two wakes in a row were built on an empty diff, `notes` aside (3, no progress). `--loop`/`--detach` need
+diff); a denied `next` does not stop the batch's other runs (with `--cards`, each denial is a card). `--loop`
+(implies `--cards`) wakes again until a wake exits ≠ 0 (that exit); until every item but the goal and its criteria
+is done, dropped or a work item that changed nothing — then 0 when every criterion passes (ready to accept; the goal
+is never run and only the user closes it), else 3 with a `partial` card; or until two wakes in a row were built on an
+empty diff, `notes` aside (3 and a card, no progress). **Criteria** (user rulings 2026-12-08): `item add "<criterion>"
+--criterion [--verify CMD]` adds a row of kind goal under the goal; only the user adds, drops or accepts one. It
+passes when CMD exits 0 in the plan dir (600 s cap), or, with no CMD, on the user's `accept`; a work item under a
+criterion needs its CMD, and the criterion waits while that work's change is only on its branch (a check then would
+test the code without it; the user's `accept` of the work item says it is in); `accept <name> 1` refuses (exit 3)
+while one does not pass. A work item whose implementer changed nothing (verify rc 0) is `unverified` and waits for the
+user: a planner `next` or `drop` refuses it, as a planner `drop` of a finished change does. `--loop`/`--detach` need
 `--run`, and `--extend` refuses it (exit 2). A `--run` wake writes `plan/<name>/rc` like a work run (SIGTERM → 143, the workers' groups
 signalled); `--detach` forks at once (`detached pid=N log=plan/<name>/run.log`) — wait with `bridge-wait plan <name>`.
 **Settle wakes**: the last `max(1, ceil(0.10 × cap))` wakes have no `next` in their schema; a wake past the cap

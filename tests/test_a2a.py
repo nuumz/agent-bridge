@@ -640,6 +640,16 @@ class Server(unittest.TestCase):
                          ("cursor", "queued", "user", str(self.work)))
         self.assertEqual(task["metadata"]["board"]["task"], board_task["id"])
         self.assertEqual(self.client().get(task["id"])["status"]["state"], "submitted")
+        accepted = self.client().send("Review it.", to="cursor", accept="names the bug;\nsays why")
+        req = self.conn.execute("SELECT body FROM messages WHERE topic_id=? AND seq=?",
+                                (tid, self.seq_of(accepted))).fetchone()
+        self.assertEqual(boardlib.header(req["body"])["accept"], "names the bug; says why")   # one header line
+        listed = self.client().send("Review it.", to="cursor", accept=["names the bug", "says why"])
+        req = self.conn.execute("SELECT body FROM messages WHERE topic_id=? AND seq=?",
+                                (tid, self.seq_of(listed))).fetchone()
+        self.assertEqual(boardlib.header(req["body"])["accept"], "names the bug; says why")   # a list: one per item
+        with self.assertRaises(a2a.A2AError):          # `a; b` in one item would shift every later criterion's number
+            self.client().send("Review it.", to="cursor", accept=["names the bug", "a; b"])
 
     def test_a_client_the_operator_marked_peer_queues_peer_turns_and_the_mark_survives_a_rewrite(self):
         carol = a2a.add_client("carol", peer=True)

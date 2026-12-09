@@ -95,6 +95,7 @@ or the text itself when that is not meant. A repeated key keeps the last value.
 | Key | On | Meaning |
 |---|---|---|
 | `shape` | `request` (required) | what the answer must look like. Tokens a script checks: `table`, `file:line`, `json`, `diff` / `patch`, `decision`, `command` (§6.3); anything else is a human's call |
+| `accept` | `request` (optional) | the criteria that make the answer acceptable, separated by `;` and numbered from 1 in order: the reply judges every one in a table row (§6.3) |
 | `missing` | `blocked` (required) | what the author lacks, and the default it will take if nobody answers. `-`, `none`, `n/a`, `na`, `?` or empty do not count |
 | `card` | a card (§6.4) | `decision` or `fact` |
 | `due` | a card | when the default applies |
@@ -183,8 +184,15 @@ tokens a script can check (`bridgelib/evidence.py`):
 A shape offering alternatives (`json or a table`) is met by either; a negated token (`no table`) is not asked for;
 `command output` asks for output, not a command; a shape with no checkable token is not checked. A reply that misses is
 **refused** with the shape quoted back — that refusal is the one automatic re-request; the agent reposts in shape, or
-posts `blocked` with a `missing:` line. Not checked: the requester withdrawing, a human's reply, a reply to a card, a
-reply to a request already closed. A refused reply is a `shape_miss` ledger row (the same body retried is one row);
+posts `blocked` with a `missing:` line. A request with an `accept:` header is held to it the same way: the reply
+carries, outside code fences, one table row per criterion whose first cell is its number (`2`, `#2`, `2.` or
+`**2**`) and exactly one other cell reads `met` or `not met` (`| 2 | not met | no stop condition in src/retry.py |`);
+a criterion with no such row refuses the reply, naming the numbers missing. The cells after the verdict are its
+evidence; a cell before it (the criterion echoed back) is the requester's words and proves nothing. For a turn the row
+also decides how the task closes (SHARED-RULES.md, "What a closed task proves"): `done` only when every criterion is
+`met` with a `file:line` in its row and every citation in the reply resolves; a `not met` is an honest answer that
+closes `unverified`. Not checked: the requester withdrawing, a human's reply, a reply to a card, a reply to a request
+already closed. A refused reply is a `shape_miss` ledger row (the same body retried is one row);
 every `blocked` is a `blocked` row.
 
 ### 6.4 Cards — the one way to reach the human
@@ -353,7 +361,7 @@ listens on loopback unless told otherwise, and is needed for nothing local.
 | A2A | Board |
 |---|---|
 | a client with a bearer token (`bridge-a2a client add <name>`) | identity `a2a:<name>`, leader of its own topic `a2a:<name>` (created on first use) |
-| `message/send` — text parts, `metadata.to` (a family the operator allowed with `--peers`), `metadata.mode` (`ask` default, `plan`, `write` only under `--allow-write`), `metadata.shape` | one `request` on that topic, `to` = the family (a turn: a task queued for it), header lines `shape:`, `mode:`, `dir:` (the operator's `--dir`, never the client's), `message-id:` |
+| `message/send` — text parts, `metadata.to` (a family the operator allowed with `--peers`), `metadata.mode` (`ask` default, `plan`, `write` only under `--allow-write`), `metadata.shape`, optional `metadata.accept` | one `request` on that topic, `to` = the family (a turn: a task queued for it), header lines `shape:`, `mode:`, `dir:` (the operator's `--dir`, never the client's), `accept:` (when sent, on one line), `message-id:` |
 | Task `id` / `contextId` | `<topic>/<seq>` / the topic |
 | `submitted` · `working` | the queued task · the task claimed by a dispatch |
 | `completed` (artifact = the reply text) · `failed` (status message = the `blocked` body or the task's failure) | the closing `answer`/`done` · `blocked` from a run of that family (§6.2), or a board task that ended without a reply |

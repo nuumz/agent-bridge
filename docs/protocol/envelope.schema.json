@@ -61,6 +61,7 @@
       "type": "object",
       "properties": {
         "shape": {"description": "request: what the answer must look like; tokens a script checks: table, file:line, json, diff, patch, decision, command.", "type": "string"},
+        "accept": {"description": "request (optional): criteria separated by `;`, numbered from 1; the reply judges each in a table row `| <n> | met or not met | <evidence> |` (PROTOCOL.md §6.3).", "type": "string"},
         "missing": {"description": "blocked: what the author lacks, and the default it will take if nobody answers. `-`, `none`, `n/a` do not count.", "type": "string"},
         "card": {"description": "A card to the human: decision (a choice only they own) or fact (information nobody else has).", "enum": ["decision", "fact"]},
         "due": {"description": "card: when the default applies.", "type": "string"},

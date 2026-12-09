@@ -266,6 +266,36 @@ class Turns(unittest.TestCase):
         self.conn.execute("UPDATE tasks SET status='claimed', claimed_by='cursor:task6' WHERE id=6")
         self.assertEqual(boardlib.task_done(self.conn, "cursor:task6", 6, "see `src/x.py:3`")["status"], "done")
 
+    def test_an_accept_header_needs_a_verdict_row_per_criterion_and_met_needs_resolving_evidence(self):
+        src = Path(self.tmp.name) / "src"
+        src.mkdir()
+        (src / "x.py").write_text("".join(f"line {i}\n" for i in range(1, 21)))
+        head = (f"dir: {self.tmp.name}\nmode: ask\nshape: prose\naccept: names the retry loop; says why it stops\n\n"
+                "Where is the retry loop?")
+        row = "| {} | {} | {} |"
+        seq = boardlib.post(self.conn, self.tid, USER, head, "request", to="cursor")
+        with self.assertRaises(boardlib.BoardError) as cm:            # criterion 2 has no row: refused, stays open
+            boardlib.post(self.conn, self.tid, "cursor:task1", row.format(1, "met", "`src/x.py:12`"), "answer",
+                          reply_to=seq, to=USER)
+        self.assertIn("criterion 2", str(cm.exception))
+        self.assertEqual(self.tasks()[0]["status"], "queued")
+        self.assertTrue(any(r.get("type") == "shape_miss" for r in ledger.rows()))
+        cases = [((("met", "`src/x.py:12`"), ("met", "`src/x.py:14` caps it")), "done"),
+                 ((("met", "`src/x.py:12`"), ("not met", "no stop condition found")), "unverified"),  # honest partial
+                 ((("met", "`src/x.py:12`"), ("met", "it obviously stops")), "unverified"),   # met with no evidence
+                 ((("met", "`src/x.py:12`"), ("met", "`src/x.py:99`")), "unverified"),       # evidence past EOF
+                 # a criterion echoed before the verdict is the requester's words, not the run's evidence
+                 ((("met", "`src/x.py:12`"), ("says why it stops `src/x.py:14` | met", "yes")), "unverified")]
+        for n, (rows, want) in enumerate(cases, 1):
+            if n > 1:
+                seq = boardlib.post(self.conn, self.tid, USER, head, "request", to="cursor")
+            body = "\n".join(row.format(i, v, ev) for i, (v, ev) in enumerate(rows, 1))
+            boardlib.post(self.conn, self.tid, f"cursor:task{n}", body, "answer", reply_to=seq, to=USER)
+            self.assertEqual(self.tasks()[n - 1]["status"], want, body)
+        prompt = _load().task_prompt({**self.tasks()[0], "topic": "room:r"}, "cursor:task1")
+        self.assertIn("`accept:`", prompt)                             # the run is told the row format
+        self.assertIn("`accept:`", _load().task_prompt(self.tasks()[0], "a2a:task1", remote=True))
+
     def test_a_lease_that_keeps_expiring_ends_the_task_failed_and_says_so(self):
         seq = boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")
         for n in range(1, boardlib.MAX_EXPIRIES + 1):

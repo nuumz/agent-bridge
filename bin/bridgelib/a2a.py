@@ -166,7 +166,8 @@ def agent_card(name: str, url: str, families: list[str], description: str | None
             "name": "Ask a peer coding agent on this machine",
             "description": ("One request → one peer run, read-only unless the operator allows writes. Message "
                             "metadata: `to` (one of the families above), `mode` (ask | plan | write), `shape` (what "
-                            "the answer must look like: table, file:line, json, diff, decision, command). The task "
+                            "the answer must look like: table, file:line, json, diff, decision, command), `accept` "
+                            "(optional criteria separated by `;`, each judged met or not met with evidence). The task "
                             "waits in `submitted` until a human dispatches it; poll tasks/get."),
             "tags": ["code-review", "second-opinion", "agent-bridge"] + list(families),
             "examples": ["Review src/payment/ for retry bugs. Answer as file:line findings."],
@@ -653,6 +654,14 @@ def submit(conn, cfg: Config, client: str, params: Any) -> dict:
     if meta.get("admission") is True:
         admit(conn, cfg, to, meta.get("repo"))
     head = f"shape: {shape}\nmode: {mode}\ndir: {cfg.workdir}\n"
+    accept = meta.get("accept") or ""
+    if isinstance(accept, list):          # criteria sent as a list: one per item, so item n stays criterion n
+        if any(";" in str(c) for c in accept):
+            raise RpcError(INVALID_PARAMS, "metadata.accept: a criterion in a list must not contain `;`")
+        accept = "; ".join(str(c) for c in accept if str(c).strip())
+    accept = " ".join(str(accept).split())                         # one header line (docs/PROTOCOL.md §6.3)
+    if accept:
+        head += f"accept: {accept}\n"
     if msg.get("messageId"):
         head += f"message-id: {' '.join(str(msg['messageId']).split())}\n"
     tid = ensure_topic(conn, client)
@@ -1070,10 +1079,10 @@ class Client:
 
     def send(self, text: str, to: str | None = None, mode: str | None = None, shape: str | None = None,
              context: str | None = None, model: str | None = None, add_dirs: list[str] | None = None,
-             blocking: bool = False, admission: dict | None = None) -> dict:
+             blocking: bool = False, admission: dict | None = None, accept: str | None = None) -> dict:
         """message/send → a Task, or (A2A allows it) a Message that is the whole answer; the caller checks `kind`.
         `admission` ({"repo": … or None}): ask the server to refuse rather than queue (BUSY / NOT_SERVED)."""
-        meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "model": model,
+        meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "accept": accept, "model": model,
                                   "add_dirs": add_dirs or None}.items() if v}
         if admission is not None:
             meta["admission"] = True
@@ -1110,11 +1119,11 @@ class Client:
 
     def stream_send(self, text: str, deadline: float, to: str | None = None, mode: str | None = None,
                     shape: str | None = None, context: str | None = None, model: str | None = None,
-                    add_dirs: list[str] | None = None, poll: float = 2.0):
+                    add_dirs: list[str] | None = None, poll: float = 2.0, accept: str | None = None):
         """Stream a task via A2A `message/stream` SSE, yielding `("chunk", text)` or `("task", task_dict)`.
         Automatically falls back to `send()` + `wait()` polling if streaming is unsupported (-32004/-32601)
         or if the SSE stream drops before reaching a stop state."""
-        meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "model": model,
+        meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "accept": accept, "model": model,
                                   "add_dirs": add_dirs or None}.items() if v}
         msg = message("user", text)
         if meta:
@@ -1250,7 +1259,8 @@ class Client:
                     if line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
         except _StreamFallback:
-            task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs)
+            task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs,
+                             accept=accept)
             yield "task", task
             if task.get("kind") == "message":
                 return
@@ -1266,7 +1276,8 @@ class Client:
                                "`bridge-a2a doctor`, or ask its operator for a new invite and `bridge-a2a pair` "
                                "again", 401) from exc
             if exc.code in (404, 405, 501):
-                task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs)
+                task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs,
+                                 accept=accept)
                 yield "task", task
                 if task.get("kind") != "message" and task.get("id") and (task.get("status") or {}).get("state") not in STOP_STATES:
                     for polled in self.wait(task["id"], deadline, poll):
