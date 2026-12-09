@@ -2102,5 +2102,97 @@ class LoopCardsAndDetach(RunCase):
         self.assertIn("rc=3", log.read_text())
 
 
+
+def precedent_lines(prompt: str) -> list[dict]:
+    """The JSON lines of a wake prompt's `## Precedents` section ([] for `(none)`)."""
+    body = prompt.split("## Precedents", 1)[1].split("\n", 1)[1]
+    return [json.loads(ln) for ln in body.splitlines() if ln.startswith("{")]
+
+
+class Precedents(PlanCase):
+    """User ruling 2026-12-10: a decision on a planner card binds later plans in the same dir; each use is a notice
+    card; a revoked ruling is never offered again."""
+
+    CARD = {"op": "card", "id": 2, "question": "Which DB?", "options": "1 sqlite 2 pg", "recommendation": "1",
+            "if_undecided": "sqlite"}
+
+    def rulings(self) -> list[dict]:
+        return [r for r in ledger.rows() if r["type"] == "ruling"]
+
+    def ruled_plan(self) -> str:
+        """Plan x with the user's decision on a planner card, recorded by the next wake: the ruling's id."""
+        self.goal()
+        self.add("Question")
+        self.assertEqual(self.wake(ops(self.CARD))[0], 3)
+        seq = next(m["seq"] for m in self.messages() if m["kind"] == "request")
+        boardlib.post(self.conn(), self.tid(), "user:tester", "1 — sqlite", "decision", reply_to=seq)
+        own, _ = self.plan.post_card(self.conn(), self.tid(), "x", "decision", ("plan:x made no progress", "-", "-",
+                                                                                 "-"))
+        boardlib.post(self.conn(), self.tid(), "user:tester", "2", "decision", reply_to=own)   # bridge-plan's own
+        self.wake(ops())
+        self.wake(ops())
+        [r] = self.rulings()                     # once, however many wakes see it; never the own card's reply
+        self.assertEqual((r["question"], r["options"], r["answer"], r["repo"]),
+                         ("Which DB?", "1 sqlite 2 pg", "1 — sqlite", str(self.repo.resolve())))
+        self.assertEqual(precedent_lines(self.prompts()[-1]), [], "a plan is never offered its own rulings")
+        return r["id"]
+
+    def test_a_decision_binds_later_plans_in_the_same_dir_until_revoked(self):
+        rid = self.ruled_plan()
+        self.goal("y")
+        self.wake(ops(), name="y")
+        [p] = precedent_lines(self.prompts()[-1])
+        self.assertEqual((p["id"], p["question"], p["answer"]), (rid, "Which DB?", "1 — sqlite"))
+        pol = self.state / "policy.json"         # policy.policy_file() under a patched RUNS: a tight cap sheds it
+        pol.write_text(json.dumps({"defaults": {"max_prompt_bytes": len(self.prompts()[-1].encode()) - 60}}))
+        rc, _o, err = self.wake(ops(), name="y")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(precedent_lines(self.prompts()[-1]), [])
+        pol.unlink()
+        other = {"dir": str(Path(self.tmp.name) / "elsewhere")}
+        self.assertEqual(self.plan.precedents(ledger.rows(), "z", 1, other), [], "another dir gets nothing")
+        rc, out, _err = self.cli("ruling", "list", "-d", str(self.repo))
+        self.assertEqual(rc, 0)
+        self.assertIn(f"{rid} ", out)
+        self.assertEqual(self.cli("ruling", "revoke", "nope")[0], 2)
+        self.assertEqual(self.cli("ruling", "revoke", rid, "--why", "we moved to pg")[0], 0)
+        self.wake(ops(), name="y")
+        self.assertEqual(precedent_lines(self.prompts()[-1]), [])
+        self.assertIn("REVOKED", self.cli("ruling", "list")[1])
+        self.assertEqual(self.cli("ruling", "revoke", rid, AGENT_BRIDGE_HOP="1")[0], 3)
+
+    def test_a_cited_precedent_is_shown_per_use_and_an_unoffered_one_refuses_the_batch(self):
+        rid = self.ruled_plan()
+        self.goal("y")
+        a, b = self.add("Pick the store", name="y"), self.add("Pick the cache", name="y")
+        rc, _o, err = self.wake(ops({"op": "drop", "id": a, "precedent": "deadbeef"}), name="y")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("precedent 'deadbeef' was not offered", err)
+        rc, _o, err = self.wake(ops({"op": "drop", "id": a, "why": "sqlite, as ruled", "precedent": rid},
+                                    {"op": "drop", "id": b, "precedent": rid}), name="y")
+        self.assertEqual(rc, 0, err)                                    # a notice never makes the wake wait
+        notices = [m for m in self.messages("y") if m["kind"] == "request" and "cited your ruling" in m["body"]]
+        self.assertEqual(len(notices), 1, "one card per precedent per wake")
+        self.assertIn(f"on #{a} drop, #{b} drop", notices[0]["body"])          # ... naming each use
+        self.assertIn(f"bridge-plan ruling revoke {rid}", notices[0]["body"])
+        [w] = [w for w in self.wakes("y") if json.loads(w["ops"] or "[]")][-1:]
+        self.assertEqual({op["op"] for op in json.loads(w["ops"])}, {"drop"})       # kept as `notice`, no card op
+        self.assertEqual({op["notice"] for op in json.loads(w["ops"])}, {notices[0]["seq"]})
+        boardlib.post(self.conn(), self.tid("y"), "user:tester", "1", "decision", reply_to=notices[0]["seq"])
+        self.wake(ops(), name="y")
+        self.assertEqual(len(self.rulings()), 1, "a reply to a notice is no ruling")
+
+    def test_the_offer_is_newest_first_within_its_count_and_byte_budget(self):
+        repo = str(self.repo.resolve())
+        rows = [{"type": "ruling", "id": f"r{i:02d}", "source": f"plan:old@1#{i}", "repo": repo, "ts": 1000 + i,
+                 "question": "ถาม" * 90, "options": "", "answer": "ตอบ" * 90} for i in range(30)]
+        got = self.plan.precedents(rows, "x", 5, {"dir": repo})
+        size = sum(len(json.dumps(p, sort_keys=True, ensure_ascii=False).encode()) + 1 for p in got)
+        self.assertLessEqual(size, self.plan.PRECEDENT_BYTES)
+        self.assertEqual([p["id"] for p in got], [f"r{i:02d}" for i in range(29, 29 - len(got), -1)])
+        small = [dict(r, question="q", answer="a") for r in rows]
+        self.assertEqual(len(self.plan.precedents(small, "x", 5, {"dir": repo})), self.plan.PRECEDENTS_MAX)
+
+
 if __name__ == "__main__":
     unittest.main()

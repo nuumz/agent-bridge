@@ -908,7 +908,7 @@ half landed of ≥5 decided ones is a suggestion. The `cited`
 column counts `peer review: panel <name>` rows (the name with or without backticks) in `BRIDGE_DOC_ROOTS`, or, when
 that is unset, in the directories the window's runs ran in and the repository `learn` is called from; `learn` names
 the roots it read, and with none to read it prints `-` and `not scanned` and makes no "none cited" suggestion. `learn --backfill` rebuilds run/panel rows from disk; it carries over every row it cannot rebuild: work, fix,
-verdict, blocked, shape_miss, closed and taken rows, `bridge-live` turns, and every row of a run or panel whose log or dir gc
+verdict, blocked, shape_miss, closed, taken, ruling and ruling_revoked rows, `bridge-live` turns, and every row of a run or panel whose log or dir gc
 already deleted or pruned to its card (until 2026-11-16 it dropped those, most of a month's rows) — a panel name
 run twice keeps both attempts. A rebuilt row keeps from the live one its exit status and every field the
 files left empty (citations, `dir`, a Codex/A2A `ask` or duration, a session …); a recovered run is one row, read from its `.recover` log; a
@@ -986,8 +986,13 @@ stateless planner call — `claude --text` through `runner.text_call`, in an emp
 `board/plan-<name>.lock` (held → exit 1) — whose prompt code builds from the rows (open items in full, done/dropped
 one line each, the oldest collapsed to a count past 12k chars), a deterministic diff since the last wake (added,
 removed, changed status or evidence, untrusted worker excerpts ≤1500 chars, user posts, the plan dir's
-`git status`/`git diff` fingerprint, work outcomes, and `notes` such as `add matched #2`), the open cards, the rulings
-and the settle flag — never an earlier planner reply. **Status** is derived, first match wins: dropped · done
+`git status`/`git diff` fingerprint, work outcomes, and `notes` such as `add matched #2`), the open cards, the rulings,
+the precedents and the settle flag — never an earlier planner reply. **Precedents** (user ruling 2026-12-10): your
+`decision` on a card the planner posted is a `ruling` ledger row, offered to later plans in the same resolved dir (≤10,
+≤3000 bytes, newest first, never a plan's own); an `add`/`drop`/`next`/`accept` op that acts on one carries
+`"precedent": "<id>"` instead of a card (an id not offered refuses the batch), and every use is shown — one notice card
+per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling. `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused under
+the hop marker); a revoked ruling is never offered again. bridge-fix rulings are not recorded (peer-written text). **Status** is derived, first match wins: dropped · done
 (accepted, or a work row `ok`) · running (a live pid with the run's delimited tag) · denied · failed/lost (a spawn with
 no newer outcome) · open (no outcome) · asked (rc 5) · failed (rc ∉ {0,5}, work not ok) · answered (rc 0, ≥1 citation,
 all resolve, no panel conflict) · unverified; the outcome is the newest ledger row whose `conv` (ask) or `name`

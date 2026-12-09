@@ -266,7 +266,7 @@ def backfill() -> tuple[int, int]:
                     "rc": 0 if rep.is_file() else 4,
                     "fix": (d / "patch.md").is_file(), "backfilled": True})
         _with_live(out[-1], known.get(("panel", d.name)))
-    # rows of other types (work, fix, verdict, blocked, shape_miss, closed, taken) and
+    # rows of other types (work, fix, verdict, blocked, shape_miss, closed, taken, ruling, ruling_revoked) and
     # bridge-live turns have no source on disk to rebuild from (a verdict is a human count), and neither has a run or
     # panel whose log or dir `bridge-panel gc`
     # already deleted (most of a month's rows) — carry them all over: a rebuild replaces every row of what it rebuilds,

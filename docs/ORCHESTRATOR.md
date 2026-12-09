@@ -355,6 +355,25 @@ needs it): the cap is not the goal, and a bump would end every ruling on item 1,
 included.
 The item a card concerns is read from `wakes.ops` by the card's seq; a card on no `card` op concerns item 1 (§3 Keys).
 
+**Precedents** (user ruling 2026-12-10: binding, each use shown, revocable). A `user:*` reply of kind `decision` to a
+card the planner itself posted (a `card` op in `wakes.ops` with a seq) becomes a `ruling` ledger row — once per reply,
+written before the planner call — with the plan's resolved `dir`, the card's question, options and recommendation and
+the reply, all cut to 300 chars. Replies to bridge-plan's own cards (cap, partial, no progress, judge denial, the
+`[[ASK]]` fact card, precedent notices) and `answer` replies never are; bridge-fix rulings are not recorded (their
+question and `--go` text are peer-written). Every wake prompt gets a `## Precedents` section after the rulings: the
+newest rulings of other plans in the same resolved dir that no `ruling_revoked` row names, at most 10 and 3000 bytes
+(the oldest are shed first); when a policy's `max_prompt_bytes` denies the prompt, the wake sheds the oldest offered
+precedent and builds it again until it passes or none is left, so an offer never denies a wake. An `add`,
+`drop`, `next` or `accept` op may carry `"precedent": "<id>"`: the planner acts on the ruling instead of posting a card.
+A precedent id not offered in that wake refuses the batch (exit 4). Every use is shown: in the apply transaction, each
+precedent a wake used gets one notice card `plan:<name> wake <n> cited your ruling <id> on #<item> <op>, …` naming
+every op that used it, whose options name `bridge-plan ruling revoke <id>`; its seq is kept in `wakes.ops` under each
+such op's `notice`, never as a `card` op, so it neither makes the wake exit 3 nor turns a
+reply to it into a ruling. `bridge-plan ruling list [-d DIR]` shows them; `ruling revoke <id>` (refused under the hop
+marker) appends a `ruling_revoked` row, after which no plan is offered it; what was done on it stays. A `user:*`
+author is not proof that the human typed it — the primary session posts as `user:$USER` too; each use being shown and
+revocable is the guard. The judge still gates every `next`.
+
 **Diff (deterministic; all lists sorted; `json.dumps(sort_keys=True)`):**
 ```json
 {"added": [4], "removed": [], "changed": [{"id": 3, "status": ["open", "answered"], "evidence": true}],
@@ -418,6 +437,7 @@ id the two share.
   {"op": "card",   "id": 3, "question": "...", "options": "1 ... 2 ...", "recommendation": "...", "if_undecided": "..."}
 ]}
 ```
+- `add`, `drop`, `next` and `accept` take an optional `"precedent": "<id>"`: the precedent (above) the op acts on.
 - `ref` is local to the batch. A `next` may name an item added in the same batch by its `ref`. When that `add` matched
   an existing row, the ref resolves to that row.
 - `mode` applies to ask items only. An ask `next` runs `ask-agent <peer> -m <mode> -d <meta.dir> --conv <tag>
