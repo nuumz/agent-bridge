@@ -242,7 +242,7 @@ A client sees only its own topic, never chooses the directory, and gets `write` 
 | Command | Purpose |
 |---|---|
 | `ask-agent`, `ask-claude`, `ask-cursor`, `ask-copilot`, `ask-codex`, `ask-agy` | run one task on a peer; `--conv` threads, `-w` worktree, `--dry-run` |
-| `bridge-plan` | pick a playbook for a request, prepare its session card, learn from the outcome ledger; `target`: which live session a handoff goes to, by topic; `goal`/`item`/`accept`/`wake`: a goal worked in wakes — a stateless planner over a checklist in `board.db` that prints the next runs, or with `wake --run [--loop] [--detach]` starts them, waits and wakes again until done or stuck ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)) |
+| `bridge-plan` | pick a playbook for a request, prepare its session card, learn from the outcome ledger; `target`: which live session a handoff goes to, by topic; `goal`/`item`/`accept`/`wake`: a goal worked in wakes — a stateless planner over a checklist in `board.db` that prints the next runs, or with `wake --run [--loop] [--detach]` starts them, waits and wakes again until done or stuck; `item add --criterion [--verify CMD]`: an acceptance criterion the goal waits on ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)) |
 | `bridge-panel` | role-based multi-peer review with a leader and cross-examination |
 | `bridge-work` | implement → verify → review → fix loop in an isolated worktree; the reviewer's `BRIDGE_VERDICT=APPROVE\|REVISE` line decides the loop; `--settle` keeps a read-only round that records what is done and what remains |
 | `bridge-fix` | analyze → human decision → fix, as one resumable flow |

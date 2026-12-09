@@ -373,6 +373,8 @@ class Settle(unittest.TestCase):
         empty = self.run_work(1, False, [0], approve, files=())
         self.assertIn("NOT DONE — nothing changed", empty["report"])
         self.assertFalse(empty["work"][0]["ok"])
+        self.assertIs(empty["work"][0]["unchanged"], True)          # bridge-plan reads it: the user accepts or drops
+        self.assertIs(edited["work"][0]["unchanged"], False)
         # green verify + must-fix in round 1, then the implementer fails in round 2: the must-fix is still open
         failed = self.run_work(2, False, [0], [_review("distinct finding 0")], write=[(0, "attempt 1"), (1, "quota")])
         self.assertNotIn("READY FOR REVIEW", failed["report"])

@@ -1862,6 +1862,145 @@ class Loop(RunCase):
                 )  # the next subtest's planner runs
 
 
+class Criteria(RunCase):
+    """Acceptance criteria (user ruling 2026-12-08): rows the user sets under the goal; the goal is ready to accept
+    only when each one passes its check — a verify command, or the user's own accept."""
+
+    def criterion(self, title: str, *extra: str) -> int:
+        return self.add(title, "ask", "--criterion", *extra)
+
+    def cards(self) -> list[list[str]]:
+        return [boardlib.card_questions(c["body"]) for c in self.messages()
+                if c["kind"] == "request" and c["author"] == "bridge-plan"]
+
+    def test_a_criterion_is_a_user_row_the_planner_cannot_drop_run_or_hang_unverified_work_under(self):
+        self.goal()
+        c = self.criterion("the retry stops after 5 tries", "--verify", "true")
+        row = self.rows()[c]
+        self.assertEqual((row["kind"], row["parent"], row["verify"]), ("goal", 1, "true"))
+        rc, _o, err = self.cli("item", "x", "add", "no flag", "--criterion", "--parent", str(c))
+        self.assertEqual(rc, 2, "a criterion sits right under the goal")
+        bare = self.criterion("the README says how")                        # the user checks it
+        for bad in ({"op": "drop", "id": c}, {"op": "next", "id": c, "peer": "claude", "brief": "b"},
+                    {"op": "add", "parent": bare, "title": "Patch it", "kind": "work"}):
+            with self.subTest(op=bad["op"]):
+                self.assertEqual(self.wake(ops(bad))[0], 4)
+        rc, _o, err = self.cli("item", "x", "add", "Patch it", "-k", "work", "--parent", str(bare))
+        self.assertEqual(rc, 2, "code under a criterion needs a verify command, never a judgement alone")
+        self.assertIn("--verify", err)
+        w = self.add("Patch it", "work", "--parent", str(c))                # under the verified one: fine
+        self.assertEqual(self.cli("item", "x", "set", str(c), "--verify", "")[0], 2, "work hangs under it")
+        a = self.add("Read it", "ask", "--parent", str(bare))
+        self.assertEqual(self.cli("item", "x", "set", str(a), "-k", "work")[0], 2)
+        self.assertEqual(self.cli("item", "x", "set", str(w), "-k", "ask")[0], 0)
+
+    def test_the_loop_ends_partial_with_a_card_until_every_criterion_passes(self):
+        self.goal()
+        c = self.criterion("the tests pass", "--verify", "exit 1")
+        two = self.add("Two", "ask", "--parent", str(c))
+        self.run_row(two, citations_ok=2, citations_total=2)
+        rc, _o, err = self.wake(ops({"op": "accept", "id": two}), "--run", "--loop")
+        self.assertEqual(rc, 3, err)
+        self.assertIn("partial", err)
+        [[question]] = self.cards()
+        self.assertIn(f"#{c}", question)
+        self.assertEqual(self.cli("accept", "x", "1")[0], 3, "the goal waits on its criteria")
+        self.assertEqual(self.cli("item", "x", "set", str(c), "--verify", "true")[0], 0)
+        rc, _o, err = self.wake(ops(), "--run", "--loop")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("ready to accept", err)
+        self.assertEqual(self.cli("accept", "x", "1")[0], 0)
+
+    def test_a_failing_check_keeps_one_card_whatever_its_output(self):
+        self.goal()
+        c = self.criterion("the tests pass", "--verify", "echo run $$; exit 1")     # the output differs every run
+        two = self.add("Two", "ask", "--parent", str(c))
+        self.run_row(two, citations_ok=2, citations_total=2)
+        self.assertEqual(self.wake(ops({"op": "accept", "id": two}), "--run", "--loop")[0], 3)
+        self.assertEqual(self.wake(ops(), "--run", "--loop")[0], 3)
+        self.assertEqual(len(self.cards()), 1, self.cards())
+        self.assertEqual(self.cli("item", "x", "set", str(c), "--verify", "exit 2")[0], 0)   # another failure
+        self.assertEqual(self.wake(ops(), "--run", "--loop")[0], 3)
+        self.assertEqual(len(self.cards()), 2)
+        [(_seq, question)] = self.plan.plan_cards(self.conn(), self.tid())   # the earlier one is closed
+        self.assertIn("exits 2", question)
+        shutil.rmtree(self.repo)                                              # the plan dir is gone
+        rc, _o, err = self.cli("accept", "x", "1")
+        self.assertEqual(rc, 3)
+        self.assertIn("exits 127", err)
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_a_check_waits_until_the_work_under_it_has_landed(self):
+        (self.repo / "a.py").write_text("old\n")
+        self.git("add", "a.py")
+        self.git("commit", "-qm", "base")
+        base = self.git("rev-parse", "HEAD")
+        blob = subprocess.run(["git", "hash-object", "--stdin"], input="new\n", capture_output=True, text=True,
+                              check=True).stdout.strip()
+        self.goal()
+        c = self.criterion("the tests pass", "--verify", "true")      # passes on the base already
+        w = self.add("Patch it", "work", "--parent", str(c), "--files", "a.py", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": True, "verify_rc": 0, "rounds": 1,
+                       "repo": str(self.repo), "base": base, "blobs": {"a.py": blob},
+                       "worktree": str(self.state / "work" / f"plan-x-{w}")})        # still there: pending
+        (self.state / "work" / f"plan-x-{w}").mkdir(parents=True)
+        self.assertEqual(self.status(w), "done")
+        self.assertEqual(self.wake(ops({"op": "drop", "id": w}))[0], 4, "a finished change is the user's to drop")
+        rc, _o, err = self.wake(ops(), "--run", "--loop")
+        self.assertEqual(rc, 3, "never ready on a check that ran without the change")
+        self.assertIn(f"merge bridge/plan-x-{w}", err)
+        self.assertEqual(self.cli("accept", "x", "1")[0], 3)
+        self.assertEqual(self.cli("item", "x", "set", str(w), "-k", "ask")[0], 0)
+        self.assertEqual(self.cli("accept", "x", "1")[0], 3, "its change is still only on its branch")
+        (self.repo / "a.py").write_text("new\n")                       # the user merges it
+        self.git("commit", "-qam", "take the change")
+        rc, _o, err = self.wake(ops(), "--run", "--loop")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.plan.plan_cards(self.conn(), self.tid()), [], "the earlier partial card is closed")
+        self.assertEqual(self.cli("accept", "x", "1")[0], 0)
+
+    def test_a_row_of_an_earlier_plan_of_the_same_name_does_not_hold_the_goal(self):
+        ledger.record({"type": "work", "name": "plan-x-3", "ok": True, "verify_rc": 0, "rounds": 1, "ts": 1})
+        self.goal()
+        c = self.criterion("the tests pass", "--verify", "true")
+        self.add("Patch it", "work", "--parent", str(c), "--files", "a.py", "--verify", "true")
+        self.assertEqual(self.cli("accept", "x", "1")[0], 0)
+
+    def test_a_user_criterion_passes_only_by_the_users_accept(self):
+        self.goal()
+        c = self.criterion("the README says how")
+        self.assertEqual(self.cli("accept", "x", "1")[0], 3)
+        self.assertEqual(self.cli("accept", "x", str(c))[0], 0)
+        self.assertEqual(self.cli("accept", "x", "1")[0], 0)
+
+    def test_work_that_changed_nothing_waits_for_the_user_and_is_not_run_again(self):
+        self.goal()
+        w = self.add("Patch it", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": False, "unchanged": True, "verify_rc": 0,
+                       "rounds": 1})
+        (self.state / "work" / f"plan-x-{w}").mkdir(parents=True)
+        self.assertEqual(self.status(w), "unverified")
+        self.assertEqual(self.wake(ops({"op": "next", "id": w, "peer": "claude", "brief": "again"}))[0], 4)
+        self.assertEqual(self.wake(ops({"op": "drop", "id": w}))[0], 4, "the user's call, not the planner's")
+        rc, _o, err = self.wake(ops(), "--run", "--loop")
+        self.assertEqual(rc, 3, err)
+        self.assertTrue(any(f"#{w}" in q for qs in self.cards() for q in qs), self.cards())
+
+    def test_every_loop_stop_that_waits_on_the_user_leaves_a_card(self):
+        self.goal()
+        self.add("Two")
+        rc, _o, err = self.wake(ops(), "--run", "--loop")                    # no progress
+        self.assertEqual(rc, 3, err)
+        self.assertTrue(any("no progress" in q for qs in self.cards() for q in qs), self.cards())
+        self.judge_env = {"FAKEBIN_RESULT": json.dumps({"answers": {"W2": "yes", "W3": "no", "W4": "no"}})}
+        rc, _o, err = self.wake(ops({"op": "next", "id": 2, "peer": "copilot", "brief": "b"}), "--run", "--loop")
+        self.assertEqual(rc, 8, err)
+        self.assertTrue(any("judge" in q and "#2" in q for qs in self.cards() for q in qs), self.cards())
+
+
 class LoopCardsAndDetach(RunCase):
     # §8 test 61
     def test_loop_implies_cards(self):

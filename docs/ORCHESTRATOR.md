@@ -402,6 +402,7 @@ id the two share.
 | `run_wake` set, the pid NULL or dead, no rc in `wakes.ops`, no newer outcome row | lost |
 | no outcome row | open |
 | rc 5 or `asked_back` | asked |
+| work `unchanged` (the implementer changed no file) with verify rc 0 | unverified (waits for the user's accept or drop; `next` refuses it) |
 | rc ∉ {0, 5}, or work `ok=false` | failed |
 | ask/panel rc 0, `citations_total > 0`, every citation resolves, panel conflicts = 0 | answered |
 | ask/panel rc 0 otherwise (0/0 citations included) | unverified |
@@ -441,6 +442,18 @@ id the two share.
 - There is no `done` or `status` op.
 - As built (S3), also refused: a `drop` of the goal (only the user closes it), a `next` on the goal, and two `next`
   ops on one item, where two adds whose titles key alike are one item.
+- Acceptance criteria (user rulings 2026-12-08): rows of kind `goal` under the goal, added only by the user's
+  `bridge-plan item <name> add "<criterion>" --criterion [--verify CMD]` — the planner may propose one in a card, and
+  it binds only once the user adds it. A `drop` or `next` of a criterion is refused, as is a `work` item (an `add` op,
+  `item add` or `item set -k work`) under a criterion with no `verify`: code is never passed on a judgement alone. A
+  criterion passes when its `verify` exits 0 in the plan dir (600 s cap, its process group ended as bridge-work's
+  verify), or, with none, on the user's `accept`; an accepted criterion passes and a dropped one is waived. A
+  criterion with finished work under it waits while that work's change is still only on its branch
+  (`ledger.work_taken` pending, or None when git cannot tell): a check run then would test the code without the
+  change. The user's `accept` of the work item says it is in; landed, partly and dropped let the check judge the tree.
+  `bridge-plan accept <name> 1` refuses (exit 3) while an open criterion does not pass. A planner `next` or `drop` of
+  a work item whose worker changed nothing, and a planner `drop` of a finished change, are refused. A new `partial`
+  card closes the plan's earlier ones, and a stop with every criterion passing closes them all.
 - The batch is validated in its own order, as it is applied: each op is checked against the state the ops before it
   leave. So a `next` by `ref` must come after the `add` that defines the ref; an item dropped earlier in the batch is
   neither run nor a parent; and an item a `next` already runs is not dropped (in either order).
@@ -528,10 +541,13 @@ sets the size of one `[[EXTEND]]` (bin/bridge-live:617). After `--extend 10` on 
 - A worker that exits before `execute()` (rc 2/3/4, no ledger row) is `failed` with that rc, read from `wakes.ops`.
 - `wake --run` exits 0 when the batch applied and its runs finished, whatever the workers' rc: their outcome is in the
   next diff. It exits 8 when the judge denied any `next` of the batch. The other runs of the batch still run.
-- `--loop` repeats wakes. It stops with the wake's exit on any exit ≠ 0, with 0 when every item other than the goal
-  (id 1) is done or dropped, and with 3 when two consecutive wakes produce an empty diff (no progress; a notes-only
-  diff is empty, §5.2). The goal is never run and only the user closes it (`bridge-plan accept <name> 1`), so the
-  stop-0 test leaves it out. `--loop --detach` forks through
+- `--loop` repeats wakes. It stops with the wake's exit on any exit ≠ 0. Once every item other than the goal (id 1)
+  and its criteria is done, dropped, or a work item that changed nothing, it runs the criteria's checks: 0 when every
+  one passes and no item waits on the user (ready to accept), else 3 with a `partial` card naming each unmet criterion
+  and waiting item. It stops with 3 and a card when two consecutive wakes produce an empty diff (no progress; a
+  notes-only diff is empty, §5.2), and a judge denial under `--cards` (which `--loop` implies) posts a card per
+  denied item. The goal is never run and only the user closes it (`bridge-plan accept <name> 1`), so the stop test
+  leaves it out. `--loop --detach` forks through
   `core.detach` (bin/bridgelib/core.py:231), writes `state/plan/<name>/run.log` and an rc sentinel through
   `guarded_rc`, and is waited on with `bridge-wait plan <name>`.
 
