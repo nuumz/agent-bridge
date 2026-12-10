@@ -255,6 +255,17 @@ class LibraryContextTests(LibraryCase):
         self.assertEqual((prompts, self.jotjam_calls()), ([], []))
         self.assertIn("remote", err)
 
+    def test_a_refused_library_leaves_a_policy_row_like_any_other_denial(self):
+        self.allow({"defaults": {"allow_library": ["general"]}})
+        for peer, why in (("claude", "allow_library"), ("a2a", "remote")):
+            with self.subTest(peer=peer):
+                ledger.LEDGER.unlink(missing_ok=True)
+                rc, _prompts, _err = self.run_peer("personal:projects/x", peer=peer)
+                self.assertEqual(rc, core.POLICY_DENIED_RC)
+                [row] = [r for r in ledger.rows() if r.get("type") == "policy"]
+                self.assertEqual((row["rc"], row["allowed"], row["library"]), (rc, False, "personal:projects/x"))
+                self.assertIn(why, row["reason"])
+
     def test_an_allowed_shelf_puts_the_notes_before_the_prompt_as_quoted_data(self):
         self.allow({"defaults": {"allow_library": ["personal"]}})
         rc, [sent], err = self.run_peer("personal:projects/x")

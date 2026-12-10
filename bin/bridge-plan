@@ -1889,14 +1889,19 @@ def ruling_export(o, known: dict, revoked: dict, rows: list[dict]) -> int:
 
     def add(note: str, text: str, rid: str, row: dict) -> bool:
         nonlocal failed
+        verb = "not written"
         try:
             p = subprocess.run(["jotjam", "add", note, "--source", f"bridge-plan ruling export, ruling {rid}"],
                                input=text, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except OSError as e:
             p = types.SimpleNamespace(returncode=127, stderr=str(e))
+        except subprocess.TimeoutExpired as e:   # jotjam commits, then pushes: a slow push leaves the note written
+            verb = "timed out"
+            p = types.SimpleNamespace(returncode=124, stderr=f"{e} — it may have been written: check the note before "
+                                                            "the next export, which writes it again")
         if p.returncode != 0:
             failed += 1
-            print(f"bridge-plan: ruling {rid} not written ({note}): {p.stderr.strip()}", file=sys.stderr)
+            print(f"bridge-plan: ruling {rid} {verb} ({note}): {p.stderr.strip()}", file=sys.stderr)
             return False
         try:
             ledger.record(row)

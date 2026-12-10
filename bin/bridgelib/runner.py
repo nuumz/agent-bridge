@@ -772,21 +772,21 @@ def failure_reason(status: int, failed: Parsed | None, log: Path, timeout: int) 
     return stderr or (first[0][:240] if first else f"exit {status}, no stderr")
 
 
-def _library_block(agent: Adapter, o: argparse.Namespace, prompt: str) -> str | None:
+def _library_block(agent: Adapter, o: argparse.Namespace, prompt: str, named: dict) -> str | None:
     """`--library SHELF[:PATH]`: jotjam's notes for the prompt, wrapped as quoted data; None when they may not go to
-    this peer (the run stops with POLICY_DENIED_RC before jotjam is read). A task `bridge-board dispatch` runs
-    (TASK_VAR), nothing found, or no jotjam sends no block: the peer runs as it would without the flag."""
+    this peer (the run stops with POLICY_DENIED_RC before jotjam is read, and `named["policy"]` carries the refusal
+    to the ledger like any other policy denial). A task `bridge-board dispatch` runs (TASK_VAR), nothing found, or no
+    jotjam sends no block: the peer runs as it would without the flag."""
     scope = getattr(o, "library", "") or ""
     if not scope:
         return ""
     if os.environ.get(TASK_VAR):
         print("[bridge] library: not read for a dispatched task — its brief carries what it needs", file=sys.stderr)
         return ""
-    if agent.remote:
-        print(f"[bridge] error: policy denied: --library never goes to a remote peer ({agent.name})", file=sys.stderr)
-        return None
-    ok, why = policy.library_allowed(scope.split(":", 1)[0], str(getattr(o, "dir", "") or ""))
+    ok, why = ((False, f"--library never goes to a remote peer ({agent.name})") if agent.remote
+               else policy.library_allowed(scope.split(":", 1)[0], str(getattr(o, "dir", "") or "")))
     if not ok:
+        named["policy"] = {"enforced": True, "allowed": False, "reason": why, "library": scope}
         print(f"[bridge] error: policy denied: {why}", file=sys.stderr)
         return None
     try:
@@ -815,7 +815,7 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
             named["error"] = blocked
             print(f"[bridge] error: {blocked}", file=sys.stderr)
             return 7, None, None
-    library_block = _library_block(agent, o, prompt)
+    library_block = _library_block(agent, o, prompt, named)
     if library_block is None:
         named["error"] = "policy denied: --library"
         return POLICY_DENIED_RC, None, None
