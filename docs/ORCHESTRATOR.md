@@ -369,8 +369,10 @@ A precedent id not offered in that wake refuses the batch (exit 4). Every use is
 precedent a wake used gets one notice card `plan:<name> wake <n> cited your ruling <id> on #<item> <op>, …` naming
 every op that used it, whose options name `bridge-plan ruling revoke <id>`; its seq is kept in `wakes.ops` under each
 such op's `notice`, never as a `card` op, so it neither makes the wake exit 3 nor turns a
-reply to it into a ruling. `bridge-plan ruling list [-d DIR]` shows them; `ruling revoke <id>` (refused under the hop
-marker) appends a `ruling_revoked` row, after which no plan is offered it; what was done on it stays. A `user:*`
+reply to it into a ruling. `bridge-plan ruling list [-d DIR]` shows them; `ruling revoke <id>` (refused inside a bridged
+run: the hop marker or a registered ancestor) appends a `ruling_revoked` row, after which no plan is offered it; what was done on it stays.
+`ruling export <shelf[:folder]>` copies rulings and later revokes into the jotjam library once each, so agents outside
+a plan find them (SHARED-RULES.md). A `user:*`
 author is not proof that the human typed it — the primary session posts as `user:$USER` too; each use being shown and
 revocable is the guard. The judge still gates every `next`.
 

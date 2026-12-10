@@ -50,7 +50,7 @@ import boardlib  # noqa: E402
 from bridgelib import judge  # noqa: E402
 from bridgelib.adapters import ADAPTERS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
-                            TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
+                            LIBRARY_VAR, TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
 from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, end_left_claimed,  # noqa: E402
                               execute, find_matching_convs,
                               list_convs, load_role, print_parsed, protocol, resolve_depth)
@@ -201,6 +201,9 @@ def main() -> int:
                     help="write full peer answer to FILE, record a sha256 transfer manifest, and print a 15-line digest")
     ap.add_argument("--memory", action="store_true",
                     help="opt-in scoped project memory (~/.agent-bridge/state/memory/<repo>.md): inject saved notes and record [[REMEMBER]] lines")
+    ap.add_argument("--library", default=os.environ.get(LIBRARY_VAR, ""), metavar="SHELF[:PATH]",
+                    help="prepend `jotjam context --in SHELF[:PATH]` notes for the prompt; only for a shelf policy.json "
+                         f"lists in allow_library for -d, never to a remote peer (default ${LIBRARY_VAR})")
     ap.add_argument("--show", action="store_true", help="with --conv: print the transcript and exit")
     ap.add_argument("-p", "--peers", default="claude,cursor", help="dialog: the two peers, e.g. claude,cursor")
     ap.add_argument("-r", "--rounds", type=int, default=3, help="dialog: max rounds (default 3)")

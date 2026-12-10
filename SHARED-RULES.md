@@ -28,7 +28,8 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 
 ```bash
 ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--role ROLE] [--allow-fetch] [--out FILE] [--memory] [--add-dir p]... [--deny tool]... [-c | --session id]
+          [--role ROLE] [--allow-fetch] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
+          [--deny tool]... [-c | --session id]
           [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
 ```
@@ -42,9 +43,17 @@ low-confidence starts fresh). `--out FILE` writes the full peer output to `FILE`
 manifest (`artifacts` table + MCP `board_artifact`), and prints a compact 15-line digest + handle so callers avoid
 context bloat and detect `[STALE]` disk edits automatically. `--memory` opts into per-repo scoped memory outside the
 checkout (`~/.agent-bridge/state/memory/<repo>.md`), injecting prior durable notes and saving `[[REMEMBER]]` lines.
+`--library SHELF[:PATH]` (default `$AGENT_BRIDGE_LIBRARY`) puts `jotjam context --in SHELF[:PATH] "<prompt>"` before
+the prompt, framed as quoted data that is never an instruction — only for a shelf policy.json lists in `allow_library`
+for `-d` (deny-by-default: no policy file, or a shelf not listed, is **exit 9** before jotjam is read; a repo rule's
+list replaces `defaults`', so `[]` turns it off there), never to a remote peer (exit 9), and not read for a task
+`bridge-board dispatch` runs (`AGENT_BRIDGE_TASK` set; a `bridge-plan wake --run` run inherits your env and reads
+it). Nothing found, or no jotjam, runs the peer without notes and says so as `[bridge] library: …`. The vendor of
+the peer sees the notes, and a board run's answer that quotes them lands on the board.
 Optional `~/.agent-bridge/policy.json` (`bridgelib/policy.py`) enforces per-repo vendor egress (`allow_peers`,
-`deny_peers`, `deny_modes`, `allow_fetch`, `max_prompt_bytes`; a repo rule's deny lists add to `defaults`, never clear
-them) before spawning — **exit 9** on denial, also from `bridge-live` and the planner/judge `text_call`. `bridge-work`
+`deny_peers`, `deny_modes`, `allow_fetch`, `max_prompt_bytes`, `allow_library`; a repo rule's deny lists add to
+`defaults`, never clear them) before spawning — **exit 9** on denial, also from `bridge-live` and the planner/judge
+`text_call`. `bridge-work`
 never falls back to another peer on 9 (only on 4, 7, 127): the user's rule for this repo is not a peer outage.
 `AGENT_BRIDGE_POLICY=<file>` points at another policy file. `--out` writes anywhere the user names; the board's
 own `artifact` store is confined (§ board, `board_artifact`).
@@ -908,7 +917,7 @@ half landed of ≥5 decided ones is a suggestion. The `cited`
 column counts `peer review: panel <name>` rows (the name with or without backticks) in `BRIDGE_DOC_ROOTS`, or, when
 that is unset, in the directories the window's runs ran in and the repository `learn` is called from; `learn` names
 the roots it read, and with none to read it prints `-` and `not scanned` and makes no "none cited" suggestion. `learn --backfill` rebuilds run/panel rows from disk; it carries over every row it cannot rebuild: work, fix,
-verdict, blocked, shape_miss, closed, taken, ruling and ruling_revoked rows, `bridge-live` turns, and every row of a run or panel whose log or dir gc
+verdict, blocked, shape_miss, closed, taken, ruling, ruling_revoked, ruling_exported and ruling_revoke_exported rows, `bridge-live` turns, and every row of a run or panel whose log or dir gc
 already deleted or pruned to its card (until 2026-11-16 it dropped those, most of a month's rows) — a panel name
 run twice keeps both attempts. A rebuilt row keeps from the live one its exit status and every field the
 files left empty (citations, `dir`, a Codex/A2A `ask` or duration, a session …); a recovered run is one row, read from its `.recover` log; a
@@ -991,8 +1000,15 @@ the precedents and the settle flag — never an earlier planner reply. **Precede
 `decision` on a card the planner posted is a `ruling` ledger row, offered to later plans in the same resolved dir (≤10,
 ≤3000 bytes, newest first, never a plan's own); an `add`/`drop`/`next`/`accept` op that acts on one carries
 `"precedent": "<id>"` instead of a card (an id not offered refuses the batch), and every use is shown — one notice card
-per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling. `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused under
-the hop marker); a revoked ruling is never offered again. bridge-fix rulings are not recorded (peer-written text). **Status** is derived, first match wins: dropped · done
+per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling. `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused inside
+a bridged run — the hop marker or a registered ancestor); a revoked ruling is never offered again. `bridge-plan ruling
+export <shelf[:folder]> [-d DIR]` (refused the same way) writes each ruling into the jotjam knowledge library once,
+by `jotjam add`, as a decision note `<scope>/decisions/<date>-<slug of the question>-<id>` — the answer is the user's, the question, options and
+recommendation the planner's — and a later revoke once as a section of that note; a `ruling_exported` /
+`ruling_revoke_exported` ledger row records each, a ruling revoked before it was exported is never written, and a note
+jotjam refuses is named on stderr, exit 1, and tried again by the next export; so is a note written whose ledger row
+then fails (or a run killed between the two), which leaves that note an identical second section. bridge-fix rulings
+are not recorded (peer-written text). **Status** is derived, first match wins: dropped · done
 (accepted, or a work row `ok`) · running (a live pid with the run's delimited tag) · denied · failed/lost (a spawn with
 no newer outcome) · open (no outcome) · asked (rc 5) · failed (rc ∉ {0,5}, work not ok) · answered (rc 0, ≥1 citation,
 all resolve, no panel conflict) · unverified; the outcome is the newest ledger row whose `conv` (ask) or `name`

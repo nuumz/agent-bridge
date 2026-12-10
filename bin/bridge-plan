@@ -41,6 +41,10 @@ A goal worked in wakes (docs/ORCHESTRATOR.md): a stateless planner over a checkl
     bridge-plan ruling list [-d DIR] | revoke <id> [--why T]         your decisions on planner cards, which later plans
                                                                      in the same dir act on (each use is a card);
                                                                      a revoked one is never offered again
+    bridge-plan ruling export <shelf[:folder]> [-d DIR]              write each ruling into the jotjam library as a
+                                                                     decision note under <scope>/decisions (and a later
+                                                                     revoke as a section of it), once; exit 1 when jotjam
+                                                                     refused one (retried on the next export)
   wake exit: 0 applied (with --run: and its runs finished, whatever their rc) · 1 lock held, rows moved under it, or
   the planner failed · 2 usage / no such plan · 3 waiting on a human (hop, [[ASK]], a card posted, cap reached, --loop
   with two wakes in a row and no change) · 4 ops block missing or refused · 7 planner out of quota · 8 the judge denied
@@ -1080,9 +1084,9 @@ PROTOCOL_HEAD = "\n\n(Bridge protocol:"        # how both runner.protocol() vari
 
 def bare_prompt(saved: str) -> str:
     """The task a run was given, which it took its roots from (runner.execute): the saved `.prompt.txt` adds the
-    adapter's preamble before it and the bridge protocol after it."""
+    adapter's preamble and any `--library` notes before it and the bridge protocol after it."""
     from bridgelib.adapters import Adapter
-    task = Adapter.PREAMBLE_RE.sub("", saved, count=1)
+    task = ledger.strip_library(Adapter.PREAMBLE_RE.sub("", saved, count=1))
     return task.rpartition(PROTOCOL_HEAD)[0] or task
 
 
@@ -1854,12 +1858,88 @@ def precedents(lrows: list[dict], name: str, born: int, meta: dict) -> list[dict
     return out
 
 
+def ruling_note(r: dict) -> str:
+    """A ruling as a decision note for `jotjam add` (the library's `templates/decision.md` sections). The question,
+    options and recommendation were written by a planner; only the answer is the user's."""
+    day, q = time.strftime("%Y-%m-%d", time.localtime(r.get("ts", 0))), " ".join((r.get("question") or "").split())
+    return (f"---\ntitle: {json.dumps(q[:120] or 'ruling ' + r['id'], ensure_ascii=False)}\n"
+            f"codes: [{json.dumps(r['id'])}]\ntags: [decision]\n"
+            f"sources: [{json.dumps('agent-bridge ledger ruling ' + r['id'] + ' (' + r.get('source', '') + ')')}]\n"
+            f"---\n\n## What was decided\n\n{r.get('answer', '')}\n\n"
+            f"## Applies when\n\nThe planner's question in {r.get('repo')}: {q}\n"
+            f"Options: {r.get('options') or '-'}\nRecommendation: {r.get('recommendation') or '-'}\n\n"
+            f"## Who and when\n\nThe user, {day}, on a card of {r.get('source')}.\n\n"
+            f"## Why\n\nNot recorded: a card reply carries the decision only.\n\n"
+            f"## What it replaces\n\nNothing recorded. In the bridge it binds later plans in {r.get('repo')} until "
+            f"`bridge-plan ruling revoke {r['id']}`.\n")
+
+
+def ruling_export(o, known: dict, revoked: dict, rows: list[dict]) -> int:
+    """Write each ruling not yet in the library as a decision note under <scope>/decisions, and each revoke of an
+    exported one as a section of its note: `jotjam add`, one call each (one refused note never holds back the rest),
+    a ledger row after each success so a run that stops half way resumes where it stopped. A note written whose ledger
+    row then fails (or a run killed between the two) is written again by the next export: jotjam appends, so the
+    note gains a second, identical section — said on stderr, never silent."""
+    done = {r["id"]: r for r in rows if r.get("type") == "ruling_exported"}
+    told = {r["id"] for r in rows if r.get("type") == "ruling_revoke_exported"}
+    want = str(Path(o.dir).expanduser().resolve()) if o.dir else None
+    scope = o.scope.rstrip("/")
+    base = scope + ("" if scope.endswith(":") else "/" if ":" in scope else ":")    # shelf → shelf:, folder → folder/
+    failed = 0
+
+    def add(note: str, text: str, rid: str, row: dict) -> bool:
+        nonlocal failed
+        try:
+            p = subprocess.run(["jotjam", "add", note, "--source", f"bridge-plan ruling export, ruling {rid}"],
+                               input=text, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            p = types.SimpleNamespace(returncode=127, stderr=str(e))
+        if p.returncode != 0:
+            failed += 1
+            print(f"bridge-plan: ruling {rid} not written ({note}): {p.stderr.strip()}", file=sys.stderr)
+            return False
+        try:
+            ledger.record(row)
+        except OSError as e:
+            failed += 1
+            print(f"bridge-plan: ruling {rid} written to {note} but not marked in the ledger ({e}): the next export "
+                  "writes it again", file=sys.stderr)
+            return False
+        return True
+
+    for r in sorted(known.values(), key=lambda r: r.get("ts", 0)):
+        rid = r["id"]
+        if want and r.get("repo") != want:
+            continue
+        if rid not in done:
+            if rid in revoked:               # taken back before it was ever written: nothing to keep
+                continue
+            words = re.findall(r"[a-z0-9]+", (r.get("question") or "").lower())[:6]
+            day = time.strftime("%Y-%m-%d", time.localtime(r.get("ts", 0)))
+            note = f"{base}decisions/{day}-{'-'.join(words) or 'ruling'}-{rid}"      # the id keeps two days' alike apart
+            if add(note, ruling_note(r), rid, {"type": "ruling_exported", "id": rid, "note": note}):
+                print(f"{rid}  {note}")
+        elif rid in revoked and rid not in told:
+            why = revoked[rid].get("why") or "no reason given"
+            day = time.strftime("%Y-%m-%d", time.localtime(revoked[rid].get("ts", 0)))
+            if add(done[rid]["note"], f"Revoked {day} with `bridge-plan ruling revoke {rid}`: {why}. Later plans "
+                                      "are no longer offered this ruling.\n", rid,
+                   {"type": "ruling_revoke_exported", "id": rid}):
+                print(f"{rid}  {done[rid]['note']} (revoked)")
+    return 1 if failed else 0
+
+
 def ruling_cmd(o) -> int:
     rows = ledger.rows()
     revoked = {r.get("id"): r for r in rows if r.get("type") == "ruling_revoked"}
     known = {r["id"]: r for r in rows if r.get("type") == "ruling" and r.get("id")}
+    if o.action in ("export", "revoke"):     # a bridged run never writes the library nor takes back the user's word
+        refuse_under_hop()                   # before the board is opened, then by ancestor: a peer can scrub its env
+        with contextlib.closing(boardlib.connect()) as conn:
+            refuse_under_hop(conn)
+    if o.action == "export":
+        return ruling_export(o, known, revoked, rows)
     if o.action == "revoke":
-        refuse_under_hop()                   # a bridged run never takes back the user's word
         if o.id not in known:
             print(f"bridge-plan: no ruling {o.id!r} in the ledger (`bridge-plan ruling list`)", file=sys.stderr)
             return 2
@@ -2610,6 +2690,9 @@ def main(argv: list[str] | None = None) -> int:
     rrv = ract.add_parser("revoke", help="never offer this ruling to a plan again")
     rrv.add_argument("id")
     rrv.add_argument("--why")
+    rex = ract.add_parser("export", help="write each ruling, and each later revoke, into the jotjam library once")
+    rex.add_argument("scope", help="shelf[:folder] the notes go under, in <scope>/decisions/")
+    rex.add_argument("-d", "--dir", help="only the rulings of this dir")
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] not in ("plan", "route", "kinds", "agree", "learn", "mark", "target", "goal", "item",
                                 "accept", "wake", "ruling", "-h", "--help"):
