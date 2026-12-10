@@ -322,7 +322,7 @@ and quoted messages stay verbatim.
 
 ## 10. Transports
 
-### 10.1 Board (v1, the only transport today)
+### 10.1 Board (v1)
 
 One SQLite file (`~/.agent-bridge/state/board/board.db`, WAL), served by `bridge-board serve` over MCP stdio — each
 CLI spawns its own server, no daemon — and by the `bridge-board` CLI. Tools: `board_status`, `board_post`,
