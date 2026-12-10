@@ -6,7 +6,7 @@ depth: deep
 grill: recommend
 triggers: "DECISION UNDER DEBATE|option [AB12]|which (option|design|shape)|brainstorm|design review|contract (review|for)|should .* (stay|be) (PROPOSED|the)|ควรเป็น"
 form: panel
-peers: claude,cursor,copilot
+peers: claude,copilot
 panel_roles: as-built-realist,design-critic,reliability-critic,simplicity-advocate
 optional_roles: spec-reader,contract-checker
 mode: ask

@@ -7,7 +7,7 @@ grill: skip
 level_when_adjudicating: confirm
 triggers: "\\bMR\\b|merge request|![0-9]{3,4}|review (this|the|my) (diff|change|worktree)|รีวิว|(?<![a-z])review|git diff|adjudicat|review findings|open review threads"
 form: direct
-peers: cursor
+peers: copilot,claude
 mode: ask
 panel_roles: design-critic,as-built-realist,reliability-critic
 inputs: repo root · branch or SHA · the diff or MR id · (adjudication) the finding list verbatim

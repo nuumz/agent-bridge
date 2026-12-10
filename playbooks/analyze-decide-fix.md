@@ -7,7 +7,7 @@ grill: recommend
 triggers: "analy[sz]e.*(decision|decide).*fix|root cause.*(then|and) fix|fix .* end.to.end|วิเคราะห์.*ตัดสิน.*แก้|analyze > decision > fix"
 form: fix-flow
 peers: claude
-alt_peers: cursor,copilot
+alt_peers: copilot
 panel_roles: as-built-realist,spec-reader,design-critic
 mode: ask
 command: bridge-fix run <name> -d <repo> -p claude[,cursor] "<symptom · expected vs actual · files · verify command>"

@@ -7,7 +7,7 @@ grill: skip
 triggers: "SUPPORTED|CONTRADICTED|NOT-FOUND|as[- ]built|spec (claim|vs)|ตรงกับโค้ด|matches the code|drift"
 form: direct
 peers: claude
-alt_peers: cursor
+alt_peers: copilot
 mode: ask
 inputs: claim list (one per line) · repo + branch/SHA to read (`git show <ref>:<path>`, never the working tree) · the spec section
 output: "claim-by-claim table: claim · verdict · spec file:line · code repo@ref:path:line · note"

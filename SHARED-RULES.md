@@ -270,8 +270,9 @@ running total, cumulative over a resumed session like Claude's `cost_session`, n
 groups Copilot operations by job kind and mode, including panel workers; backfilled modes and absent usage remain
 unknown. Reported premium usage is not dollars or a quality score and is not assumed to be a per-run billing delta.
 Backfill keeps the exit status a live row recorded for the same log (`rc_source: live`) instead of re-deriving it.
-A playbook may list `alt_peers` (e.g. `implement`: `cursor,copilot`); `bridge-plan plan` prints them when `-p` is not
-given — a suggestion only, `-p` stays the egress gate.
+A playbook may list `alt_peers` (e.g. `implement`: `copilot`); `bridge-plan plan` prints them when `-p` is not
+given — a suggestion only, `-p` stays the egress gate. No shipped playbook names `cursor` (retired by the user,
+2026-11-28; it still runs when `-p` names it).
 **Specialist routing & session continuity** (`bridge-plan route "<request>" [-d DIR] [-p PEERS] [--json]`): resolves the
 matching playbook, specialist agent, model (`-M`), role (`--role`), work skill (`--skill`), `--allow-fetch` need, live
 room peers (`boardlib.peers_list`), matching saved `Conv` threads in the same directory/role/kind, and warnings for

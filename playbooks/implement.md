@@ -6,7 +6,7 @@ grill: recommend
 triggers: "implement|write (the )?(code|patch|tests?)|write .*tests?|เขียน ?tests?|junit|touch only|-m write|แก้โค้ด|เขียน(เทส|โค้ด)"
 form: pipeline
 peers: claude
-alt_peers: cursor,copilot
+alt_peers: copilot
 mode: write
 command: bridge-work run <name> -d <repo> -p claude[,cursor] --files '<globs>' --verify '<cmd>' "<task>"
 agent: peer-work

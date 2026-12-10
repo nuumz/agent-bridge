@@ -6,7 +6,7 @@ depth: deep
 grill: recommend
 triggers: "root cause|incident|symptom|defect|[A-Z]+[0-9]+-[A-Z]+-[0-9]+|bug|why does|ทำไม.*ผิด"
 form: panel
-peers: claude,cursor
+peers: claude,copilot
 panel_roles: as-built-realist,spec-reader,design-critic
 optional_roles: root-cause,reliability-critic
 mode: ask
