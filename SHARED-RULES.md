@@ -1003,13 +1003,16 @@ the precedents and the settle flag — never an earlier planner reply. **Precede
 `decision` on a card the planner posted is a `ruling` ledger row, offered to later plans in the same resolved dir (≤10,
 ≤3000 bytes, newest first, never a plan's own); an `add`/`drop`/`next`/`accept` op that acts on one carries
 `"precedent": "<id>"` instead of a card (an id not offered refuses the batch), and every use is shown — one notice card
-per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling. `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused inside
+per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling, and is not
+listed among the open cards of a later wake's prompt (it waits on the user, never on the planner). `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused inside
 a bridged run — the hop marker or a registered ancestor); a revoked ruling is never offered again. `bridge-plan ruling
 export <shelf[:folder]> [-d DIR]` (refused the same way) writes each ruling into the jotjam knowledge library once,
 by `jotjam add`, as a decision note `<scope>/decisions/<date>-<slug of the question>-<id>` — the answer is the user's, the question, options and
 recommendation the planner's — and a later revoke once as a section of that note; a `ruling_exported` /
 `ruling_revoke_exported` ledger row records each, a ruling revoked before it was exported is never written, and a note
-jotjam refuses is named on stderr, exit 1, and tried again by the next export; so is a note written whose ledger row
+jotjam refuses is named on stderr with jotjam's own reason, exit 1, and tried again by the next export (a code no
+glossary defines passes once the shelf's `glossary.md` defines it — the export never strips it); so is a note
+written whose ledger row
 then fails (or a run killed between the two), which leaves that note an identical second section. bridge-fix rulings
 are not recorded (peer-written text). **Status** is derived, first match wins: dropped · done
 (accepted, or a work row `ok`) · running (a live pid with the run's delimited tag) · denied · failed/lost (a spawn with

@@ -2516,7 +2516,11 @@ def wake_once(o, conn, tid: int, name: str, rows: list[dict], meta: dict) -> tup
                       and derived[int(k)]["evidence"] != "gone"},
                      posts, last_notes(last) + [f"item {i} lost" for i, d in derived.items() if d["status"] == "lost"])
     items_of = card_items(wk)
-    cards = [{"seq": seq, "item": items_of.get(seq, 1), "question": q} for seq, q in plan_cards(conn, tid)]
+    # a precedent notice waits on the user (keep or revoke), never on the planner: one per wake that used a ruling,
+    # never deduplicated (its question names the wake), so listing them grew every later prompt
+    notices = {op["notice"] for w in wk for op in json.loads(w["ops"] or "[]") if op.get("notice")}
+    cards = [{"seq": seq, "item": items_of.get(seq, 1), "question": q} for seq, q in plan_cards(conn, tid)
+             if seq not in notices]
     ruled = rulings(conn, tid, wk, snap)
     record_rulings(lrows, name, born, meta, wk, ruled)
     offered = {p["id"]: p for p in precedents(lrows, name, born, meta)}
