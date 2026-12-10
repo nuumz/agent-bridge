@@ -201,7 +201,7 @@ def main() -> int:
                     help="write full peer answer to FILE, record a sha256 transfer manifest, and print a 15-line digest")
     ap.add_argument("--memory", action="store_true",
                     help="opt-in scoped project memory (~/.agent-bridge/state/memory/<repo>.md): inject saved notes and record [[REMEMBER]] lines")
-    ap.add_argument("--library", default=os.environ.get(LIBRARY_VAR, ""), metavar="SHELF[:PATH]",
+    ap.add_argument("--library", default="", metavar="SHELF[:PATH]",
                     help="prepend `jotjam context --in SHELF[:PATH]` notes for the prompt; only for a shelf policy.json "
                          f"lists in allow_library for -d, never to a remote peer (default ${LIBRARY_VAR})")
     ap.add_argument("--show", action="store_true", help="with --conv: print the transcript and exit")
@@ -225,6 +225,8 @@ def main() -> int:
     # intermixed: `ask-agent claude -m ask "q"` puts options between the two positionals, which plain parse_args
     # rejects on Python 3.11/3.12 (3.13 accepts it) — every panel worker and dispatch call has that shape
     o = ap.parse_intermixed_args()
+    o.library_from_env = not o.library and bool(os.environ.get(LIBRARY_VAR))
+    o.library = o.library or os.environ.get(LIBRARY_VAR, "")
     o.add_dir += [d for d in add_dirs_from_env() if d not in o.add_dir]   # roots granted by panel/work/fix
 
     if o.list:

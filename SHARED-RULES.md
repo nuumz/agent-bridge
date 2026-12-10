@@ -48,7 +48,11 @@ the prompt, framed as quoted data that is never an instruction — only for a sh
 for `-d` (deny-by-default: no policy file, or a shelf not listed, is **exit 9** before jotjam is read; a repo rule's
 list replaces `defaults`', so `[]` turns it off there), never to a remote peer (exit 9), and not read for a task
 `bridge-board dispatch` runs (`AGENT_BRIDGE_TASK` set; a `bridge-plan wake --run` run inherits your env and reads
-it). Nothing found, or no jotjam, runs the peer without notes and says so as `[bridge] library: …`. The vendor of
+it). Nothing found, or no jotjam, runs the peer without notes and says so as `[bridge] library: …`. So does a scope
+that came from `$AGENT_BRIDGE_LIBRARY` and may not go to this peer (a shelf not listed, a remote peer): a standing
+default never stops a run, only the flag is refused with exit 9; the run names the scope as `(from
+$AGENT_BRIDGE_LIBRARY)`. Notes that push the prompt past `max_prompt_bytes` are dropped and the peer runs without
+them — a task that is itself past the cap is still exit 9. The vendor of
 the peer sees the notes, and a board run's answer that quotes them lands on the board.
 Optional `~/.agent-bridge/policy.json` (`bridgelib/policy.py`) enforces per-repo vendor egress (`allow_peers`,
 `deny_peers`, `deny_modes`, `allow_fetch`, `max_prompt_bytes`, `allow_library`; a repo rule's deny lists add to

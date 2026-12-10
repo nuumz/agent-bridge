@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -85,7 +86,7 @@ class RulingExportTests(LibraryCase):
         p = mock.patch.object(self.plan.boardlib, "DB_PATH", Path(self.tmp.name) / "board.db")
         p.start()
         self.addCleanup(p.stop)
-        self.ts =int(time.mktime((2026, 12, 9, 10, 0, 0, 0, 0, -1)))
+        self.ts = int(time.mktime((2026, 12, 9, 10, 0, 0, 0, 0, -1)))
 
     def cli(self, *args: str, **env: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -219,10 +220,12 @@ class LibraryContextTests(LibraryCase):
     def allow(self, rule: dict) -> None:
         self.policy_path.write_text(json.dumps(rule))
 
-    def run_peer(self, library: str, peer: str = "claude", prompt: str = "Why does the retry not back off?"):
+    def run_peer(self, library: str, peer: str = "claude", prompt: str = "Why does the retry not back off?",
+                 from_env: bool = False):
         o = argparse.Namespace(dir=str(self.repo), mode="ask", model="", depth="standard", role="", allow_fetch=False,
                                add_dir=[], deny=[], worktree=None, cont=False, board=False, text=False,
-                               ignore_quota=True, no_recover=True, timeout=30, kind="", conv="", library=library)
+                               ignore_quota=True, no_recover=True, timeout=30, kind="", conv="", library=library,
+                               library_from_env=from_env)
         err = io.StringIO()
         with redirect_stderr(err):
             rc, _parsed, _log = runner.execute(runner.ADAPTERS[peer], o, prompt, None, None)
@@ -303,6 +306,66 @@ class LibraryContextTests(LibraryCase):
         self.assertEqual((row["panel"], row["role"]), (None, None))
         [saved] = (root / "runs").glob("*.prompt.txt")                  # `learn` replays roots from the bare task
         self.assertEqual(_load_plan().bare_prompt(saved.read_text()).strip(), "Why does the retry not back off?")
+
+    def test_a_refused_default_from_the_env_runs_the_peer_without_notes(self):
+        # AGENT_BRIDGE_LIBRARY is a standing default, inherited by every panel and work run: where the policy does
+        # not clear the shelf the run goes on without notes; only an explicit --library is refused (exit 9)
+        self.allow({"defaults": {"allow_library": ["general"]}})
+        rc, [sent], err = self.run_peer("personal:projects/x", from_env=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.jotjam_calls(), [], "the library was not read")
+        self.assertNotIn("NOTE-XYZ", sent)
+        self.assertIn("personal:projects/x (from $AGENT_BRIDGE_LIBRARY)", err)
+        self.assertIn("not sent", err)
+        self.assertFalse([r for r in ledger.rows() if r.get("type") == "policy" and not r["allowed"]], "no denial")
+
+    def test_the_env_default_never_reaches_a_remote_peer(self):
+        self.allow({"defaults": {"allow_library": ["personal"]}})          # the shelf is cleared: the peer is not
+        agent = runner.ADAPTERS["a2a"]
+        o = argparse.Namespace(dir=str(self.repo), library="personal", library_from_env=True)
+        err, named = io.StringIO(), {}
+        with redirect_stderr(err):
+            block = runner._library_block(agent, o, "q", named)
+        self.assertEqual(block, "", "no notes, and the run goes on")
+        self.assertEqual(self.jotjam_calls(), [], "the library was not read")
+        self.assertIn("remote", err.getvalue())
+        self.assertEqual(named, {}, "no denial is recorded for a default")
+
+    def test_ask_agent_marks_the_env_default_and_still_refuses_the_flag(self):
+        self.allow({"defaults": {"allow_library": ["general"]}})
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        env = dict(os.environ, HOME=str(home), USER="tester", AGENT_BRIDGE_POLICY=str(self.policy_path))
+
+        def ask(*args: str, **extra: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(BIN / "ask-agent"), "claude", "-d", str(self.repo), "--no-board",
+                                   "--ignore-quota", *args, "Why does the retry not back off?"],
+                                  capture_output=True, text=True, env=dict(env, **extra), timeout=60)
+
+        p = ask(AGENT_BRIDGE_LIBRARY="personal")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("(from $AGENT_BRIDGE_LIBRARY)", p.stderr)
+        self.assertIn("not sent", p.stderr)
+        p = ask("--library", "personal", AGENT_BRIDGE_LIBRARY="general")       # the flag wins, and is the user's ask
+        self.assertEqual(p.returncode, core.POLICY_DENIED_RC, p.stderr)
+        self.assertNotIn("from $AGENT_BRIDGE_LIBRARY", p.stderr)
+        self.assertEqual(self.jotjam_calls(), [])
+
+    def test_notes_that_push_the_prompt_past_its_cap_are_dropped_not_the_run(self):
+        self.allow({"defaults": {"allow_library": ["personal"]}})
+        rc, [bare], err = self.run_peer("", prompt="Why does the retry not back off?")
+        self.assertEqual(rc, 0, err)
+        cap = len(bare.encode()) + 200
+        self.allow({"defaults": {"allow_library": ["personal"], "max_prompt_bytes": cap}})
+        with mock.patch.dict(os.environ, {"JOTJAM_STUB_OUT": "NOTE-XYZ " * 600}):
+            rc, prompts, err = self.run_peer("personal")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("NOTE-XYZ", prompts[-1])
+        self.assertIn("notes dropped", err)
+        self.assertIn("max_prompt_bytes", err)
+        rc, prompts2, err = self.run_peer("personal", prompt="x" * (cap + 1))   # the task itself past the cap: refused
+        self.assertEqual(rc, core.POLICY_DENIED_RC)
+        self.assertEqual(len(prompts2), len(prompts), "no peer started")
 
     def test_a_dispatched_task_runs_without_reading_the_library(self):
         self.allow({"defaults": {"allow_library": ["personal"]}})
