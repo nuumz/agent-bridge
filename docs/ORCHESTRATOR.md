@@ -69,7 +69,7 @@ exit leaves state that the next wake can read. The four ARTEX patterns map onto 
 | Ledger backfill ignores other log names | regex `<stamp>-<family>(.recover)?.prompt`; `ledger.RUNS` is its own binding | bin/bridgelib/ledger.py:15, :157-160 |
 | Live rows survive rebuild | `_with_live` | bin/bridgelib/ledger.py:132-141 |
 | Text-only Claude | `--tools "" --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence` | bin/bridgelib/adapters.py:138-142 |
-| Dispatched read-only Claude task | `--tools Read,Grep,Glob,Bash --strict-mcp-config --mcp-config <board only> --disable-slash-commands` | bin/bridgelib/adapters.py:143-150 |
+| Dispatched read-only Claude task | `--tools Read,Grep,Glob,Bash --strict-mcp-config --mcp-config <board only> --disable-slash-commands --settings <reads confined to the workspace>` | bin/bridgelib/adapters.py:143-155 |
 | Process-group child with a start hook | `runner.run(..., on_start)`; `core.run_tool` (no start hook yet) | bin/bridgelib/runner.py:47-53; bin/bridgelib/core.py:186-202 |
 | Detach + rc sentinel + waiter | `core.detach` :231, `guarded_rc` :106; `bridge-wait` `KINDS` | bin/bridgelib/core.py:231, :106; bin/bridge-wait:33-38 |
 | Citation normalizer | `CITE_RE`; `resolve_cited` (granted roots only); `verify_citations` key = (resolved path, line) | bin/bridgelib/evidence.py:20, :99-136, :139-183 (key :156) |

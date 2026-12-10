@@ -100,6 +100,10 @@ class ClaudeArgv(unittest.TestCase):
                 self.assertEqual(list(servers), ["bridge"])
                 self.assertEqual(servers["bridge"]["args"], ["serve"])
                 self.assertNotIn("--setting-sources", a)              # the user's hooks still guard the run
+                # the task text is another agent's: a pre-approved `cat` must not read a path outside the workspace
+                self.assertEqual(json.loads(a[a.index("--settings") + 1]),
+                                 {"permissions": {"blockReadsOutsideWorkingDirectories": True}})
+                self.assertLess(a.index("--settings"), a.index("--"))
                 self.assertLess(a.index("--mcp-config"), a.index("--"))   # never swallows the prompt
 
     def test_other_runs_keep_the_full_tool_set(self):
@@ -113,6 +117,7 @@ class ClaudeArgv(unittest.TestCase):
                 a = ADAPTERS["claude"].argv(o, "q")
                 self.assertNotIn("--strict-mcp-config", a, (env, o.mode, o.board))
                 self.assertNotIn("--tools", a, (env, o.mode, o.board))
+                self.assertNotIn("--settings", a, (env, o.mode, o.board))
 
 
 class CopilotArgv(unittest.TestCase):

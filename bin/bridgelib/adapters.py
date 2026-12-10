@@ -144,10 +144,15 @@ class Claude(Adapter):
             # a dispatched read-only task (a board or A2A request): the read tools and the board, as for Copilot and
             # Codex — not the user's other MCP servers (mail, drive), skills or slash commands. First turn 35.4k → 18.2k
             # tokens, and the board tools load without a ToolSearch turn (measured on a PONG, 2026-12-08). The user's
-            # settings stay: their hooks guard what a run may do
+            # settings stay: their hooks guard what a run may do. The task's text is another agent's (a board peer, an
+            # A2A client): the pre-approved `cat` / `head` / `rg` would read any path it names, so this run's settings
+            # refuse a read outside the workspace and --add-dir (measured on 2.1.340, 2026-12-10: `cat <outside>` printed
+            # the file without it; the Read tool was already refused). A check of the paths a command names, not a
+            # sandbox; a CLI before 2.1.257 ignores the key
             board = {"command": str(BOARD_BIN), "args": ["serve"], "env": {"AGENT_BRIDGE_AGENT": self.name}}
             a += ["--tools", ",".join(CLAUDE_TASK_TOOLS), "--strict-mcp-config",
-                  "--mcp-config", json.dumps({"mcpServers": {BOARD_SERVER: board}}), "--disable-slash-commands"]
+                  "--mcp-config", json.dumps({"mcpServers": {BOARD_SERVER: board}}), "--disable-slash-commands",
+                  "--settings", json.dumps({"permissions": {"blockReadsOutsideWorkingDirectories": True}})]
         return a
 
     # --fork-session: a resumed run gets a session id of its own, so a peer never writes into the session it resumes
