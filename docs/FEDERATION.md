@@ -191,6 +191,24 @@ serving machine prints one string, `a2a://host:port/CODE#FP`; `bridge-a2a pair '
   (`state/a2a/pairings.json`, 0600); ten wrong codes void every pending one, a good one resets the count. `POST /pair`
   is served only over TLS and answers the client's token (rotated if it had one, origin kept; `invite --peer` sets
   it) with the server's families and name.
+- **After pairing the client is its key, not its token alone** (user, 2026-12-10: no impersonation). `pair` makes a
+  certificate on the client (openssl; the key stays in `state/a2a/remote-certs/<host>_<port>.client.key`, 0600 in a
+  0700 directory) and sends the certificate with the code; the server stores it in the client's entry and from then
+  on takes that client's token only on a TLS connection made with that key (`admit_client`; the handshake accepts
+  the bound certificates and no other, client certificates being optional so a `client add` token still connects).
+  A token copied from a shell, a process list or a backup is therefore nobody. A TLS server takes `mode: write`
+  only from a bound client: a write run executes build and test commands on the serving machine. Without openssl
+  on the client, or against an older server, the pairing is token-only and says so. One certificate per server
+  address: a second node name paired with the same server sends the one already there. Limits: the key is a file the
+  client's user — and any peer with a shell there — can read, as the Keychain item is; a server behind an SSH
+  tunnel speaks no TLS and binds nothing (the tunnel's own login is the proof); a client the operator removed and
+  added again by hand is unbound, and after a server restart its old certificate fails the handshake — pair again;
+  the certificate is valid from the client's clock, so a client running ahead of the server is refused until the
+  server's clock passes it; a bridge from before this change reads the new `clients.json` as empty (it fails
+  closed, and its next `client add` rewrites the table without the others).
+- **Tokens end.** The server keeps a token's SHA-256, never the token (`clients.json`), and refuses it after
+  `--days` (`invite` / `client add`, default 90; 0: never) — pair again for a new one. `doctor` on the server warns
+  14 days ahead.
 - **The pin only changes on success.** The certificate is tried from a trial file and becomes the pin only when the
   code was accepted; the node name is the client's (`--node`, else the address), never the server's, and never
   overwrites a node at another address, even with `--node` (`remote remove` it first). A TLS server may start with no clients: pairing adds them.

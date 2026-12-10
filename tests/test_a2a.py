@@ -6,9 +6,11 @@ CLI's JSON Lines and the `a2a` adapter's reading of them; and `ask-agent a2a` en
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -228,7 +230,7 @@ class Server(unittest.TestCase):
         # a client row whose token is empty or null (a hand-edited clients.json) must authenticate nobody
         a2a.CLIENTS.write_text(json.dumps({"alice": self.token, "bob": "", "eve": None}))
         clients = a2a.load_clients()
-        self.assertEqual(clients, {"alice": self.token})
+        self.assertEqual(clients, {"alice": a2a.token_hash(self.token)})
         for header in ("Bearer ", "Bearer", "Bearer None", "Bearer null", "Bearer  "):
             self.assertIsNone(a2a.authenticate(header, clients), header)
             self.assertIsNone(a2a.authenticate(header, {"bob": ""}), header)   # a table that slipped past the loader
@@ -372,7 +374,8 @@ class Server(unittest.TestCase):
                                "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True, text=True, timeout=60)
         if made.returncode != 0:
             self.skipTest(f"openssl cannot make a certificate here: {made.stderr.strip()[:200]}")
-        srv = a2a.make_server(self.cfg, "127.0.0.1", 0, quiet=True, cert=str(cert), key=str(key))
+        # its own Config, as a real server has: make_server records on it whether the server speaks TLS
+        srv = a2a.make_server(copy.copy(self.cfg), "127.0.0.1", 0, quiet=True, cert=str(cert), key=str(key))
         self.addCleanup(srv.server_close)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
@@ -385,7 +388,8 @@ class Server(unittest.TestCase):
         code = a2a.pair_start("laptop")
         got = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}")
         self.assertEqual((got["client"], got["families"]), ("laptop", ["claude", "cursor"]))
-        self.assertEqual(a2a.load_clients()["laptop"], got["token"])
+        self.assertEqual(a2a.load_clients()["laptop"], a2a.token_hash(got["token"]))
+        self.assertNotIn(got["token"], a2a.CLIENTS.read_text(), "the server keeps the hash, never the token")
         self.assertTrue(a2a.pinned_cert_path(got["url"]).is_file())
         # the pinned cert is the client's CA for that host: an authenticated call verifies without any CA setup
         with self.assertRaises(a2a.A2AError) as cm:
@@ -428,7 +432,9 @@ class Server(unittest.TestCase):
         with self.assertRaises(a2a.A2AError):                     # a mistyped code later: the old pin stays
             a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/ZZZZ-ZZZZ#{fp}")
         self.assertEqual(pin.read_text(), before)
-        self.assertEqual([p.name for p in pin.parent.iterdir()], [pin.name], "no trial file left behind")
+        self.assertEqual(sorted(p.name for p in pin.parent.iterdir()),
+                         sorted([pin.name, *(f.name for f in a2a.client_cert_paths(got["url"]))]),
+                         "no trial file left behind")
         pin.write_text(self.other_cert())                         # pinned to another certificate: refused
         with self.assertRaises(a2a.A2AError):
             a2a.Client(got["url"], got["token"], timeout=5).get("a2a:laptop/1")
@@ -441,6 +447,137 @@ class Server(unittest.TestCase):
         self.assertEqual(a2a.client_origin("carol"), "peer")
         a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('carol')}#{fp}")   # re-pair: rotated
         self.assertEqual(a2a.client_origin("carol"), "peer", "a rotation keeps the origin")
+
+    # -- the client's own certificate (docs/FEDERATION.md §9): a token alone is not a paired client
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_a_paired_clients_token_works_only_with_the_key_it_was_bound_to(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        got = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop', days=7)}#{fp}")
+        self.assertTrue(got["bound"])
+        self.assertTrue(a2a.client_bound("laptop"))
+        self.assertAlmostEqual(got["expires"], time.time() + 7 * 86400, delta=60, msg="the invite's --days")
+        mine, key = a2a.client_cert_paths(got["url"])
+        # a second node name paired with the same server shares the certificate: the first node's key is not replaced
+        first = key.read_text()
+        other = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('tablet')}#{fp}")
+        self.assertTrue(other["bound"])
+        self.assertEqual(key.read_text(), first)
+        self.assertEqual(oct(key.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(oct(key.parent.stat().st_mode & 0o777), "0o700")
+
+        def state() -> int | None:
+            try:
+                a2a.Client(got["url"], got["token"], timeout=5).get("a2a:laptop/1")
+            except a2a.A2AError as exc:
+                return exc.code
+            return 0
+        self.assertEqual(state(), a2a.TASK_NOT_FOUND, "token and key: past authentication")
+        kept = (mine.read_text(), key.read_text())
+        mine.unlink(), key.unlink()                              # a thief holds the token, not the key
+        self.assertEqual(state(), 401)
+        d = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        a2a.self_signed(d / "c.pem", d / "k.pem", "stranger", 1)
+        mine.write_text((d / "c.pem").read_text()), key.write_text((d / "k.pem").read_text())
+        self.assertNotIn(state(), (0, a2a.TASK_NOT_FOUND), "a certificate the server never bound is refused")
+        mine.write_text(kept[0]), key.write_text(kept[1])
+        # a token-only client still connects to the same server, and its token is not the bound client's
+        self.assertEqual(a2a.admit_client(f"Bearer {self.token}", None)[0], "alice")
+        self.assertIsNone(a2a.admit_client(f"Bearer {got['token']}", None)[0])
+        # a restarted server knows the bound certificates from the table
+        srv2 = a2a.make_server(copy.copy(self.cfg), "127.0.0.1", 0, quiet=True, cert=str(cert),
+                               key=str(cert.with_name("key.pem")))
+        self.addCleanup(srv2.server_close)
+        threading.Thread(target=srv2.serve_forever, daemon=True).start()
+        self.addCleanup(srv2.shutdown)
+        url2 = f"https://127.0.0.1:{srv2.server_port}"
+        for src, dst in zip((a2a.pinned_cert_path(got["url"]), mine, key),
+                            (a2a.pinned_cert_path(url2), *a2a.client_cert_paths(url2))):
+            shutil.copy(src, dst)
+        with self.assertRaises(a2a.A2AError) as cm:
+            a2a.Client(url2, got["token"], timeout=5).get("a2a:laptop/1")
+        self.assertEqual(cm.exception.code, a2a.TASK_NOT_FOUND)
+        a2a.add_client("laptop")                                 # the operator rotates the token by hand
+        self.assertTrue(a2a.client_bound("laptop"), "a rotation never turns a bound client token-only")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_a_tls_server_takes_write_only_from_a_client_bound_to_its_certificate(self):
+        self.cfg.allow_write = True
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        got = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}")
+        with self.assertRaises(a2a.A2AError) as cm:              # alice: a token from `client add`, no certificate
+            a2a.Client(got["url"], self.token, timeout=5).send("Fix it.", mode="write")
+        self.assertEqual(cm.exception.code, a2a.INVALID_PARAMS)
+        self.assertIn("bound to a certificate", str(cm.exception))
+        task = a2a.Client(got["url"], got["token"], timeout=5).send("Fix it.", mode="write")
+        self.assertEqual(task["status"]["state"], "submitted")
+        # behind a tunnel (no TLS on this server) the rule does not apply: the tunnel is the proof
+        self.assertEqual(self.client().send("Fix it.", mode="write")["status"]["state"], "submitted")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
+    def test_a_pairing_without_a_certificate_is_token_only_and_a_bad_one_spends_no_code(self):
+        srv, cert = self.tls_server()
+        fp = a2a.cert_fingerprint(cert.read_text())[:a2a.FP_LEN]
+        string = f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}"
+        with mock.patch.object(a2a, "self_signed", side_effect=FileNotFoundError("openssl")):   # no openssl there
+            got = a2a.pair_with(string)
+        self.assertFalse(got["bound"])
+        self.assertFalse(a2a.client_bound("laptop"))
+        self.assertFalse(any(f.exists() for f in a2a.client_cert_paths(got["url"])))
+        with self.assertRaises(a2a.A2AError) as cm:              # the token alone is that client, as before
+            a2a.Client(got["url"], got["token"], timeout=5).get("a2a:laptop/1")
+        self.assertEqual(cm.exception.code, a2a.TASK_NOT_FOUND)
+        code = a2a.pair_start("laptop")
+        ctx = ssl.create_default_context(cafile=str(cert))
+        req = urllib.request.Request(got["url"] + "/pair", data=json.dumps({"code": code, "cert": "not a cert"}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as bad:
+            urllib.request.urlopen(req, timeout=5, context=ctx)
+        self.assertEqual(bad.exception.code, 400)
+        again = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}")   # the code is still good
+        self.assertTrue(again["bound"])
+        send = a2a.Handler._send
+
+        def older_server(handler, status, obj, *args, **kw):     # one that answers no `cert`: it bound nothing
+            send(handler, status, {k: v for k, v in obj.items() if k != "cert"} if status == 200 else obj, *args, **kw)
+        with mock.patch.object(a2a.Handler, "_send", older_server):
+            unbound = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}")
+        self.assertFalse(unbound["bound"])
+        self.assertFalse(any(f.exists() for f in a2a.client_cert_paths(again["url"])),
+                         "an unbound token is never sent with an older certificate")
+        again = a2a.pair_with(f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}")
+        a2a.save_remote("desk", again["url"], ["claude"])
+        a2a.drop_remote("desk")
+        self.assertFalse(any(f.exists() for f in a2a.client_cert_paths(again["url"])), "the key goes with the node")
+
+    def test_tokens_are_kept_as_hashes_expire_and_a_table_in_clear_is_migrated(self):
+        self.assertNotIn(self.token, a2a.CLIENTS.read_text())
+        entry = json.loads(a2a.CLIENTS.read_text())["alice"]
+        self.assertEqual(entry["sha256"], a2a.token_hash(self.token))
+        self.assertAlmostEqual(entry["expires"], time.time() + a2a.TOKEN_DAYS * 86400, delta=60)
+        forever = a2a.add_client("erin", days=0)
+        self.assertNotIn("expires", json.loads(a2a.CLIENTS.read_text())["erin"])
+        self.assertEqual(a2a.admit_client(f"Bearer {forever}", None), ("erin", ""))
+        table = a2a.stored_clients()
+        table["bob"]["expires"] = int(time.time()) - 1
+        a2a.save_clients(table)
+        with self.assertRaises(a2a.A2AError) as cm:
+            self.client(self.bob).get("a2a:bob/1")
+        self.assertEqual(cm.exception.code, 401)
+        self.assertIn("expired", a2a.admit_client(f"Bearer {self.bob}", None)[1])
+        # the two forms written before hashing: read as they were, then rewritten without the token
+        a2a.CLIENTS.write_text(json.dumps({"alice": self.token, "carol": {"token": "carol-token", "origin": "peer"}}))
+        self.assertEqual(a2a.admit_client(f"Bearer {self.token}", None), ("alice", ""))
+        self.assertTrue(a2a.migrate_clients())
+        text = a2a.CLIENTS.read_text()
+        self.assertFalse(self.token in text or "carol-token" in text)
+        self.assertEqual(a2a.admit_client("Bearer carol-token", None), ("carol", ""))
+        self.assertEqual(a2a.client_origin("carol"), "peer")
+        self.assertFalse(a2a.migrate_clients(), "nothing left in clear")
+        for bad in ({"sha256": "abc"}, {"sha256": "0" * 64, "expires": "never"}, {"sha256": "0" * 64, "cert": "x"}):
+            a2a.CLIENTS.write_text(json.dumps({"mallory": bad}))
+            self.assertEqual(a2a.client_table(), {}, bad)
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
     def test_pair_cli_never_lets_a_server_take_another_nodes_name(self):
@@ -464,8 +601,9 @@ class Server(unittest.TestCase):
                             f"a2a://127.0.0.1:{srv.server_port}/{code}#{fp}", "--node", "desk"],
                            capture_output=True, text=True, env=self.cli_env(), timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
-        token = a2a.load_clients()["laptop"]                     # the server's own record of what it issued
-        self.assertIn(f"export AGENT_BRIDGE_A2A_TOKEN_DESK={token}", p.stdout)
+        token = re.search(r"export AGENT_BRIDGE_A2A_TOKEN_DESK=(\S+)", p.stdout).group(1)
+        self.assertEqual(a2a.token_hash(token), a2a.load_clients()["laptop"])   # the server's record of what it issued
+        self.assertIn("bound to the client", p.stdout)
         self.assertEqual(a2a.load_remotes()["desk"]["url"], f"https://127.0.0.1:{srv.server_port}")
         client_files = [f for f in a2a.A2A_DIR.rglob("*") if f.is_file() and f.name not in ("clients.json",)]
         self.assertFalse(any(token in f.read_text(errors="replace") for f in client_files),
@@ -500,7 +638,7 @@ class Server(unittest.TestCase):
             rc = cli.pair(argparse.Namespace(pairing=f"a2a://127.0.0.1:{srv.server_port}/{a2a.pair_start('laptop')}#{fp}",
                                              node="desk", print_token=False))
         self.assertEqual(rc, 0, out.getvalue())
-        self.assertEqual(store["desk"], a2a.load_clients()["laptop"])
+        self.assertEqual(a2a.token_hash(store["desk"]), a2a.load_clients()["laptop"])
         self.assertNotIn(store["desk"], out.getvalue(), "stored, not printed")
         self.assertIn("nothing to export", out.getvalue())
         with redirect_stdout(io.StringIO()) as listed:
@@ -606,7 +744,7 @@ class Server(unittest.TestCase):
         self.assertEqual((status, len(resp)), (200, a2a.BATCH_MAX))
 
     def test_removing_a_client_revokes_its_token_without_a_restart(self):
-        clients = a2a.load_clients()
+        clients = a2a.stored_clients()
         del clients["bob"]
         a2a.save_clients(clients)
         with self.assertRaises(a2a.A2AError) as cm:
@@ -656,7 +794,7 @@ class Server(unittest.TestCase):
         a2a.add_client("dave")                                   # a rewrite of the table after carol's entry
         self.assertEqual(a2a.client_origin("carol"), "peer")
         self.assertEqual(a2a.client_origin("alice"), "user")
-        self.assertIsInstance(json.loads(a2a.CLIENTS.read_text())["alice"], str)    # the original form stays
+        self.assertEqual(json.loads(a2a.CLIENTS.read_text())["alice"]["origin"], "user")   # kept through the rewrite
         task = self.client(carol).send("Review it.")
         row = self.conn.execute("SELECT origin, requested_by FROM tasks WHERE id=?",
                                 (task["metadata"]["board"]["task"],)).fetchone()
@@ -1147,7 +1285,7 @@ class Server(unittest.TestCase):
         with self.assertRaises(a2a.A2AError) as cm:
             a2a.Client(self.url, carol, timeout=10).get("a2a:carol/1")
         self.assertEqual(cm.exception.code, a2a.TASK_NOT_FOUND, "authenticated: the table was re-read")
-        clients = a2a.load_clients()
+        clients = a2a.stored_clients()
         del clients["carol"]
         a2a.save_clients(clients)
         with self.assertRaises(a2a.A2AError) as cm:

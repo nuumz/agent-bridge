@@ -220,7 +220,8 @@ bridge-a2a serve --lan --peers claude -d ~/src/myrepo --detach
 bridge-a2a invite laptop              # prints: bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
 bridge-board dispatch --agents claude --watch 10                        # answers what arrives
 
-# on the machine that asks: verifies and pins the certificate, stores the token in the macOS Keychain
+# on the machine that asks: verifies and pins the certificate, makes this machine's own (the server binds the
+# client to it: the token works only with that key, for 90 days), stores the token in the macOS Keychain
 bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
 ask-agent a2a "Review src/payment/ for retry bugs."                    # no export, no restart
 

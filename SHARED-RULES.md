@@ -73,8 +73,10 @@ settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved sessio
 refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
 A dispatched read-only Claude task (`bridge-board dispatch`, `-m ask|plan`, board on — an A2A request included) runs
-with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only MCP server (`--strict-mcp-config`) and no
-skill or slash command; the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k.
+with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only MCP server (`--strict-mcp-config`), no
+skill or slash command, and reads confined to the workspace and `--add-dir` (`--settings`
+`permissions.blockReadsOutsideWorkingDirectories`: the pre-approved `cat` / `head` / `rg` refuse a path outside them);
+the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k.
 Each dispatched task opens a fresh peer session chosen for the task (family, model, role). It never resumes an
 earlier task's session: the board thread carries the continuity. A resume after the prompt cache expires costs more than
 a new start. `--conv` / `--session` are for one conversation continued within minutes, when a multi-turn job needs it
@@ -478,8 +480,12 @@ Schema and test vectors under `docs/protocol/` (`tests/test_protocol.py` holds s
 turn that waits for a human's `dispatch`; it reads and withdraws its own requests and nothing else. The server reads the
 token table on every request, so `bridge-a2a client add|remove` takes effect without a restart. A client's turns are
 `origin=user` (the operator issued the token) unless it was added with `client add --peer`: then they are
-`origin=peer` — run only under `dispatch --include-peer-tasks`, judged on write (clients.json keeps such a client as
-`{"token": …, "origin": "peer"}`, a `user` one as its bare token; any other entry authenticates nobody). The mapping is
+`origin=peer` — run only under `dispatch --include-peer-tasks`, judged on write. clients.json keeps one object per
+client, `{"sha256", "origin", "expires"?, "cert"?}`: the token's hash (never the token; a table written before hashing
+is read as it was and rewritten at the next `serve`), the epoch second the token ends (`--days`, default 90; 0 leaves
+it out: no expiry) and the PEM certificate a paired client is bound to; any other entry authenticates nobody. A
+request is that client only with the token, before its expiry, and — when the client is bound — on a TLS connection
+made with that certificate's key (401 otherwise). A TLS server takes `mode: write` only from a bound client. The mapping is
 `docs/PROTOCOL.md` §10.4; `to=a2a` on this board is a turn to a remote: a configured node (`bridge-a2a remote add`)
 or the one `AGENT_BRIDGE_A2A_URL` names.
 
@@ -667,7 +673,9 @@ whatever its env says.
                       `remote token <node>` (a token by hand, into the Keychain),
                       `invite <client>` / `pair <string>` (one-step pairing: cert pinned by fingerprint, token into the
                       macOS Keychain via bridgelib/vault.py, AGENT_BRIDGE_KEYCHAIN=off in tests; one-time
-                      code for a token; state/a2a/pairings.json 0600, state/a2a/remote-certs/),
+                      code for a token; the client's own certificate made by `pair` and bound to the client by the
+                      server; state/a2a/pairings.json 0600, state/a2a/remote-certs/ 0700: the pin and
+                      <host>_<port>.client.pem / .client.key),
                       (the nodes dispatch may send to), `card`, `stop`, `status`
   bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)
                       · a2a.py (the A2A ↔ board mapping, server handler and client)
@@ -704,7 +712,7 @@ whatever its env says.
   conv/<name>/        multi-turn threads (transcript + peer session ids; after compaction also checkpoint.md,
                       transcript.archive.md, origin_turn1.md)
   live/<peer>/        bridge-live broker state and stream
-  a2a/                clients.json (bearer tokens, 0600) · server.json (the running server) · last-context.json · server.log
+  a2a/                clients.json (token hashes, expiry, bound certificates; 0600) · server.json (the running server) · last-context.json · server.log
   board/              board.db (+ dispatch/ logs; plan-<name>.lock held by a running `bridge-plan wake`;
                       board.wakeup touched on every write so waiters wake without polling)
   artifacts/<topic>/  board_artifact content, <slug>.v<N>.md — the only place the board writes a file

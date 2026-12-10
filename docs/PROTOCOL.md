@@ -369,13 +369,15 @@ listens on loopback unless told otherwise, and is needed for nothing local.
 | `canceled` | the requester's own closing reply (`tasks/cancel` posts it), which cancels the queued task |
 | `tasks/get` | the request, its board task and its replies, read as the client only (another client's task is `TaskNotFound`) |
 | `configuration.blocking` | the server polls the board up to `--max-block` seconds before answering |
-| `POST /pair` `{"code"}` — not JSON-RPC, the one unauthenticated write; served only over TLS, every answer closes the connection | a one-time code from `bridge-a2a invite <client>` (8 characters, 10 min, single use; 10 wrong codes void every pending one) answers `{"token", "client", "families", "name"}` — that client's token, rotated if it had one, its origin kept; 403 for a wrong, used or expired code or a server without TLS, 400 for a malformed body |
+| `POST /pair` `{"code", "cert"?}` — not JSON-RPC, the one unauthenticated write; served only over TLS, every answer closes the connection | a one-time code from `bridge-a2a invite <client>` (8 characters, 10 min, single use; 10 wrong codes void every pending one) answers `{"token", "client", "families", "name", "expires", "cert"}` — that client's token, rotated if it had one, its origin kept; `expires` is the epoch second it ends (null: never). `cert` in the request is the client's own PEM certificate: the server binds the client to it — from then on the token is that client only on a TLS connection made with that certificate's key — and answers its SHA-256 as `cert`; without one the client is token-only (`cert: null`), and a pairing replaces an earlier binding either way. 403 for a wrong, used or expired code or a server without TLS, 400 for a malformed body or certificate (the code is not spent) |
 | `metadata.admission: true` (sent by a dispatcher, never by a person), optional `metadata.repo` `{origin, base}` (normalised origin URL, HEAD sha; sent only with a `write`) | nothing is posted when the family already has a queued or claimed task or is out of quota (error `-32010` BUSY), or when `repo` is given and the operator's `--dir` is not a checkout of that origin holding that commit (error `-32011` NOT_SERVED); otherwise as `message/send` |
 | not offered: `message/stream`, push notifications (`capabilities` says so; `UnsupportedOperation` / `PushNotificationNotSupported`) | the board has no push channel either; polling is the model |
 | a JSON-RPC batch | 1..32 requests, answered in order; `[]` or more is one `InvalidRequest`. A body is at most 1 MiB with a plain-decimal `Content-Length`; an error response closes the connection; at most 64 connections at once (503 beyond); an internal failure is the bare `InternalError` — its cause stays in the server's log |
 
-What the server enforces, on every request: the token, read from `clients.json` per request so `client add|remove`
-needs no restart (the card is the only unauthenticated resource); one topic
+What the server enforces, on every request: the token (kept as its SHA-256), its expiry, and for a client bound to
+a certificate at pairing that the connection presented it — all read from `clients.json` per request so
+`client add|remove` needs no restart (the card is the only unauthenticated resource; 401 otherwise); `mode: write`
+on a TLS server only from a bound client; one topic
 per client, so a client never reads or closes another's requests; the operator's family list as the egress gate;
 the operator's directory; the peer task cap of §6.5 (a client holds at most five open turns on its topic; they are
 user-origin for dispatch, since the operator issued the token — unless the operator added the client with

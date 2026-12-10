@@ -46,11 +46,13 @@ from .core import HOME, STATE, a2a_node_token_var, quota_block
 A2A_VERSION = "0.3.0"           # the Agent2Agent protocol version the card announces
 BRIDGE_VERSION = "1.0"          # this transport's own version (the envelope stays v1: an A2A task is one request)
 A2A_DIR = STATE / "a2a"
-CLIENTS = A2A_DIR / "clients.json"            # {"<name>": "<token>" | {"token", "origin": "peer"}} — mode 0600
+CLIENTS = A2A_DIR / "clients.json"            # {"<name>": {"sha256", "origin", "expires"?, "cert"?}} — mode 0600
+TOKEN_DAYS = 90                               # a client token's life unless `--days` says otherwise (0: no expiry)
 SERVER_STATE = A2A_DIR / "server.json"        # the running server: pid, url, families, workdir
 REMOTES = A2A_DIR / "remotes.json"            # {node: {"url", "families": [...]}} — outbound; tokens: bridgelib.vault
 PAIRINGS = A2A_DIR / "pairings.json"          # {"pending": {sha256(code): {"client", "expires"}}, "fails": n} — 0600
-REMOTE_CERTS = A2A_DIR / "remote-certs"       # <host>_<port>.pem: a paired server's certificate, pinned (the only CA)
+REMOTE_CERTS = A2A_DIR / "remote-certs"       # <host>_<port>.pem: a paired server's certificate, pinned (the only CA);
+#                                               <host>_<port>.client.pem / .client.key: this machine's own certificate there
 PAIR_TTL, PAIR_MAX_FAILS, FP_LEN = 600, 10, 20  # a code lives 10 min; 10 wrong codes void every pending one; 80-bit pin
 LAST_CONTEXT = A2A_DIR / "last-context.json"  # {url: contextId} — what `send --context last` resumes
 CARD_PINS = A2A_DIR / "card-pins.json"        # {url: sha256_hex} — TOFU Agent Card pins (mode 0600)
@@ -184,29 +186,46 @@ CLIENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")   # a2a:<name> stays a bo
 TURN_NAME = re.compile(r"task\d+")                        # a2a:task<N> is the dispatched run of a turn, never a client
 
 
-def client_table(path: Path | None = None) -> dict[str, dict]:
-    """clients.json as {name: {"token", "origin"}}. A value is the token itself (a `user` client, the original form)
-    or {"token": …, "origin": "user" | "peer"} — the receiver's ruling on how that client's turns stand (FEDERATION
-    §8.4). Only a non-empty string is a token and only those two origins exist: a hand-edited entry that is anything
-    else authenticates nobody. The path is looked up at call time, so a test's patched CLIENTS is honoured."""
+def token_hash(token: str) -> str:
+    """What the table keeps of a token: its SHA-256. A token is 256 random bits, so a plain hash is not guessable."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _raw_clients(path: Path | None = None) -> dict:
     try:
         data = json.loads((path or CLIENTS).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def client_table(path: Path | None = None) -> dict[str, dict]:
+    """clients.json as {name: {"sha256", "origin", "expires", "cert"}}: the token's hash (the token itself is never
+    stored), the receiver's ruling on how that client's turns stand (FEDERATION §8.4), the epoch second the token
+    stops working (None: never) and the PEM certificate the client is bound to (None: token only; §9). The two older
+    forms — the bare token, or {"token", "origin"} — are read as their hash until the next rewrite drops the
+    plaintext (`migrate_clients`). A hand-edited entry with an empty token, an unknown origin, or an `expires` /
+    `cert` that is not a number / a certificate authenticates nobody. The path is looked up at call time, so a
+    test's patched CLIENTS is honoured."""
     out = {}
-    for k, v in data.items():
-        token, origin = (v, "user") if isinstance(v, str) else (
-            (v.get("token"), v.get("origin", "user")) if isinstance(v, dict) else (None, None))
-        if isinstance(token, str) and token.strip() and origin in ("user", "peer"):
-            out[str(k)] = {"token": token, "origin": origin}
+    for k, v in _raw_clients(path).items():
+        v = {"token": v} if isinstance(v, str) else v
+        if not isinstance(v, dict):
+            continue
+        token, digest = v.get("token"), v.get("sha256")
+        if isinstance(token, str) and token.strip():
+            digest = token_hash(token)
+        expires, cert, origin = v.get("expires"), v.get("cert"), v.get("origin", "user")
+        if (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and origin in ("user", "peer")
+                and (expires is None or (isinstance(expires, (int, float)) and not isinstance(expires, bool)))
+                and (cert is None or (isinstance(cert, str) and PEM_RE.search(cert)))):
+            out[str(k)] = {"sha256": digest, "origin": origin, "expires": expires, "cert": cert}
     return out
 
 
 def load_clients(path: Path | None = None) -> dict[str, str]:
-    """{name: token} — what authentication reads."""
-    return {k: v["token"] for k, v in client_table(path).items()}
+    """{name: sha256 of its token} — what authentication reads."""
+    return {k: v["sha256"] for k, v in client_table(path).items()}
 
 
 def client_origin(name: str, path: Path | None = None) -> str:
@@ -383,7 +402,8 @@ def drop_remote(node: str, path: Path | None = None) -> bool:
     save_clients(remotes, path or REMOTES)
     pin = pinned_cert_path(gone["url"])
     if gone["url"].startswith("https://") and not any(pinned_cert_path(r["url"]) == pin for r in remotes.values()):
-        pin.unlink(missing_ok=True)
+        for f in (pin, *client_cert_paths(gone["url"])):
+            f.unlink(missing_ok=True)
     return True
 
 
@@ -417,24 +437,41 @@ def _load_pairings() -> dict:
             "fails": int(data.get("fails", 0)) if isinstance(data, dict) else 0}
 
 
-def pair_start(client: str, ttl: int = PAIR_TTL, peer: bool | None = None) -> str:
+def self_signed(cert: Path, key: Path, cn: str, days: int, san: str | None = None) -> None:
+    """A self-signed certificate and its key (RSA 2048, the key 0600), made by openssl. FileNotFoundError without
+    openssl; ValueError with openssl's own words when it fails."""
+    cnf = cert.with_name(f"{cert.name}.cnf")     # -config/-extensions, not -addext: stock macOS LibreSSL lacks -addext
+    ext = f"subjectAltName={san}" if san else "basicConstraints=CA:FALSE"
+    cnf.write_text(f"[req]\ndistinguished_name=dn\n[dn]\n[ext]\n{ext}\n", encoding="utf-8")
+    try:
+        made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", str(days),
+                               "-keyout", str(key), "-out", str(cert), "-subj", f"/CN={cn}",
+                               "-config", str(cnf), "-extensions", "ext"], capture_output=True, text=True)
+    finally:
+        cnf.unlink(missing_ok=True)
+    if made.returncode != 0:
+        raise ValueError(made.stderr.strip()[:300])
+    os.chmod(key, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def pair_start(client: str, ttl: int = PAIR_TTL, peer: bool | None = None, days: int = TOKEN_DAYS) -> str:
     """A one-time code that, presented once within `ttl` seconds over the server's TLS, issues `client` a token
-    (`peer`: its origin, None keeps an existing client's). Only its hash is stored. 8 characters from a 31-symbol
-    alphabet without look-alikes (~39.6 bits), shown as XXXX-XXXX."""
+    (`peer`: its origin, None keeps an existing client's; `days`: the token's life, 0 for no expiry). Only its hash
+    is stored. 8 characters from a 31-symbol alphabet without look-alikes (~39.6 bits), shown as XXXX-XXXX."""
     if not CLIENT_NAME.fullmatch(client or "") or TURN_NAME.fullmatch(client):
         raise ValueError(f"a client name is a lowercase slug like laptop (got {client!r})")
     code = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789") for _ in range(8))
     with _pairing_lock() as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         data = _load_pairings()
-        data["pending"][hashlib.sha256(code.encode()).hexdigest()] = {"client": client, "peer": peer,
+        data["pending"][hashlib.sha256(code.encode()).hexdigest()] = {"client": client, "peer": peer, "days": days,
                                                                       "expires": int(time.time()) + ttl}
         save_clients(data, PAIRINGS)
     return f"{code[:4]}-{code[4:]}"
 
 
-def pair_claim(code: str) -> tuple[str, bool | None]:
-    """(client name, its origin) a valid, unexpired, unused code was issued for — consumed. Each wrong code counts; at
+def pair_claim(code: str) -> tuple[str, bool | None, int]:
+    """(client name, its origin, its token's days) a valid, unexpired, unused code was issued for — consumed. Each wrong code counts; at
     PAIR_MAX_FAILS every pending code is void (a guesser gets 10 tries at ~40 bits, then nothing to guess); a good one
     resets the count. Anyone who reaches the port can spend those 10 tries: pairing can be denied, never forced."""
     digest = hashlib.sha256(re.sub(r"[^A-Z0-9]", "", (code or "").upper()).encode()).hexdigest()
@@ -451,7 +488,8 @@ def pair_claim(code: str) -> tuple[str, bool | None]:
         entry = data["pending"].pop(hit)
         data["fails"] = 0
         save_clients(data, PAIRINGS)
-    return entry["client"], entry.get("peer")
+    days = entry.get("days")                         # a code issued before tokens expired carries none
+    return entry["client"], entry.get("peer"), days if isinstance(days, int) and days >= 0 else TOKEN_DAYS
 
 
 def lan_ip() -> str | None:
@@ -472,11 +510,20 @@ def pinned_cert_path(url: str) -> Path:
     return REMOTE_CERTS / f"{parts.hostname}_{parts.port or 443}.pem"
 
 
+def client_cert_paths(url: str) -> tuple[Path, Path]:
+    """(certificate, key) this machine presents to the paired server at `url` — made by `pair`, beside the pin."""
+    pin = pinned_cert_path(url)
+    return pin.with_suffix(".client.pem"), pin.with_suffix(".client.key")
+
+
 def pair_with(pairing: str, timeout: float = 15) -> dict:
     """Client side of `bridge-a2a pair`: `a2a://host:port/CODE#FINGERPRINT`. Fetch the server's certificate, refuse
     unless its SHA-256 starts with FINGERPRINT (a man in the middle presents another), pin it as the only CA for that
-    host, then trade the code for a token over TLS verified against the pin. → {"url", "token", "client", "families",
-    "name"}; the token is the caller's to keep (never written here)."""
+    host, then trade the code — and a certificate made here, whose key never leaves this machine — for a token over
+    TLS verified against the pin. → {"url", "token", "client", "families", "name", "expires", "bound"}; the token is
+    the caller's to keep (never written here). `bound`: the server tied the client to that certificate, so the token
+    works only on a connection made with its key; False when openssl is missing here or the server is an older one —
+    then no client certificate is kept and the token alone is the client."""
     m = re.fullmatch(r"a2a://([^/:#\s]+):(\d{1,5})/([A-Za-z0-9-]{8,9})#([0-9a-f]{%d})" % FP_LEN, (pairing or "").strip())
     if not m:
         raise A2AError("a pairing string looks like a2a://192.168.1.35:8411/ABCD-EFGH#<20 hex digits>")
@@ -491,14 +538,29 @@ def pair_with(pairing: str, timeout: float = 15) -> dict:
     url = f"https://{host}:{port}"
     cert = pinned_cert_path(url)
     cert.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(cert.parent, stat.S_IRWXU)              # the client key is made in here: never a window at the umask
     # the new pin replaces an earlier one only once the pairing succeeded: a mistyped or expired code, or a stranger's
     # string, never removes or swaps the certificate this host is already trusted by
     trial = cert.with_name(f"{cert.name}.{os.getpid()}.trial")
     trial.write_text(pem, encoding="utf-8")
-    body = json.dumps({"code": code}).encode()
-    req = urllib.request.Request(url + "/pair", data=body, headers={"Content-Type": "application/json"}, method="POST")
+    mine, mine_key = client_cert_paths(url)
+    new, new_key = (f.with_name(f"{f.name}.{os.getpid()}.trial") for f in (mine, mine_key))
+    send = {"code": code}
+    # one certificate per server address, shared by every node name paired with it: a later pairing sends the one
+    # already there, so an earlier node's binding keeps its key (`remote remove` of the last node drops it)
+    # (a file that is no certificate — edited by hand — counts as none: a new pair replaces it)
+    have = mine.is_file() and mine_key.is_file() and bool(PEM_RE.search(mine.read_text(errors="replace")))
+    try:
+        if not have:
+            self_signed(new, new_key, "agent-bridge client", 3650)   # the token's expiry ends a pairing, not this
+        send["cert"] = (mine if have else new).read_text(encoding="utf-8")
+    except (OSError, ValueError):                     # no openssl here: the server issues a token-only client
+        pass
+    req = urllib.request.Request(url + "/pair", data=json.dumps(send).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
     try:
         try:
+            # no client certificate on this one call: the server does not know it yet and would refuse the handshake
             with _pinned_opener(trial).open(req, timeout=timeout) as r:  # noqa: S310 — verified against the pin only
                 out = json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -508,23 +570,48 @@ def pair_with(pairing: str, timeout: float = 15) -> dict:
         if not isinstance(out, dict) or not isinstance(out.get("token"), str):
             raise A2AError(f"{url}: the pairing answer has no token")
         os.replace(trial, cert)
+        bound = "cert" in send and out.get("cert") == cert_fingerprint(send["cert"])
+        if bound and not have:
+            os.replace(new_key, mine_key)
+            os.replace(new, mine)
+        elif not bound:                               # the new token is not bound: an older certificate must not be
+            mine.unlink(missing_ok=True)              # presented with it (a restarted server would refuse the handshake)
+            mine_key.unlink(missing_ok=True)
     finally:
-        trial.unlink(missing_ok=True)
-    return {"url": url, **{k: out.get(k) for k in ("token", "client", "families", "name")}}
+        for f in (trial, new, new_key):
+            f.unlink(missing_ok=True)
+    expires = out.get("expires")                      # a server's word: anything but a number is no expiry to show
+    return {"url": url, "bound": bound, "expires": expires if isinstance(expires, (int, float)) else None,
+            **{k: out.get(k) for k in ("token", "client", "families", "name")}}
 
 
-def stored_clients(path: Path | None = None) -> dict[str, str | dict]:
-    """The table in its stored form — a `user` client as its bare token, a `peer` one as an object — for a rewrite
-    (`add`, `remove`) that must keep every other client's origin."""
-    return {k: v["token"] if v["origin"] == "user" else v for k, v in client_table(path).items()}
+def stored_clients(path: Path | None = None) -> dict[str, dict]:
+    """The table in its stored form — hashes only, unset fields left out — for a rewrite (`add`, `remove`) that must
+    keep every other client as it is."""
+    return {k: {f: x for f, x in v.items() if x is not None} for k, v in client_table(path).items()}
 
 
-def add_client(name: str, path: Path | None = None, peer: bool | None = None) -> str:
+def migrate_clients(path: Path | None = None) -> bool:
+    """Rewrite a table that still holds a token in clear (the forms before hashing) as hashes; True when it did.
+    `serve` calls it, so a plaintext token does not outlive the next start."""
+    A2A_DIR.mkdir(parents=True, exist_ok=True)
+    with open(A2A_DIR / ".clients.lock", "a") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        if not any(isinstance(v, str) or (isinstance(v, dict) and "token" in v) for v in _raw_clients(path).values()):
+            return False
+        save_clients(stored_clients(path), path)
+    return True
+
+
+def add_client(name: str, path: Path | None = None, peer: bool | None = None, cert: str | None = None,
+               days: int = TOKEN_DAYS) -> str:
     """A new bearer token for `name` — a lowercase slug (letters, digits, `.`, `_`, `-`), so that a2a:<name> is a
     valid board identity and `<topic>/<seq>` task ids stay unambiguous — and never `task<N>`, the identity of a
-    dispatched turn run (`a2a:task<N>`), which would let a client answer as the bridge's own run. `peer` None keeps an
-    existing client's origin (a rotation never promotes a `peer` client to `user`). Read-modify-write under a lock:
-    the server's pairing threads and the CLI may add at once."""
+    dispatched turn run (`a2a:task<N>`), which would let a client answer as the bridge's own run. Only its hash is
+    kept; it stops working after `days` (0: never). `peer` None keeps an existing client's origin (a rotation never
+    promotes a `peer` client to `user`); `cert` None keeps the certificate the client is bound to, "" unbinds it, a
+    PEM binds it (pairing: whatever the client sent). Read-modify-write under a lock: the server's pairing threads
+    and the CLI may add at once."""
     if not CLIENT_NAME.fullmatch(name or ""):
         raise ValueError(f"a client name is a lowercase slug like laptop or bob.example (got {name!r})")
     if TURN_NAME.fullmatch(name):
@@ -533,26 +620,55 @@ def add_client(name: str, path: Path | None = None, peer: bool | None = None) ->
     A2A_DIR.mkdir(parents=True, exist_ok=True)
     with open(A2A_DIR / ".clients.lock", "a") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        was = client_table(path).get(name, {})
         if peer is None:
-            peer = client_table(path).get(name, {}).get("origin") == "peer"
+            peer = was.get("origin") == "peer"
         clients = stored_clients(path)
         token = secrets.token_urlsafe(32)
-        clients[name] = {"token": token, "origin": "peer"} if peer else token
+        clients[name] = {"sha256": token_hash(token), "origin": "peer" if peer else "user"}
+        if days > 0:
+            clients[name]["expires"] = int(time.time()) + days * 86400
+        if cert if cert is not None else was.get("cert"):
+            clients[name]["cert"] = cert or was["cert"]
         save_clients(clients, path)
     return token
 
 
 def authenticate(header: str | None, clients: dict[str, str]) -> str | None:
-    """The client name a `Authorization: Bearer <token>` header proves, or None."""
+    """The client name a `Authorization: Bearer <token>` header proves against {name: sha256 of its token}, or None."""
     if not header or not header.lower().startswith("bearer "):
         return None
     given = header[7:].strip()
     if not given:
         return None
-    for name, token in clients.items():
-        if token and hmac.compare_digest(given.encode(), token.encode()):
+    digest = token_hash(given).encode()
+    for name, known in clients.items():
+        if known and hmac.compare_digest(digest, known.encode()):
             return name
     return None
+
+
+def admit_client(header: str | None, peer_der: bytes | None, path: Path | None = None) -> tuple[str | None, str]:
+    """(client, "") for a request that proves who it is, else (None, why). Three checks, all from the table as it is
+    now: the bearer token's hash; the token's expiry; and — for a client bound to a certificate at pairing — that
+    this TLS connection was made with that certificate's key (`peer_der`: what the handshake verified). A token
+    alone, copied from anywhere, is not that client."""
+    table = client_table(path)
+    name = authenticate(header, {k: v["sha256"] for k, v in table.items()})
+    if name is None:
+        return None, "unauthorized: Authorization: Bearer <token> (bridge-a2a client add <name>)"
+    entry = table[name]
+    if entry["expires"] is not None and entry["expires"] <= time.time():
+        return None, "unauthorized: this token has expired — ask for a new invite and pair again"
+    if entry["cert"] and not (peer_der and hmac.compare_digest(hashlib.sha256(peer_der).hexdigest(),
+                                                               cert_fingerprint(entry["cert"]))):
+        return None, "unauthorized: this client is bound to a certificate this connection did not present — pair again"
+    return name, ""
+
+
+def client_bound(name: str, path: Path | None = None) -> bool:
+    """`name` is bound to a certificate (read again: a client removed since its token was checked is not)."""
+    return bool(client_table(path).get(name, {}).get("cert"))
 
 
 # ----------------------------------------------------------------------------- server: board mapping
@@ -561,7 +677,8 @@ class Config:
                  allow_write: bool = False, max_block: int = 60):
         self.name, self.url, self.families, self.workdir = name, url, list(families), str(workdir)
         self.clients, self.allow_write, self.max_block = dict(clients), allow_write, max_block   # clients: at start;
-        # the handler authenticates against load_clients() per request, so `client add|remove` need no restart
+        # the handler authenticates against the table per request, so `client add|remove` need no restart
+        self.tls = False                                 # set by make_server: this server speaks TLS itself
 
 
 def normalize_origin(url: str) -> str:
@@ -642,6 +759,11 @@ def submit(conn, cfg: Config, client: str, params: Any) -> dict:
     if mode not in ("ask", "plan", "write") or (mode == "write" and not cfg.allow_write):
         raise RpcError(INVALID_PARAMS, "metadata.mode must be ask or plan" + (" or write" if cfg.allow_write else
                                                                               " (this server does not accept write)"))
+    if mode == "write" and cfg.tls and not client_bound(client):
+        # a write run executes build and test commands here: over the network it is taken only from a client that
+        # proved its key, never from a token alone (behind an SSH tunnel — no TLS here — the tunnel is that proof)
+        raise RpcError(INVALID_PARAMS, "metadata.mode write needs a client bound to a certificate — pair again "
+                                       "(bridge-a2a invite / pair)")
     shape = " ".join(str(meta.get("shape") or "text").split()) or "text"
     topic = topic_for(client)
     context = msg.get("contextId") or params.get("contextId")
@@ -850,29 +972,41 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "a small JSON body with a plain Content-Length"}, close=True)
             return
         try:
-            code = json.loads(self.rfile.read(int(raw_len)).decode("utf-8")).get("code")
-            client, peer = pair_claim(code if isinstance(code, str) else "")
+            body = json.loads(self.rfile.read(int(raw_len)).decode("utf-8"))
+            code, pem = body.get("code"), body.get("cert")
+            # the client's own certificate, checked before the code is spent: a malformed one costs no pairing
+            fp = None
+            if pem is not None:
+                fp = cert_fingerprint(pem if isinstance(pem, str) else "")
+                pem = PEM_RE.search(pem).group(0) + "\n"     # the one certificate, nothing a client appended to it
+                ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)   # it parses as X.509
+            client, peer, days = pair_claim(code if isinstance(code, str) else "")
         except RpcError as exc:
             self._send(403, {"error": exc.message}, close=True)
             return
-        except (TimeoutError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-            self._send(400, {"error": "a JSON object {\"code\": \"XXXX-XXXX\"}"}, close=True)
+        except (TimeoutError, UnicodeDecodeError, ValueError, AttributeError, ssl.SSLError):
+            self._send(400, {"error": "a JSON object {\"code\": \"XXXX-XXXX\", \"cert\": \"<PEM, optional>\"}"},
+                       close=True)
             return
-        token = add_client(client, peer=peer)            # pairing again rotates the token; the origin is kept
+        if pem:
+            # the handshake accepts this certificate from now on; which client it proves is checked per request
+            self.server.tls.load_verify_locations(cadata=pem)   # type: ignore[attr-defined]
+        # pairing again rotates the token and keeps the origin; the binding is what this pairing sent, or none
+        token = add_client(client, peer=peer, cert=pem or "", days=days)
         if not getattr(self.server, "quiet", False):
-            print(f"[a2a] paired client {client}", file=sys.stderr)
-        self._send(200, {"token": token, "client": client, "families": self.cfg.families, "name": self.cfg.name},
-                   close=True)
+            print(f"[a2a] paired client {client}" + ("" if pem else " (no certificate: token only)"), file=sys.stderr)
+        self._send(200, {"token": token, "client": client, "families": self.cfg.families, "name": self.cfg.name,
+                         "expires": client_table().get(client, {}).get("expires"), "cert": fp}, close=True)
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path == "/pair":
             self._pair()
             return
         # the token table is read per request: `bridge-a2a client add|remove` takes effect without a restart
-        client = authenticate(self.headers.get("Authorization"), load_clients())
+        peer_der = self.connection.getpeercert(binary_form=True) if isinstance(self.connection, ssl.SSLSocket) else None
+        client, why = admit_client(self.headers.get("Authorization"), peer_der)
         if client is None:
-            self._send(401, {"error": "unauthorized: Authorization: Bearer <token> (bridge-a2a client add <name>)"},
-                       {"WWW-Authenticate": "Bearer"})
+            self._send(401, {"error": why}, {"WWW-Authenticate": "Bearer"})
             return
         raw_len = self.headers.get("Content-Length")
         if self.headers.get("Transfer-Encoding") or raw_len is None:
@@ -957,9 +1091,19 @@ def make_server(cfg: Config, bind: str, port: int, quiet: bool = False, conn_tim
     srv.quiet = quiet  # type: ignore[attr-defined]
     srv.conn_timeout = conn_timeout  # type: ignore[attr-defined]
     srv.slots = threading.BoundedSemaphore(max(1, max_connections))
+    cfg.tls = bool(cert)
     if cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
+        # a client may present the certificate it was bound to at pairing (docs/FEDERATION.md §9): optional, so a
+        # token-only client still connects; each bound certificate is its own trust anchor, and a stranger's fails
+        # the handshake. Which client a certificate proves is admit_client's check, per request
+        ctx.verify_mode = ssl.CERT_OPTIONAL
+        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+        for entry in client_table().values():
+            if entry["cert"]:
+                ctx.load_verify_locations(cadata=entry["cert"])
+        srv.tls = ctx  # type: ignore[attr-defined]
         # do_handshake_on_connect=False: accept() hands back an un-handshaken socket and Handler.setup finishes it
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     return srv
@@ -983,14 +1127,17 @@ def _opener_for(url: str):
     pem = pinned_cert_path(url) if url.startswith("https://") else None
     if pem is None or not pem.is_file():
         return _OPENER
-    return _pinned_opener(pem)
+    return _pinned_opener(pem, client_cert_paths(url))
 
 
-def _pinned_opener(pem: Path):
+def _pinned_opener(pem: Path, client: tuple[Path, Path] | None = None):
     """An opener whose only trust anchor is `pem` — a self-signed server certificate, or a CA-issued leaf (partial
-    chain: the pinned leaf itself is the anchor, whatever issued it)."""
+    chain: the pinned leaf itself is the anchor, whatever issued it). `client`: the (certificate, key) pairing made
+    for that server, presented when both files exist — to the pinned server only."""
     ctx = ssl.create_default_context(cafile=str(pem))
     ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    if client and all(f.is_file() for f in client):
+        ctx.load_cert_chain(str(client[0]), str(client[1]))
     return urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}),
                                        urllib.request.HTTPSHandler(context=ctx))
 # states the client stops polling on: terminal ones, and the ones where the remote waits for a person, not for time
