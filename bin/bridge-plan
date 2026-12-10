@@ -85,6 +85,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Installed as a Claude Code plugin, the subagents in agents/ are namespaced `agent-bridge:peer-*`
 SUBAGENT = "agent-bridge:" if "/.claude/plugins/" in str(Path(__file__).resolve()) else ""
+NOT_RESUMED = "not resumed: another directory, past the resume window, or no session for this peer"
 import boardlib  # noqa: E402
 from bridgelib import evidence, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
 from bridgelib import grill as grill_plan  # noqa: E402
@@ -481,8 +482,12 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
                                        query=request, limit=3)
     live_matches = _live_peers_matching(workdir, role=primary_role, family_name=primary_peer)
 
-    # Build ready-to-run command carrying specialist model, role, skill, fetch, and matched continuity conv
-    top_conv = convs[0] if (convs and convs[0]["same_dir"] and convs[0]["sessions"].get(primary_peer)) else None
+    # Build ready-to-run command carrying specialist model, role, skill and fetch; a matched thread is continued only
+    # while it is resumable (runner.CONV_RESUME_WINDOW), otherwise the task opens a fresh session (user, 2026-12-08)
+    for c in convs:
+        c["resumable"] = runner.resumable(c, primary_peer)
+    # only a direct command carries --conv; a higher score past the window must not hide a resumable thread
+    top_conv = next((c for c in convs if c["resumable"]), None) if form == "direct" else None
     if form == "direct":
         parts = ["ask-agent", primary_peer, "-m", specialist.get("mode", "ask"), "-d", workdir]
         if specialist.get("role"):
@@ -494,8 +499,6 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
         parts += ["--kind", chosen_kind]
         if top_conv:
             parts += ["--conv", top_conv["conv"]]
-        else:
-            parts.append("--conv-auto")
         cmd = shlex.join(parts) + ' "<prompt>"'
     elif form == "panel":
         roles_arg = ",".join(f"{r}={p}" for r, p, _ in picks if p) or book.get("panel_roles", "")
@@ -519,6 +522,7 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
         "specialist": specialist,
         "continuity": {
             "matching_convs": convs,
+            "conv": top_conv,
             "live_peers": live_matches,
         },
         "warnings": warnings,
@@ -566,9 +570,10 @@ def route_cmd(o) -> int:
     if convs:
         for c in convs:
             sess = ",".join(f"{k}:{str(v)[:8]}" for k, v in c["sessions"].items())
-            print(f"reuse conv {c['conv']} (turns={c['turns']}, sessions={sess}, {', '.join(c['reasons'])})")
+            used = "" if c is res["continuity"].get("conv") else f" — {NOT_RESUMED}"
+            print(f"reuse conv {c['conv']} (turns={c['turns']}, sessions={sess}, {', '.join(c['reasons'])}){used}")
     else:
-        print("reuse conv (none matching in this workspace — `--conv-auto` will start a fresh named thread)")
+        print("reuse conv (none matching in this workspace — the task opens a fresh session)")
     for lp in res["continuity"]["live_peers"]:
         print(f"live peer  {lp['identity']} room={lp['room']} role={lp['role']} status={lp['status']} ({lp['match']})")
     for w in res["warnings"]:
@@ -603,6 +608,7 @@ def plan(o) -> int:
     form = book.get("form", "direct")
     card = None
     picks, roles, gap = [], "", ""
+    resumed = None   # the thread a direct command continues, if one is inside the resume window
     if form == "panel" or (adjud and book.get("panel_roles")):
         form = "panel"
         cutoff = time.time() - ROSTER_DAYS * 86400
@@ -649,9 +655,10 @@ def plan(o) -> int:
             parts.append("--allow-fetch")
         parts += ["--kind", kind]
         matched = runner.find_matching_convs(o.dir, kind=kind, peer=peer, role=route_info.get("role", ""),
-                                             query=o.request, limit=1)
-        if matched and matched[0]["same_dir"] and matched[0]["sessions"].get(peer):
-            parts += ["--conv", matched[0]["conv"]]
+                                             query=o.request, limit=3)
+        resumed = next((c for c in matched if runner.resumable(c, peer)), None)
+        if resumed:
+            parts += ["--conv", resumed["conv"]]
         cmd = shlex.join(parts) + ' "<prompt>"'
         via = f'Agent(subagent_type="{SUBAGENT}peer-ask", prompt="peer={peer} mode={route_info["mode"]} dir={o.dir} timeout=420 — <prompt>")'
     print(f"playbook   {kind} — {book.get('summary', '')}")
@@ -680,10 +687,9 @@ def plan(o) -> int:
     print(f"command    {cmd}")
     print(f"from claude {via}")
     if form == "direct":
-        convs = runner.find_matching_convs(o.dir, kind=kind, peer=peer, role=book.get("role", ""),
-                                           query=o.request, limit=2)
-        for c in convs:
-            print(f"reuse conv {c['conv']} (turns={c['turns']}, {', '.join(c['reasons'])})")
+        for c in matched:   # the rows the command was chosen from
+            used = "" if resumed and c["conv"] == resumed["conv"] else f" — {NOT_RESUMED}"
+            print(f"reuse conv {c['conv']} (turns={c['turns']}, {', '.join(c['reasons'])}){used}")
     if form == "fix-flow":
         print(f"agreement  written by bridge-fix at decide → {card} — rule with `bridge-fix decide {name}`")
     elif level != "routine" and session_card_form_home(form):

@@ -53,7 +53,7 @@ from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_di
                             LIBRARY_VAR, TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
 from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, end_left_claimed,  # noqa: E402
                               execute, find_matching_convs,
-                              list_convs, load_role, print_parsed, protocol, resolve_depth)
+                              list_convs, load_role, print_parsed, protocol, resolve_depth, resumable)
 
 # a prompt that leans on an earlier turn; sent with no --conv/--session it reaches a fresh session that has none of
 # it (the 2026-11-15 stale card began as such a follow-up)
@@ -315,12 +315,12 @@ def main() -> int:
         return 2
 
     if o.conv_auto and not o.conv and not o.session:
-        matches = find_matching_convs(o.dir, kind=o.kind, peer=agent.name, role=o.role, query=prompt, limit=1)
-        top = matches[0] if matches else None
-        # High-confidence reuse guard: must share exact dir AND have a saved session for this peer AND match kind or >=70 score
-        if top and top["same_dir"] and top["sessions"].get(agent.name) and (
-            (o.kind and top["kind"] == o.kind) or top["score"] >= 70
-        ):
+        matches = find_matching_convs(o.dir, kind=o.kind, peer=agent.name, role=o.role, query=prompt, limit=3)
+        # High-confidence reuse guard: same dir, a saved session for this peer, touched within the resume window,
+        # AND the same kind or a >=70 score — the best such row, not merely the best-scored one
+        top = next((m for m in matches if resumable(m, agent.name)
+                    and ((o.kind and m["kind"] == o.kind) or m["score"] >= 70)), None)
+        if top:
             o.conv = top["conv"]
             print(f"[bridge] conv=auto → resuming '{o.conv}' ({', '.join(top['reasons'])})", file=sys.stderr)
         else:

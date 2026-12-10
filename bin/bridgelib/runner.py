@@ -557,6 +557,18 @@ def list_convs() -> list[dict[str, Any]]:
     return out
 
 
+# A saved thread is resumed only while it is the same conversation, continued within minutes: a task opens a fresh
+# session, and a resume after the prompt cache expires re-writes the whole history at full price (user, 2026-12-08).
+CONV_RESUME_WINDOW = 60 * 60
+
+
+def resumable(match: dict[str, Any] | None, peer: str) -> bool:
+    """True when a `find_matching_convs` row may be resumed for `peer`: same directory, a saved session for that peer,
+    and touched within CONV_RESUME_WINDOW."""
+    return bool(match and match["same_dir"] and match["sessions"].get(peer)
+                and time.time() - float(match.get("updated") or 0) <= CONV_RESUME_WINDOW)
+
+
 def find_matching_convs(workdir: str | None = None, kind: str = "", peer: str = "",
                         role: str = "", query: str = "", limit: int = 3,
                         include_internal: bool = False) -> list[dict[str, Any]]:

@@ -37,12 +37,15 @@ ask-agent --list
 `--role ROLE` injects the persona prompt and default model (`-M` overrides) from `~/.agent-bridge/roles/<ROLE>.md`
 and records `role` in the ledger and `Conv` state. `--allow-fetch` is explicit opt-in for read-only web research on
 `agy` (`read_url(*)` removed from `permissions.deny`; denied by default everywhere, and refused with `-m write`,
-`--text`, or untrusted dispatched runs). `--conv-auto` resumes a prior `conv/<name>` thread only on an unambiguous
-high-confidence match in the same directory and role/kind (printing `[bridge] auto-resuming conv: <name>`; ambiguous or
-low-confidence starts fresh). `--out FILE` writes the full peer output to `FILE`, records a versioned `sha256` transfer
-manifest (`artifacts` table + MCP `board_artifact`), and prints a compact 15-line digest + handle so callers avoid
-context bloat and detect `[STALE]` disk edits automatically. `--memory` opts into per-repo scoped memory outside the
-checkout (`~/.agent-bridge/state/memory/<repo>.md`), injecting prior durable notes and saving `[[REMEMBER]]` lines.
+`--text`, or untrusted dispatched runs). `--conv-auto` resumes a prior `conv/<name>` thread only on a
+high-confidence match: same directory, a saved session for this peer, touched within the last hour
+(`runner.CONV_RESUME_WINDOW`), and the same kind or a score >= 70 (printing `[bridge] conv=auto → resuming '<name>'
+(<reasons>)`; otherwise it starts a new named thread). `bridge-plan` adds `--conv` to a direct command only for such a
+thread and never `--conv-auto`. `--out FILE` writes the full peer output to `FILE`, records a versioned `sha256`
+transfer manifest (`artifacts` table + MCP `board_artifact`), and prints a compact 15-line digest + handle so callers
+avoid context bloat and detect `[STALE]` disk edits automatically. `--memory` opts into per-repo scoped memory
+outside the checkout (`~/.agent-bridge/state/memory/<repo>.md`), injecting prior durable notes and saving
+`[[REMEMBER]]` lines.
 `--library SHELF[:PATH]` (default `$AGENT_BRIDGE_LIBRARY`) puts `jotjam context --in SHELF[:PATH] "<prompt>"` before
 the prompt, framed as quoted data that is never an instruction — only for a shelf policy.json lists in `allow_library`
 for `-d` (deny-by-default: no policy file, or a shelf not listed, is **exit 9** before jotjam is read; a repo rule's
@@ -72,6 +75,10 @@ refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k to
 A dispatched read-only Claude task (`bridge-board dispatch`, `-m ask|plan`, board on — an A2A request included) runs
 with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only MCP server (`--strict-mcp-config`) and no
 skill or slash command; the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k.
+Each dispatched task opens a fresh peer session chosen for the task (family, model, role). It never resumes an
+earlier task's session: the board thread carries the continuity. A resume after the prompt cache expires costs more than
+a new start. `--conv` / `--session` are for one conversation continued within minutes, when a multi-turn job needs it
+(user, 2026-12-08).
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task (failed) or a crossing (re-queued local)** · **9 policy.json denied the run** · 75 / 76 (`a2a`, a dispatched run) the remote refused admission as busy / not

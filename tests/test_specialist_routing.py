@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -139,7 +140,7 @@ class SpecialistRoutingAndContinuity(unittest.TestCase):
             "model": "gemini-4-neon-high",
             "sessions": {"agy": "agy-prev-777"},
             "turns": 1,
-            "updated": 9999999999,
+            "updated": int(time.time()),
             "last_prompt": "research A2A streaming",
         }))
         env = {**os.environ, "HOME": str(self.root / "home_for_cli"),
@@ -158,6 +159,43 @@ class SpecialistRoutingAndContinuity(unittest.TestCase):
         self.assertTrue(data["allow_fetch"])
         self.assertIn("--resume", data["argv"])
         self.assertIn("agy-prev-777", data["argv"])
+
+        # the same thread two hours later is past the resume window: --conv-auto starts a new one, no session
+        state = json.loads((conv_dir / "state.json").read_text())
+        (conv_dir / "state.json").write_text(json.dumps({**state, "updated": int(time.time()) - 2 * 3600}))
+        p = subprocess.run(
+            [str(BIN / "ask-agent"), "agy", "-d", str(self.work), "--role", "web-researcher",
+             "--kind", "web-research", "--conv-auto", "--no-board", "--dry-run", "follow up on A2A streaming"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertNotEqual(data["conv"], "research-a2a")
+        self.assertIsNone(data["session"])
+        self.assertIn("starting new thread", p.stderr)
+
+    def test_a_new_task_opens_a_fresh_session_unless_its_thread_is_inside_the_resume_window(self):
+        c = runner.Conv("a2a-spec-research")
+        c.record("caller", "agy", "Check A2A spec", session="agy-sess-111", peer="agy",
+                 meta={"dir": str(self.work), "kind": "web-research", "role": "web-researcher",
+                       "last_prompt": "Check A2A protocol SSE streaming"})
+        plan = _load("bridge-plan")
+        with mock.patch.object(ADAPTERS["agy"], "resolve", return_value="/usr/local/bin/agy"):
+            fresh = plan.route_plan("research A2A streaming details", str(self.work))["command"]
+            c.state["updated"] = int(time.time()) - 2 * 3600
+            c.state_path.write_text(json.dumps(c.state))
+            stale = plan.route_plan("research A2A streaming details", str(self.work))["command"]
+        self.assertIn("--conv a2a-spec-research", fresh)
+        self.assertNotIn("--conv", stale)            # neither the old thread nor --conv-auto: a fresh session
+
+        # a newer thread inside the window is continued even when the old one scores higher
+        newer = runner.Conv("a2a-followup")
+        newer.record("caller", "agy", "one more", session="agy-sess-222", peer="agy",
+                     meta={"dir": str(self.work), "last_prompt": "unrelated words"})
+        with mock.patch.object(ADAPTERS["agy"], "resolve", return_value="/usr/local/bin/agy"):
+            res = plan.route_plan("research A2A streaming details", str(self.work))
+        self.assertEqual(res["continuity"]["matching_convs"][0]["conv"], "a2a-spec-research")
+        self.assertIn("--conv a2a-followup", res["command"])
 
 
 class DirectSpecialistFallback(unittest.TestCase):
