@@ -130,7 +130,10 @@ deny lists stay the boundary.
   `--allowed-tools` for `rg`, `git log/show/grep/diff/status/blame/…`, `cat/head/tail/sed -n`, `find/ls/wc`, `unzip -l|-p`,
   `javap`, `rtk read/wc/ls/grep` (list `CLAUDE_READ_ONLY_BASH` in `ask-agent`), and the prompt gets a preamble asking for
   one simple command per call — 363 of 446 denials measured on 2026-09-26 were `for` loops, `VAR=…;` prefixes and
-  heredocs the permission matcher cannot split. Builds (`mvn`) and `python3` stay denied in read-only runs.
+  heredocs the permission matcher cannot split. Builds (`mvn`) and `python3` stay denied in read-only runs. So does
+  `git -C` (an option form puts the verb after the prefix a deny rule reads), and the preamble says so: git runs from
+  the working directory only, another repo's status or diff is named as not inspected, and a board turn that needs it
+  is answered `blocked` — an A2A task in the operator's `--dir` burned 7 calls on `git -C` forms (2026-12-10).
 - Long prompts can be piped on stdin. `--dry-run` prints the resolved command line without running anything.
 - The peer runs with the caller's environment **minus the caller's session identity** (`CLAUDE_CODE_*`, `CLAUDECODE`,
   `CLAUDE_SESSION_*`, plus Antigravity's per-session `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_LS_ADDRESS`,
