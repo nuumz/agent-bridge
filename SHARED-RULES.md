@@ -48,7 +48,11 @@ the prompt, framed as quoted data that is never an instruction — only for a sh
 for `-d` (deny-by-default: no policy file, or a shelf not listed, is **exit 9** before jotjam is read; a repo rule's
 list replaces `defaults`', so `[]` turns it off there), never to a remote peer (exit 9), and not read for a task
 `bridge-board dispatch` runs (`AGENT_BRIDGE_TASK` set; a `bridge-plan wake --run` run inherits your env and reads
-it). Nothing found, or no jotjam, runs the peer without notes and says so as `[bridge] library: …`. The vendor of
+it). Nothing found, or no jotjam, runs the peer without notes and says so as `[bridge] library: …`. So does a scope
+that came from `$AGENT_BRIDGE_LIBRARY` and may not go to this peer (a shelf not listed, a remote peer): a standing
+default never stops a run, only the flag is refused with exit 9; the run names the scope as `(from
+$AGENT_BRIDGE_LIBRARY)`. Notes that push the prompt past `max_prompt_bytes` are dropped and the peer runs without
+them — a task that is itself past the cap is still exit 9. The vendor of
 the peer sees the notes, and a board run's answer that quotes them lands on the board.
 Optional `~/.agent-bridge/policy.json` (`bridgelib/policy.py`) enforces per-repo vendor egress (`allow_peers`,
 `deny_peers`, `deny_modes`, `allow_fetch`, `max_prompt_bytes`, `allow_library`; a repo rule's deny lists add to
@@ -1003,13 +1007,16 @@ the precedents and the settle flag — never an earlier planner reply. **Precede
 `decision` on a card the planner posted is a `ruling` ledger row, offered to later plans in the same resolved dir (≤10,
 ≤3000 bytes, newest first, never a plan's own); an `add`/`drop`/`next`/`accept` op that acts on one carries
 `"precedent": "<id>"` instead of a card (an id not offered refuses the batch), and every use is shown — one notice card
-per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling. `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused inside
+per precedent per wake naming each op that used it — that neither stops `--loop` nor becomes a ruling, and is not
+listed among the open cards of a later wake's prompt (it waits on the user, never on the planner). `bridge-plan ruling list [-d DIR]` / `ruling revoke <id>` (refused inside
 a bridged run — the hop marker or a registered ancestor); a revoked ruling is never offered again. `bridge-plan ruling
 export <shelf[:folder]> [-d DIR]` (refused the same way) writes each ruling into the jotjam knowledge library once,
 by `jotjam add`, as a decision note `<scope>/decisions/<date>-<slug of the question>-<id>` — the answer is the user's, the question, options and
 recommendation the planner's — and a later revoke once as a section of that note; a `ruling_exported` /
 `ruling_revoke_exported` ledger row records each, a ruling revoked before it was exported is never written, and a note
-jotjam refuses is named on stderr, exit 1, and tried again by the next export; so is a note written whose ledger row
+jotjam refuses is named on stderr with jotjam's own reason, exit 1, and tried again by the next export (a code no
+glossary defines passes once the shelf's `glossary.md` defines it — the export never strips it); so is a note
+written whose ledger row
 then fails (or a run killed between the two), which leaves that note an identical second section. bridge-fix rulings
 are not recorded (peer-written text). **Status** is derived, first match wins: dropped · done
 (accepted, or a work row `ok`) · running (a live pid with the run's delimited tag) · denied · failed/lost (a spawn with

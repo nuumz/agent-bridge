@@ -2178,6 +2178,10 @@ class Precedents(PlanCase):
         [w] = [w for w in self.wakes("y") if json.loads(w["ops"] or "[]")][-1:]
         self.assertEqual({op["op"] for op in json.loads(w["ops"])}, {"drop"})       # kept as `notice`, no card op
         self.assertEqual({op["notice"] for op in json.loads(w["ops"])}, {notices[0]["seq"]})
+        self.assertEqual(self.wake(ops(), name="y")[0], 0)
+        open_cards = json.loads(self.prompts()[-1].split("## Open cards (this plan's, waiting on the user)\n", 1)[1]
+                                .split("\n", 1)[0])
+        self.assertNotIn(notices[0]["seq"], [c["seq"] for c in open_cards], "a notice waits on the user, not the planner")
         boardlib.post(self.conn(), self.tid("y"), "user:tester", "1", "decision", reply_to=notices[0]["seq"])
         self.wake(ops(), name="y")
         self.assertEqual(len(self.rulings()), 1, "a reply to a notice is no ruling")

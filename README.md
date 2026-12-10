@@ -277,7 +277,7 @@ skill packs in `work-skills.local/` (also ignored).
 | Variable | Effect |
 |---|---|
 | `AGENT_BRIDGE_LANG` | reply language when no request text is at hand (default `English`); otherwise the reply follows the request — Thai script → Thai, anything else → English |
-| `AGENT_BRIDGE_LIBRARY` | default for `ask-agent --library SHELF[:PATH]`: jotjam notes for the prompt go to the peer, only for a shelf `policy.json` lists in `allow_library` for the run's dir (exit 9 otherwise), never to a remote peer; the peer's vendor sees them |
+| `AGENT_BRIDGE_LIBRARY` | default for `ask-agent --library SHELF[:PATH]`: jotjam notes for the prompt go to the peer, only for a shelf `policy.json` lists in `allow_library` for the run's dir, never to a remote peer; where this default may not go the run continues without notes (the flag itself is exit 9); the peer's vendor sees them |
 | `BRIDGE_DOC_ROOTS` | `os.pathsep`-separated markdown trees that `bridge-plan learn` scans for peer-review rows; unset → the directories the window's runs ran in (`dir` on run rows) and the repository `learn` is called from |
 
 ## Development
