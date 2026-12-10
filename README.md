@@ -242,7 +242,7 @@ A client sees only its own topic, never chooses the directory, and gets `write` 
 | Command | Purpose |
 |---|---|
 | `ask-agent`, `ask-claude`, `ask-cursor`, `ask-copilot`, `ask-codex`, `ask-agy` | run one task on a peer; `--conv` threads, `-w` worktree, `--dry-run` |
-| `bridge-plan` | pick a playbook for a request, prepare its session card, learn from the outcome ledger; `target`: which live session a handoff goes to, by topic; `goal`/`item`/`accept`/`wake`: a goal worked in wakes — a stateless planner over a checklist in `board.db` that prints the next runs, or with `wake --run [--loop] [--detach]` starts them, waits and wakes again until done or stuck; `item add --criterion [--verify CMD]`: an acceptance criterion the goal waits on; `ruling list`/`revoke`: your card decisions that later plans in the same dir act on, each use shown ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)) |
+| `bridge-plan` | pick a playbook for a request, prepare its session card, learn from the outcome ledger; `target`: which live session a handoff goes to, by topic; `goal`/`item`/`accept`/`wake`: a goal worked in wakes — a stateless planner over a checklist in `board.db` that prints the next runs, or with `wake --run [--loop] [--detach]` starts them, waits and wakes again until done or stuck; `item add --criterion [--verify CMD]`: an acceptance criterion the goal waits on; `ruling list`/`revoke`: your card decisions that later plans in the same dir act on, each use shown ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)); `ruling export <shelf[:folder]>`: the same decisions written once into the [jotjam](https://github.com/khumbal/jotjam) knowledge library, where any agent finds them |
 | `bridge-panel` | role-based multi-peer review with a leader and cross-examination |
 | `bridge-work` | implement → verify → review → fix loop in an isolated worktree; the reviewer's `BRIDGE_VERDICT=APPROVE\|REVISE` line decides the loop; `--settle` keeps a read-only round that records what is done and what remains |
 | `bridge-fix` | analyze → human decision → fix, as one resumable flow |
@@ -277,6 +277,7 @@ skill packs in `work-skills.local/` (also ignored).
 | Variable | Effect |
 |---|---|
 | `AGENT_BRIDGE_LANG` | reply language when no request text is at hand (default `English`); otherwise the reply follows the request — Thai script → Thai, anything else → English |
+| `AGENT_BRIDGE_LIBRARY` | default for `ask-agent --library SHELF[:PATH]`: jotjam notes for the prompt go to the peer, only for a shelf `policy.json` lists in `allow_library` for the run's dir (exit 9 otherwise), never to a remote peer; the peer's vendor sees them |
 | `BRIDGE_DOC_ROOTS` | `os.pathsep`-separated markdown trees that `bridge-plan learn` scans for peer-review rows; unset → the directories the window's runs ran in (`dir` on run rows) and the repository `learn` is called from |
 
 ## Development

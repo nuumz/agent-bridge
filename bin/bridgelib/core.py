@@ -276,6 +276,7 @@ def detach(log: Path) -> None:
 
 IDENTITY_VAR = "AGENT_BRIDGE_IDENTITY"
 TASK_VAR = "AGENT_BRIDGE_TASK"
+LIBRARY_VAR = "AGENT_BRIDGE_LIBRARY"   # ask-agent --library default: the jotjam scope whose notes go to the peer
 BOARD_TOOLS = "mcp__bridge"            # Claude Code permission rule: every tool of the bridge MCP server
 GIT_DENY = ("git commit", "git push", "git tag")
 # verbs that move or discard uncommitted work. SHARED-RULES §4 lets a write-mode peer share the caller's checkout for

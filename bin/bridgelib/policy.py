@@ -59,7 +59,7 @@ def load_policy() -> dict[str, Any] | None:
     return data
 
 
-_LIST_KEYS = ("allow_peers", "deny_peers", "allow_modes", "deny_modes")
+_LIST_KEYS = ("allow_peers", "deny_peers", "allow_modes", "deny_modes", "allow_library")
 _BOOL_KEYS = ("allow_fetch", "deny_fetch")
 
 
@@ -203,6 +203,25 @@ def evaluate(peer: str, workdir: str, mode: str = "ask", *, allow_fetch: bool = 
             return False, f"prompt size ({prompt_bytes} bytes) exceeds max_prompt_bytes ({int(max_bytes)})", details
 
     return True, "policy-allow", details
+
+
+def library_allowed(shelf: str, workdir: str) -> tuple[bool, str]:
+    """Whether notes of the jotjam `shelf` may go into a peer's prompt for `workdir`. Deny-by-default, unlike
+    `evaluate`: only a shelf listed in `allow_library` passes, and a matched repo rule replaces the defaults' list
+    as it does `allow_peers` (so `[]` there turns the library off for that repo)."""
+    try:
+        pol = load_policy()
+    except ValueError as exc:
+        return False, str(exc)
+    if pol is None:
+        return False, f"no policy file ({policy_file()}): a shelf goes to a peer only when allow_library lists it"
+    defaults = pol.get("defaults") if isinstance(pol.get("defaults"), dict) else {}
+    matched_repo, repo_rule = _match_repo_rule(pol.get("repos") or {}, workdir)
+    allowed = {**defaults, **repo_rule}.get("allow_library")
+    scope = f"repo {matched_repo}" if matched_repo else "defaults"
+    if not isinstance(allowed, list) or shelf not in allowed:
+        return False, f"shelf `{shelf}` is not in allow_library ({allowed or []}) for {scope}"
+    return True, f"allow_library for {scope}"
 
 
 def provider_fingerprint(workdir: str = "", blocked: Callable[[str], str | None] | None = None) -> dict[str, dict[str, Any]]:

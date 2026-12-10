@@ -183,6 +183,15 @@ def _with_live(row: dict, live: dict | None) -> None:
         row["rc"], row["rc_source"] = live["rc"], "live"
 
 
+def strip_library(prompt: str) -> str:
+    """A saved prompt without its `--library` block (runner._library_block): the notes are quoted data, not the task,
+    so their words never pick a run's kind, role or cited roots. The block opens a line and its body is indented, so
+    the block's only column-0 `)` is its own; a task that quotes such a block at a line start loses that quote here,
+    which only touches the ledger's kind and role, never the run."""
+    return re.sub(r"^\(Notes from the user's knowledge library \(.*?\n\)\n\n", "", prompt, count=1,
+                  flags=re.S | re.M)
+
+
 def backfill() -> tuple[int, int]:
     """Rebuild the ledger from ~/.agent-bridge/state/runs and panel/ — used once to seed learning from history."""
     books = load_playbooks()
@@ -192,7 +201,7 @@ def backfill() -> tuple[int, int]:
     panel_kind: dict[str, str] = {}
     for d in sorted((STATE / "panel").iterdir()) if (STATE / "panel").is_dir() else []:
         for p in sorted(RUNS.glob("*-claude.prompt.txt")):
-            t = p.read_text(errors="replace")
+            t = strip_library(p.read_text(errors="replace"))
             if f"Panel `{d.name}`" in t and "Problem from the user" in t:
                 ranked = classify(t.split("Problem from the user:", 1)[1][:2000], books)
                 panel_kind[d.name] = ranked[0][0] if ranked else "other"
@@ -205,6 +214,7 @@ def backfill() -> tuple[int, int]:
         if m.group(3) == "copilot":
             # Capability/instruction metadata is not the task and must not match playbook triggers.
             prompt = re.sub(r"^\(Bridge workspace bootstrap\n.*?\)\n\n", "", prompt, count=1, flags=re.S)
+        prompt = strip_library(prompt)
         panel = re.search(r"Panel `([^`]+)`", prompt)
         first = p.with_name(p.name.replace(".prompt.txt", ".json"))
         recovered = first.with_name(first.name.replace(".json", ".recover.json"))
@@ -254,7 +264,7 @@ def backfill() -> tuple[int, int]:
         ts = int(time.mktime(time.strptime(when.group(1), "%Y-%m-%d %H:%M"))) if when else int(d.stat().st_mtime)
         prob = ""
         for p in sorted(RUNS.glob("*-claude.prompt.txt")):
-            t = p.read_text(errors="replace")
+            t = strip_library(p.read_text(errors="replace"))
             if f"Panel `{d.name}`" in t and "Problem from the user" in t:
                 prob = t.split("Problem from the user:", 1)[1][:2000]
                 break
@@ -266,7 +276,8 @@ def backfill() -> tuple[int, int]:
                     "rc": 0 if rep.is_file() else 4,
                     "fix": (d / "patch.md").is_file(), "backfilled": True})
         _with_live(out[-1], known.get(("panel", d.name)))
-    # rows of other types (work, fix, verdict, blocked, shape_miss, closed, taken, ruling, ruling_revoked) and
+    # rows of other types (work, fix, verdict, blocked, shape_miss, closed, taken, ruling, ruling_revoked,
+    # ruling_exported, ruling_revoke_exported) and
     # bridge-live turns have no source on disk to rebuild from (a verdict is a human count), and neither has a run or
     # panel whose log or dir `bridge-panel gc`
     # already deleted (most of a month's rows) — carry them all over: a rebuild replaces every row of what it rebuilds,

@@ -182,7 +182,10 @@ class Claude(Adapter):
         return ("(Headless read-only run: a denied command cannot be approved, so use ONE simple command per Bash call — "
                 "no `for` loops, no `VAR=…;` prefixes, no `&&` chains, no python heredocs. Pre-approved: rg, git "
                 "log/show/grep/diff/blame, cat/head/tail/sed -n, find, ls, wc, unzip -l/-p, javap, rtk read. Builds (mvn), "
-                "scripts (python3) and file writes are not — do not attempt them; say what you could not check instead.)\n\n")
+                "scripts (python3) and file writes are not — do not attempt them; say what you could not check instead. "
+                "Run git from the working directory, never `git -C` (refused even for a read): another repo's status "
+                "or diff cannot be read from here — do not try other forms; name the repo you could not inspect, and on "
+                "a board turn that needs it reply `blocked`.)\n\n")
 
     def parse(self, raw):
         obj = last_json(raw)

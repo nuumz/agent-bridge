@@ -63,6 +63,12 @@ class ClaudeResume(unittest.TestCase):
         for o in (self.opts(session="abc"), self.opts(cont=True)):
             self.assertNotIn("--name", claude.argv(o, "q"))
 
+    def test_the_read_only_preamble_steers_git_off_dash_c_and_another_repo(self):
+        text = ADAPTERS["claude"].preamble(self.opts())
+        self.assertIn("never `git -C`", text)            # the allow rules are prefixes: `git -C <dir> log` is refused
+        self.assertIn("reply `blocked`", text)           # a turn that needs another repo's status says so at once
+        self.assertNotIn("git -C", ADAPTERS["claude"].preamble(self.opts(mode="write")))
+
 
 if __name__ == "__main__":
     unittest.main()
