@@ -29,10 +29,19 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 ```bash
 ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
           [--role ROLE] [--allow-fetch] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
-          [--deny tool]... [-c | --session id]
+          [--deny tool]... [-c | --session id] [--effort LEVEL] [--max-budget USD] [--schema JSON|FILE]
           [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
 ```
+
+`--effort low|medium|high|xhigh|max`, `--max-budget USD` and `--schema JSON|FILE` are flags of the peer's own CLI
+(the option table below): a peer without the flag refuses the run with exit 2, since a run without it is not the run that was asked
+for. `--effort` defaults to the role's `effort:` (`--role`) on a peer that has the flag. `--max-budget` stops the run
+once it has spent that much at API list price — this run's own spend, not what the session it resumes cost before;
+it is checked after a turn, so the last turn may pass it, and the stopped run fails (exit 1) with the CLI's reason.
+`--schema` (a JSON Schema object, or a file holding one) makes the answer that JSON object alone, validated by the
+CLI: no prose around it, so no `[[ASK]]` line either. A relative FILE is read from the caller's directory, not `-d`.
+`ask-agent dialog` takes none of the three (exit 2).
 
 `--role ROLE` injects the persona prompt and default model (`-M` overrides) from `~/.agent-bridge/roles/<ROLE>.md`
 and records `role` in the ledger and `Conv` state. `--allow-fetch` is explicit opt-in for read-only web research on
@@ -166,6 +175,7 @@ How the common options map onto each CLI:
 | git commit/push/tag denied by | `--disallowed-tools Bash(git commit:*)…` + PreToolUse hook | `permissions.deny` in `~/.cursor/cli-config.json` (an ask, plan or write run holds the three entries and their `git -C` / `-c` / `--git-dir` / `--work-tree` forms for its duration) | `--deny-tool=shell(git …)` in every mode; a write run also denies the `git -C` / `-c` / `--git-dir` / `--work-tree` forms, in a bridge-owned worktree too (a read-only run leaves `git -C` to the read-only check, which refuses it even for a read; the preamble says so) | the sandbox: Codex keeps `<root>/.git` of every writable root read-only in `workspace-write` (protected metadata paths `.git`, `.agents`, `.codex`, `.aws` in codex-rs `protocol/src/permissions.rs`), so a commit cannot land; `push` has no network |
 | `-M model` | `--model` | `--model` (always passed: `auto` unless `-M`, so the app's last pick in cli-config.json never leaks in) | `--model=` | `--model` |
 | `--depth deep` (default: the playbook's `depth:` for the run's kind — `review-change`, `defect-root-cause`, `design-decision`, `spec-vs-code`, `analyze-decide-fix`; a `--conv` thread that ran deep stays deep until a run with `--kind` sets its depth; `--session` / `-c` alone carry no depth, so pass `--depth` or `--kind`; `--depth standard` turns it off for one run) | peer default | peer default | `--model=<id> --reasoning-effort=<level>` from `AGENT_BRIDGE_COPILOT_DEEP` (`model:effort`, default `gpt-6.1-sol:high`); `-M` wins. Any other run passes no `--model`, so the CLI's own default applies (`auto` refuses an effort flag) | peer default |
+| `--effort` / `--max-budget` / `--schema` | `--effort` / `--max-budget-usd` / `--json-schema` (measured on 2.1.340, 2026-12-11) | refused, exit 2 | refused, exit 2 (a deep run sets its effort from `--depth`) | refused, exit 2 |
 | `--session id` / `-c` | `--resume id --fork-session` / `--continue --fork-session` (the peer never writes into the session it resumes — with `-c` in your own directory that is yours) | `--resume id` / `--continue` | `--resume=id` / `--continue` | `exec … resume <thread_id>` / `exec … resume --last` (the exec-level flags stay before `resume`: `--sandbox`, `--cd`, `-c` are not global there). Codex has no fork flag: `-c` appends to the newest Codex session on the machine, which may be your own interactive one — prefer `--session <thread_id>` |
 | `-w [name]` | `--worktree [name]` → `<repo>/.claude/worktrees/<name>` (locked) | `--worktree [name]` → `~/.cursor/worktrees/<repo>/<name>` | not supported (use `git worktree add` + `-d`) | not supported (use `git worktree add` + `-d`) |
 | `--add-dir` | `--add-dir` | `--add-dir` | `--add-dir=` | not passed: an extra root would be *writable* in `workspace-write`, and the read-only sandbox reads the disk without a grant |
@@ -777,18 +787,29 @@ leader writes one report with ranked root causes and a decision table. Read-only
 is an ordinary bridged run (`ask-agent <peer> --conv panel-<name>-<role>`), so §1–§8 apply unchanged and each turn lands on
 board topic `conv:panel-<name>-<role>`; the plan and the report are posted to `panel:<name>`.
 
+**What a peer's CLI can enforce, the panel asks it to** (§2 `--effort` / `--max-budget` / `--schema`; Claude today).
+A role's `effort:` goes to every run of that role. `--max-budget USD` (on `run`, `synth` and `fix`; default: no cap)
+caps each peer run; a run it stops is a failed run — the role's fallback peer, when it has one in `-p`, is tried, and
+below two answering roles the panel aborts as for any failure. The leader's plan and each cross-examination run under a JSON Schema: the plan's
+`role` is one of the chosen and bench roles, a verdict's `role` one of the other answering roles, `verdict` is
+`challenge|ratify`, `agree` is the `[[AGREE]]` marker. The panel renders a schema-shaped cross-examination back into
+the prose shape (`CHALLENGE|RATIFY <role>: <reason>`, the answers, `Conclusion:`, `[[AGREE]]`, the observation block),
+so `cross.json`, the citation check, the other roles and the leader read one shape whichever peer answered (the
+role's own thread and its board topic keep the object as the peer sent it). The first
+pass and the report stay prose on every peer; a peer without the flag gets the prompts as before.
+
 | Role (`roles/<role>.md`) | Peer · model | What it is good at |
 |---|---|---|
-| `leader` | claude · session default | holds every answer at once, spots contradictions between them, ranks causes, writes the decision table |
+| `leader` | claude · session default, effort high | holds every answer at once, spots contradictions between them, ranks causes, writes the decision table |
 | `root-cause` | copilot · account default | 5-whys backwards from the symptom; separates TRIGGER / CONTRIBUTING / ROOT CAUSE; names one fix point |
 | `contract-checker` | copilot · account default | spec claim vs code, SUPPORTED / CONTRADICTED / NOT-FOUND with file:line on both sides; boundary values |
 | `design-critic` | copilot · account default | another model family disagreeing well: failure paths, concurrency, second caller; smallest alternative |
-| `spec-reader` | claude · session default | reads referenced docs end to end; `§X claim A` vs `§Y claim B`; requirements no code implements |
-| `as-built-realist` | claude · session default | what the code on the named branches has today; per option, the work a developer must do first and what it silently assumes has landed |
+| `spec-reader` | claude · session default, effort high | reads referenced docs end to end; `§X claim A` vs `§Y claim B`; requirements no code implements |
+| `as-built-realist` | claude · session default, effort high | what the code on the named branches has today; per option, the work a developer must do first and what it silently assumes has landed |
 | `reliability-critic` | copilot · account default | timeouts, retries, partial failure, idempotency, hot-path cost when a dependency, cache or session is unavailable |
 | `simplicity-advocate` | copilot · account default | argues against the chosen option: steelmans the rejected one and counts what the chosen one costs in classes, calls, tests |
 | `web-researcher` | agy · `gemini-4-neon-high` | current docs, release notes, CVEs and live URL lookups (explicit `--allow-fetch`; fallback `claude`) |
-| `staff-engineer` | claude · session default | code review, architecture trade-offs, root-cause debugging and evidence-backed research/documentation (fallback `copilot`) |
+| `staff-engineer` | claude · session default, effort high | code review, architecture trade-offs, root-cause debugging and evidence-backed research/documentation (fallback `copilot`) |
 | `implementer` | copilot · account default | smallest change, real callers, the test that fails without the fix |
 
 Cursor and Copilot roles carry `fallback_peer: claude`: when the role's own peer fails (exit 7 quota, crash) and `claude`
@@ -881,7 +902,12 @@ traces `learn --replay` measures a change on. `status.json` keeps the panel's `p
 A role file = frontmatter (`name`, `peer`, optional `model` → `-M`, optional `mode` → `-m` (default `ask`), optional
 `timeout` → raises `-t` for that role only, never lowers it (as-built-realist: 600), `summary`, optional
 `allowed_modes` (comma list: a run of that role with another `-m` exits 2 before spawning), `stance`
-(`for|against|neutral`, the panel's default for the role), `tier` and `max_budget_usd` (routing hints)) + the
+(`for|against|neutral`, the panel's default for the role), optional `effort` (`low|medium|high|xhigh|max` →
+`--effort` on a peer whose CLI has the flag, on its fallback peer too; any other peer runs without it; a value outside
+the list — on a role this panel may run: named, the leader, the bench, the implementer under `--fix` — stops
+`bridge-panel run` with exit 2 before any run), `tier` and `max_budget_usd` (routing hints: the
+estimate `bridge-plan route` warns on, never a cap — Claude worker runs cost a median $0.84, at most $1.72, over the
+54 in the ledger on 2026-12-11; the cap is `--max-budget`)) + the
 persona prompt; add a role by adding a file. Cursor roles run on `auto` (decision 2026-09-26, replacing the 2026-09-12
 pin to the latest Grok, which ran out of usage); set `model:` in a role file to pin one. See §2 for how `-m ask` maps to it. Rules: `-p` is the egress gate — roles whose peer is not in `-p` are skipped, so the user names every vendor that
 will see the repo; the leader never investigates, and the report may cite only evidence a role gave (else UNVERIFIED);

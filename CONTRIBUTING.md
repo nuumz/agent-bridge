@@ -59,6 +59,9 @@ A peer is one class in `bin/bridgelib/adapters.py` registered in `ADAPTERS`. The
 - `prepare(o, dry)` / `finish(o)` — anything the run needs around it (linking rules into the workspace, holding a deny
   set); `finish` is idempotent and also runs from `atexit`. `preamble(o)` is text prepended to the prompt when a rules
   file cannot be injected. `auth_hint()` is the status column of `ask-agent --list`.
+- `run_options` names which of `effort`, `max_budget` and `schema` the CLI has a flag for; `argv` maps `o.effort`,
+  `o.max_budget` and `o.schema` for those and `ask-agent` refuses the rest (exit 2). With `schema`, `parse` returns the
+  validated object as the answer text.
 - Set `supports_worktree`, `supports_deny`, `recovery`, `rules_mirror` truthfully: `ask-agent --list` and the §2 table of
   `SHARED-RULES.md` are generated from them in spirit, not in code — update the table.
 

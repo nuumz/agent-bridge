@@ -2,7 +2,7 @@
 """bridge-panel — role-based panel of peer agents with a leader that frames and synthesises.
 
     bridge-panel run <name> -p claude,cursor [-r role[=peer],…] [-d DIR] [-t SEC] [--leader claude] [--no-cross]
-                     [--parallel N] "<problem>"
+                     [--parallel N] [--max-budget USD] "<problem>"
     bridge-panel roles                 list the roles in ~/.agent-bridge/roles
     bridge-panel show <name>           print ~/.agent-bridge/state/panel/<name>/report.md
 
@@ -27,6 +27,10 @@ that peer is in -p; below two answering roles the panel ABORTS with exit 4 and w
 overrides) — findings.json / status.json are still saved. A failed synthesis also exits 4; `synth` re-runs it alone,
 under the same two-role gate.
 A role's `timeout:` frontmatter raises -t for that role's runs (as-built-realist needs ~300–455 s; 420 killed it 3 times).
+
+What a peer's CLI can enforce it is asked to (Adapter.run_options; Claude today): a role's `effort:`, `--max-budget`
+per peer run (no default), and a JSON Schema for the leader's plan and for a cross-examination — whose reply is
+rendered back into the prose shape, so every later step reads one shape whichever peer answered.
 """
 from __future__ import annotations
 
@@ -44,7 +48,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridgelib import grill as grill_plan, ledger  # noqa: E402
-from bridgelib.adapters import ADAPTERS  # noqa: E402
+from bridgelib.adapters import ADAPTERS, EFFORTS  # noqa: E402
 from bridgelib.runner import ASK_RE, load_role  # noqa: E402
 from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
                                 low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
@@ -85,15 +89,28 @@ def role_timeout(role: dict) -> int:
     return int(role.get("timeout") or 0)
 
 
+def takes(peer: str, option: str) -> bool:
+    """Whether the peer's CLI has a flag for `effort`, `max_budget` or `schema` (Adapter.run_options)."""
+    return peer in ADAPTERS and option in ADAPTERS[peer].run_options
+
+
 def ask(peer: str, conv: str, prompt: str, o, model: str | None = None, mode: str = "ask",
-        timeout: int = 0) -> tuple[int, str]:
+        timeout: int = 0, *, role: dict | None = None, schema: dict | None = None) -> tuple[int, str]:
     """One bridged run; returns (rc, answer text without the trailing [bridge] line).
-    `timeout` (a role's frontmatter) only ever raises -t for that run, never lowers it."""
+    `timeout` (a role's frontmatter) only ever raises -t for that run, never lowers it. The role's `effort` and the
+    panel's `--max-budget` go to a peer whose CLI has a flag for them and to no other; `schema` is the caller's to
+    give only to such a peer (the reply is then that JSON object alone)."""
     argv = [str(ASK), peer, "-m", mode, "-t", str(max(o.timeout, timeout)), "-d", o.dir, "--conv", conv]
     if getattr(o, "kind_resolved", ""):            # worker rows in the ledger carry the panel's kind, not their own prompt's
         argv += ["--kind", o.kind_resolved]
     if model:
         argv += ["-M", model]
+    if (role or {}).get("effort") and takes(peer, "effort"):
+        argv += ["--effort", role["effort"]]
+    if getattr(o, "max_budget", None) and takes(peer, "max_budget"):
+        argv += ["--max-budget", f"{o.max_budget:g}"]
+    if schema:
+        argv += ["--schema", json.dumps(schema, ensure_ascii=False)]
     argv.append(prompt)
     r = run_tool(argv)                              # a kill of this panel reaches the peer through ask-agent
     lines = [ln for ln in r.stdout.splitlines() if not ln.startswith("[bridge]")]
@@ -141,7 +158,7 @@ def ask_with_fallback(role: dict, panel: str, prompt: str, o, peers: list[str], 
     primary = assigned.get(role["name"]) or role["peer"]
     model = role.get("model") if primary == role["peer"] else None
     rc, text = ask(primary, role_conv(panel, role, primary), prompt, o, model or None, role.get("mode") or "ask",
-                   role_timeout(role))
+                   role_timeout(role), role=role)
     fb = role.get("fallback_peer")
     if rc in (0, 5) or not fb or fb == primary or fb not in peers:
         if rc in (0, 5):
@@ -149,7 +166,8 @@ def ask_with_fallback(role: dict, panel: str, prompt: str, o, peers: list[str], 
         return rc, text
     reason = text[:160]
     print(f"[panel] {role['name']}: {primary} failed ({reason}) — retrying on fallback peer {fb}", file=sys.stderr)
-    rc, text = ask(fb, role_conv(panel, role, fb), prompt, o, None, role.get("mode") or "ask", role_timeout(role))
+    rc, text = ask(fb, role_conv(panel, role, fb), prompt, o, None, role.get("mode") or "ask", role_timeout(role),
+                   role=role)
     if rc in (0, 5):
         used[role["name"]] = fb
     fallbacks[role["name"]] = f"{primary} → {fb} ({reason})"
@@ -238,10 +256,14 @@ def parse_plan(text: str, roles: list[str], problem: str,
     """The leader's questions for the chosen roles, plus up to MAX_REQUESTED bench roles it asked for (role → why);
     one question per role. An unparsable plan asks every chosen role the full problem and adds no bench role."""
     benched = benched or {}
-    m = re.search(r"```json\s*(\{.*?\})\s*```", text, re.S)
-    if m:
+    # a leader run under plan_schema replies with the object alone, no fence — read first, since a question inside it
+    # may itself quote a fenced block
+    bare = text.lstrip().startswith("{")
+    m = None if bare else re.search(r"```json\s*(\{.*?\})\s*```", text, re.S)
+    body = text.strip() if bare else m.group(1) if m else ""
+    if body:
         try:
-            plan = json.loads(m.group(1))
+            plan = json.loads(body)
             qs, requested = [], {}
             listed = plan.get("questions")
             for q in listed if isinstance(listed, list) else []:   # model output: skip what is malformed
@@ -260,8 +282,22 @@ def parse_plan(text: str, roles: list[str], problem: str,
     return [{"role": r, "question": problem, "why": "leader plan unparsable — full problem"} for r in roles], "", {}
 
 
+def plan_schema(names: list[str]) -> dict:
+    """The leader's plan as a JSON Schema, for a leader peer that takes one: a question names one of `names` (the
+    chosen roles and the bench), so a role the panel does not have cannot be asked."""
+    question = {"type": "object", "required": ["role", "question", "why"], "additionalProperties": False,
+                "properties": {"role": {"type": "string", "enum": names}, "question": {"type": "string"},
+                               "why": {"type": "string"}}}
+    return {"type": "object", "required": ["hypothesis", "questions"], "additionalProperties": False,
+            "properties": {"hypothesis": {"type": "string"}, "questions": {"type": "array", "items": question},
+                           "decisive": {"type": "string"}}}
+
+
 def frame_prompt(name: str, problem: str, roles: dict, chosen: list[str], leader: dict,
-                 benched: dict[str, str] | None = None, assigned: dict[str, str] | None = None) -> str:
+                 benched: dict[str, str] | None = None, assigned: dict[str, str] | None = None, *,
+                 structured: bool = False) -> str:
+    """`structured`: the run carries plan_schema, so the reply is the object alone and its `decisive` field takes the
+    place of the line after the block."""
     assigned = assigned or {}
     menu = "\n".join(f"- {r}: {roles[r]['summary']} (peer: {assigned.get(r) or roles[r].get('peer')})" for r in chosen)
     extra = ("\n\nRoles you may add (at most " + str(MAX_REQUESTED) + "), only when the problem needs an angle the "
@@ -270,11 +306,14 @@ def frame_prompt(name: str, problem: str, roles: dict, chosen: list[str], leader
              + "\n".join(f"- {r}: {roles[r]['summary']} (peer: {p})" for r, p in benched.items())) if benched else ""
     return (f"{leader['prompt']}\n\nPanel `{name}`. Problem from the user:\n\n{problem}\n\n"
             f"Available roles:\n{menu}{extra}\n\n"
-            "Write ONE fenced ```json block: {\"hypothesis\": \"<your best first guess of the root cause, one sentence>\", "
+            + ("Reply with the JSON object the run's schema asks for: " if structured else "Write ONE fenced ```json block: ")
+            + "{\"hypothesis\": \"<your best first guess of the root cause, one sentence>\", "
             "\"questions\": [{\"role\": \"<role>\", \"question\": \"<one specific question that role must answer, naming the "
-            "files/values to look at and what evidence would settle it>\", \"why\": \"<what this answer decides>\"}]}. "
-            "Use each listed role at most once; leave out a role that adds nothing. After the block, one line: which "
-            "answer you expect to be decisive. Write in the reply body, do not narrate.")
+            "files/values to look at and what evidence would settle it>\", \"why\": \"<what this answer decides>\"}]"
+            + (", \"decisive\": \"<which answer you expect to be decisive>\"}. " if structured else "}. ")
+            + "Use each listed role at most once; leave out a role that adds nothing. "
+            + ("" if structured else "After the block, one line: which answer you expect to be decisive. ")
+            + "Write in the reply body, do not narrate.")
 
 
 def parse_stances(specs: list[str] | None, roles: dict[str, dict]) -> dict[str, str]:
@@ -333,9 +372,54 @@ def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str,
             + PEER_TALK_RULE + " " + BOARD_PROTOCOL)
 
 
+CROSS_VERDICTS = {"challenge": "CHALLENGE", "ratify": "RATIFY"}
+
+
+def cross_schema(others: list[str]) -> dict:
+    """A cross-examination reply as a JSON Schema, for a role whose peer takes one: a verdict names one of the other
+    answering roles, `agree` is the `[[AGREE]]` marker, `observations` the optional block of OBSERVE."""
+    verdict = {"type": "object", "required": ["role", "verdict", "reason"], "additionalProperties": False,
+               "properties": {"role": {"type": "string", "enum": others},
+                              "verdict": {"type": "string", "enum": list(CROSS_VERDICTS)},
+                              "reason": {"type": "string"}}}
+    observation = {"type": "object", "required": ["anchor", "polarity", "claim"],
+                   "properties": {"id": {"type": "string"}, "anchor": {"type": "string"},
+                                  "polarity": {"type": "string", "enum": ["asserts", "contradicts"]},
+                                  "claim": {"type": "string"}, "about": {"type": "string"}}}
+    return {"type": "object", "required": ["verdicts", "conclusion", "agree"], "additionalProperties": False,
+            "properties": {"verdicts": {"type": "array", "items": verdict},
+                           "answers": {"type": "array", "items": {"type": "string"}},
+                           "conclusion": {"type": "string"}, "agree": {"type": "boolean"},
+                           "observations": {"type": "array", "items": observation}}}
+
+
+def cross_text(reply: str) -> str:
+    """A reply under cross_schema as the prose every later step reads — the citation check, the other roles, the
+    leader, `[[AGREE]]` — with its observations as the fenced block OBSERVE describes. Anything else (a failure line,
+    a CLI that ignored the schema) is returned as it came."""
+    try:
+        got = json.loads(reply) if reply.lstrip().startswith("{") else None
+    except json.JSONDecodeError:
+        got = None
+    if not isinstance(got, dict) or not isinstance(got.get("verdicts"), list) or "conclusion" not in got:
+        return reply
+    lines = [f"{CROSS_VERDICTS.get(v.get('verdict'), 'CHALLENGE')} {v.get('role')}: {v.get('reason', '')}"
+             for v in got["verdicts"] if isinstance(v, dict)]
+    answers = [a for a in got.get("answers") or [] if isinstance(a, str) and a.strip()]
+    if answers:
+        lines += ["", "Answers to the questions addressed to me:"] + [f"- {a}" for a in answers]
+    lines += ["", f"Conclusion: {got['conclusion']}"]
+    if got.get("agree") is True:
+        lines += ["", "[[AGREE]]"]
+    if got.get("observations"):
+        lines += ["", "```json", json.dumps({"observations": got["observations"]}, ensure_ascii=False), "```"]
+    return "\n".join(lines)
+
+
 def cross_prompt(name: str, role: dict, others: dict[str, str], directed: list[str], cites: str = "",
                  rows: list[dict] | None = None, *, vendor_blind: bool = True,
-                 stances: dict[str, str] | None = None) -> str:
+                 stances: dict[str, str] | None = None, structured: bool = False) -> str:
+    """`structured`: the run carries cross_schema, so the reply is its fields and not the prose shape."""
     stances = stances or {}
     blocks = []
     for idx, (r, t) in enumerate(others.items(), 1):
@@ -359,9 +443,19 @@ def cross_prompt(name: str, role: dict, others: dict[str, str], directed: list[s
     return (f"Panel `{name}`, cross-examination. Everything below is now shared: the other roles' answers and the "
             f"machine-checked citation table. Your own conclusion is still yours to defend or change.\n\n"
             f"{shown}{cite_block}{repair}{asked}\n\n"
-            "For each other role: CHALLENGE (with file:line showing why it is wrong or incomplete) or RATIFY (one line). "
-            "Answer every question addressed to you. Then restate your own conclusion in one paragraph, changed or not. "
-            "End with [[AGREE]] if nothing remains in dispute. Write in the reply body, do not narrate. " + OBSERVE
+            + ("Reply with the JSON object the run's schema asks for. `verdicts`: one entry per other role — `challenge` "
+               "(the reason carries the file:line showing why it is wrong or incomplete) or `ratify` (one line). "
+               "`answers`: one entry per question addressed to you. `conclusion`: your own conclusion restated in one "
+               "paragraph, changed or not. `agree`: true only if nothing remains in dispute. `observations` (optional): "
+               "one entry {id, anchor: \"<path:line>\", polarity: asserts|contradicts, claim, about} per claim you rest "
+               "on a cited line — `asserts` when the line shows the claim holds, `contradicts` when it shows the claim "
+               "is wrong; the other roles and the leader are shown the rest without it, so say everything in "
+               "`verdicts` and `conclusion` too."
+               if structured else
+               "For each other role: CHALLENGE (with file:line showing why it is wrong or incomplete) or RATIFY (one "
+               "line). Answer every question addressed to you. Then restate your own conclusion in one paragraph, "
+               "changed or not. End with [[AGREE]] if nothing remains in dispute. Write in the reply body, do not "
+               "narrate. " + OBSERVE)
             + " In `about`, name the claim you answer as it appears in the table's claims column (`<role>/<id>`). "
             + PEER_TALK_RULE + " " + BOARD_PROTOCOL)
 
@@ -469,8 +563,13 @@ def run(o) -> int:
         print(f"bridge-panel: -r assigns a peer that -p ({o.peers}) does not name: {', '.join(outside)}",
               file=sys.stderr)
         return 2
+    may_run = [*chosen, o.leader_role, *bench(roles, chosen, peers), *(["implementer"] if o.fix and "implementer" in roles else [])]
+    wrong = [f"{r}: {roles[r]['effort']}" for r in dict.fromkeys(may_run) if roles[r].get("effort", "") not in ("", *EFFORTS)]
+    if wrong:                                      # a typo would otherwise fail that role's every run, one by one
+        print(f"bridge-panel: a role's `effort` is one of {', '.join(EFFORTS)} — got {'; '.join(wrong)}", file=sys.stderr)
+        return 2
     leader_peer = o.leader or leader.get("peer", "claude")
-    named = list(chosen)               # every role in -r: a skipped one is the user's to opt into, not the bench's
+    named = list(chosen)              # every role in -r: a skipped one is the user's to opt into, not the bench's
     skipped = [r for r in chosen if (assigned.get(r) or roles[r].get("peer")) not in peers]
     chosen = [r for r in chosen if r not in skipped]
     if leader_peer not in peers or not chosen:
@@ -525,9 +624,13 @@ def run(o) -> int:
 
     print(f"[panel] framing with {leader_peer} …", file=sys.stderr)
     benched = bench(roles, named, peers)
+    # a leader peer that takes a schema is held to the plan's shape by its CLI; any other writes the fenced block
+    shaped = takes(leader_peer, "schema")
+    leader_model = (leader.get("model") if leader_peer == leader.get("peer") else None) or None   # ids are peer-specific
     rc, framed = ask(leader_peer, f"panel-{o.name}-leader",
-                     frame_prompt(o.name, o.problem, roles, chosen, leader, benched, assigned)
-                     + (f"\n\n{case}" if case else ""), o)
+                     frame_prompt(o.name, o.problem, roles, chosen, leader, benched, assigned, structured=shaped)
+                     + (f"\n\n{case}" if case else ""), o, leader_model, role=leader,
+                     schema=plan_schema(chosen + list(benched)) if shaped else None)
     plan, hypothesis, requested = parse_plan(framed, chosen, o.problem, benched)
     for r in requested:                # the bench peer is an assignment: it is in -p by construction
         assigned[r] = benched[r]
@@ -625,11 +728,13 @@ def run(o) -> int:
             others = {k: v for k, v in findings.items() if k != r}
             before = tree_state(o.dir)
             peer = used.get(r, role["peer"])
+            shaped = takes(peer, "schema")
             rc, text = ask(peer, role_conv(o.name, role, peer),
                            cross_prompt(o.name, role, others, asked.get(r, []), cite_md, first,
-                                        vendor_blind=vendor_blind, stances=stances), o,
+                                        vendor_blind=vendor_blind, stances=stances, structured=shaped), o,
                            (role.get("model") if peer == role["peer"] else None) or None, role.get("mode") or "ask",
-                           role_timeout(role))
+                           role_timeout(role), role=role, schema=cross_schema(list(others)) if shaped else None)
+            text = cross_text(text)
             if rc not in (0, 5):
                 print(f"[panel] cross-examination: {r} FAILED ({text[:160]}) — its first-pass finding stands unchallenged",
                       file=sys.stderr)
@@ -653,7 +758,7 @@ def run(o) -> int:
         print(f"[panel] low-evidence roles: {low_evidence_line(low)}", file=sys.stderr)
     print(f"[panel] synthesis with {leader_peer} …", file=sys.stderr)
     rc, report = ask(leader_peer, f"panel-{o.name}-leader",
-                     synth_prompt(o.name, o.problem, findings, cross, cite_md, low, cites), o)
+                     synth_prompt(o.name, o.problem, findings, cross, cite_md, low, cites), o, leader_model, role=leader)
     if rc not in (0, 5):
         print(f"[panel] ABORT — synthesis failed ({report[:200]}); findings/cross are saved — "
               f"`bridge-panel synth {o.name} -p {leader_peer}"
@@ -695,7 +800,7 @@ def run(o) -> int:
         imp = roles["implementer"]
         print(f"[panel] patch sketch with {imp['peer']} …", file=sys.stderr)
         _, patch = ask(imp["peer"], f"panel-{o.name}-implementer", fix_prompt(o.name, report, case, imp),
-                       o, imp.get("model") or None, imp.get("mode") or "ask")
+                       o, imp.get("model") or None, imp.get("mode") or "ask", role=imp)
         verdict = check_patch(o.dir, patch)
         (out / "patch.md").write_text(verdict + "\n" + patch + "\n")
         print(f"[panel] {verdict.strip()}", file=sys.stderr)
@@ -919,7 +1024,7 @@ def fix(o) -> int:
     print(f"[panel] patch sketch with {imp['peer']} …", file=sys.stderr)
     rc, patch = ask(imp["peer"], f"panel-{o.name}-implementer",
                     fix_prompt(o.name, (out / "report.md").read_text(), case, imp), o,
-                    imp.get("model") or None, imp.get("mode") or "ask")
+                    imp.get("model") or None, imp.get("mode") or "ask", role=imp)
     verdict = check_patch(o.dir, patch)
     (out / "patch.md").write_text(verdict + "\n" + patch + "\n")
     print(verdict + patch)
@@ -963,8 +1068,10 @@ def synth(o) -> int:
     cite_md = citation_table(cites)
     low = low_evidence(cites, list(findings))
     print(f"[panel] re-synthesising `{o.name}` from {len(findings)} saved findings …", file=sys.stderr)
+    leader = load_roles().get(getattr(o, "leader_role", "leader")) or {}
     rc, report = ask(o.leader, f"panel-{o.name}-leader",
-                     synth_prompt(o.name, problem, findings, cross, cite_md, low, cites), o)
+                     synth_prompt(o.name, problem, findings, cross, cite_md, low, cites), o,
+                     (leader.get("model") if o.leader == leader.get("peer") else None) or None, role=leader)
     if rc not in (0, 5):                  # as in run: an error is not a report, and the earlier report stays
         print(f"[panel] ABORT — synthesis failed ({report[:200]}); report.md left as it was", file=sys.stderr)
         return 4
@@ -982,6 +1089,21 @@ def synth(o) -> int:
     return rc
 
 
+def usd(text: str) -> float:
+    """argparse type of --max-budget: an amount above 0 (no flag = no cap)."""
+    try:
+        amount = float(text)
+    except ValueError:
+        amount = 0.0
+    if not 0 < amount < float("inf"):
+        raise argparse.ArgumentTypeError(f"an amount above 0, got {text!r}")
+    return amount
+
+
+BUDGET_HELP = ("USD cap for each peer run whose CLI can enforce one (claude), at API list price: a run that passes it "
+               "fails as any failed run does (default: no cap)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="bridge-panel", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -995,6 +1117,7 @@ def main() -> int:
     r.add_argument("--add-dir", action="append", default=[],
                    help="extra root every peer run may read, e.g. a spec repo the case cites (repeatable)")
     r.add_argument("-t", "--timeout", type=int, default=420, help="seconds per peer run (default 420)")
+    r.add_argument("--max-budget", type=usd, default=None, metavar="USD", help=BUDGET_HELP)
     r.add_argument("--leader", help="peer family for the leader (default: the leader role's peer)")
     r.add_argument("--leader-role", default="leader")
     r.add_argument("--no-cross", action="store_true", help="skip the cross-examination round")
@@ -1028,6 +1151,7 @@ def main() -> int:
     x.add_argument("-d", "--dir", help="default: the run's, from its status.json, else the current directory")
     x.add_argument("--add-dir", action="append", default=[])
     x.add_argument("-t", "--timeout", type=int, default=420)
+    x.add_argument("--max-budget", type=usd, default=None, metavar="USD", help=BUDGET_HELP)
     x.add_argument("--detach", action="store_true")
     y = sub.add_parser("synth", help="re-run only the synthesis from a panel's saved findings (1 peer run)")
     y.add_argument("name")
@@ -1035,6 +1159,7 @@ def main() -> int:
     y.add_argument("-d", "--dir", help="default: the run's, from its status.json, else the current directory")
     y.add_argument("--add-dir", action="append", default=[])
     y.add_argument("-t", "--timeout", type=int, default=420)
+    y.add_argument("--max-budget", type=usd, default=None, metavar="USD", help=BUDGET_HELP)
     y.add_argument("--leader", default="claude")
     y.add_argument("--leader-role", default="leader")
     y.add_argument("--allow-single", action="store_true", help="synthesise from one answering role")

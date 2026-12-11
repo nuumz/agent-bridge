@@ -430,5 +430,118 @@ class Observations(unittest.TestCase):
         self.assertIn("## Conflicting claims — checked by code", (panel / "report.md").read_text())
 
 
+class RunOptions(unittest.TestCase):
+    """What a role's `effort`, the panel's `--max-budget` and a schema add to each peer run: to a peer whose CLI has
+    the flag and to no other, and a schema-shaped reply reads downstream as the prose reply does."""
+
+    ROLES = {"leader": {"name": "leader", "peer": "claude", "prompt": "lead", "summary": "frames", "effort": "high",
+                        "model": "m-lead"},
+             "reader": {"name": "reader", "peer": "claude", "prompt": "read", "summary": "reads", "effort": "xhigh"},
+             "critic": {"name": "critic", "peer": "copilot", "prompt": "criticise", "summary": "doubts",
+                        "effort": "high"}}
+    PLAN = {"hypothesis": "h", "decisive": "reader",
+            "questions": [{"role": "reader", "question": "what is x?", "why": "w"},
+                          {"role": "critic", "question": "is x safe?", "why": "w"}]}
+    CROSS = {"verdicts": [{"role": "critic", "verdict": "ratify", "reason": "holds at a.py:1"}],
+             "answers": ["x is one"], "conclusion": "unchanged", "agree": True,
+             "observations": [{"id": "o1", "anchor": "a.py:1", "polarity": "asserts", "claim": "x is one"}]}
+
+    def peer(self, argv, *a, **k):
+        peer, conv, prompt = argv[1], argv[argv.index("--conv") + 1], argv[-1]
+        self.runs.append((peer, conv, argv))
+        if "Available roles:" in prompt:
+            text = json.dumps(self.PLAN)                     # under plan_schema: the object alone, no fence
+        elif "cross-examination" in prompt:
+            text = json.dumps(self.CROSS) if peer == "claude" else "RATIFY reader: fine at a.py:1\n\n[[AGREE]]"
+        elif conv.endswith("-leader"):
+            text = "## Confidence\nhigh"
+        else:
+            text = f"FINDING x is one, see a.py:1 ({conv})"
+        return subprocess.CompletedProcess(argv, 0, f"{text}\n[bridge] agent={peer} session=s\n", "")
+
+    def run_panel(self, *flags, roles=None):
+        self.bp, self.runs, err = _load(), [], io.StringIO()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve()
+        (root / "ws").mkdir()
+        (root / "ws" / "a.py").write_text("x = 1\n")
+        argv = ["bridge-panel", "run", "p", "Check a.py", "-p", "claude,copilot", "-r", "reader,critic",
+                "-d", str(root / "ws"), "--kind", "review-change", *flags]
+        with mock.patch.object(self.bp, "PANELS", root / "panel"), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(self.bp, "load_roles", return_value=roles or self.ROLES), \
+                mock.patch.object(self.bp, "hop_active", return_value=False), \
+                mock.patch.object(self.bp, "run_tool", side_effect=self.peer), \
+                mock.patch.object(self.bp, "ledger_row"), mock.patch.object(self.bp, "post"), \
+                mock.patch.object(self.bp, "close_panel_topics"), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = self.bp.main()
+        self.err = err.getvalue()
+        return rc, root / "panel" / "p"
+
+    def flags(self, conv: str, nth: int = 0) -> dict[str, str]:
+        """The options of the nth run on a thread, flag → value."""
+        argv = [a for _, c, a in self.runs if c == conv][nth]
+        return {f: argv[argv.index(f) + 1] for f in ("--effort", "--max-budget", "--schema") if f in argv[:-1]}
+
+    def test_effort_budget_and_schema_go_to_the_peer_that_has_the_flag(self):
+        rc, out = self.run_panel("--max-budget", "1.5")
+        self.assertEqual(rc, 0, self.err)
+        frame = self.flags("panel-p-leader")
+        self.assertEqual((frame["--effort"], frame["--max-budget"]), ("high", "1.5"))
+        asks = json.loads(frame["--schema"])["properties"]["questions"]["items"]["properties"]["role"]
+        self.assertEqual(asks["enum"], ["reader", "critic"])            # a role the panel has not got cannot be asked
+        self.assertEqual(self.flags("panel-p-leader", 1), {"--effort": "high", "--max-budget": "1.5"})   # the report: prose
+        self.assertEqual(self.flags("panel-p-reader"), {"--effort": "xhigh", "--max-budget": "1.5"})
+        cross = self.flags("panel-p-reader", 1)
+        self.assertEqual(json.loads(cross["--schema"])["properties"]["verdicts"]["items"]["properties"]["role"]["enum"],
+                         ["critic"])
+        for nth in (0, 1):               # the leader role's model, on the role's own peer: framing and report alike
+            argv = [a for _, c, a in self.runs if c == "panel-p-leader"][nth]
+            self.assertEqual(argv[argv.index("-M") + 1], "m-lead")
+        # a question that itself quotes a fenced block is still the bare object's question
+        quoting = {**self.PLAN, "questions": [{"role": "reader", "question": "is ```json {\"x\": 1} ``` read?", "why": "w"}]}
+        self.assertEqual(self.bp.parse_plan(json.dumps(quoting), ["reader"], "P")[0][0]["question"],
+                         "is ```json {\"x\": 1} ``` read?")
+        for nth in (0, 1):               # Copilot has none of the three flags: its role's effort is not a refusal
+            self.assertEqual(self.flags("panel-p-critic", nth), {})
+        prompts = {(c, i): a[-1] for c in ("panel-p-leader", "panel-p-reader", "panel-p-critic")
+                   for i, a in enumerate(a for _, cc, a in self.runs if cc == c)}
+        self.assertIn("the run's schema", prompts["panel-p-leader", 0])
+        self.assertNotIn("fenced", prompts["panel-p-leader", 0])
+        self.assertIn("the run's schema", prompts["panel-p-reader", 1])
+        self.assertIn("End with [[AGREE]]", prompts["panel-p-critic", 1])
+        self.assertNotIn("the run's schema", prompts["panel-p-critic", 1])
+        # the plan arrived as a bare object and was read; the fallback would have asked both roles the whole problem
+        plan = json.loads((out / "plan.json").read_text())
+        self.assertEqual([q["question"] for q in plan["questions"]], ["what is x?", "is x safe?"])
+        # the schema-shaped cross reply is kept as the prose the citation check, the other roles and the leader read
+        text = json.loads((out / "cross.json").read_text())["reader"]
+        self.assertIn("RATIFY critic: holds at a.py:1", text)
+        self.assertIn("- x is one", text)
+        self.assertIn("Conclusion: unchanged", text)
+        obs, span = self.bp.parse_observations(text)
+        self.assertEqual([(o["anchor"], o["polarity"]) for o in obs], [("a.py:1", "asserts")])
+        self.assertNotIn("observations", self.bp.strip_observations(text))
+        self.assertIn("Ended with [[AGREE]]: reader, critic", prompts["panel-p-leader", 1])
+
+    def test_no_cap_is_sent_unless_asked_and_a_mistyped_effort_stops_the_panel_before_any_run(self):
+        rc, _ = self.run_panel()
+        self.assertEqual(rc, 0, self.err)
+        self.assertFalse([a for _, _, a in self.runs if "--max-budget" in a[:-1]])
+        roles = {**self.ROLES, "reader": {**self.ROLES["reader"], "effort": "hihg"}}
+        rc, _ = self.run_panel(roles=roles)
+        self.assertEqual((rc, self.runs), (2, []))
+        self.assertIn("reader: hihg", self.err)
+
+    def test_a_cross_reply_that_is_not_the_schemas_object_is_kept_as_it_came(self):
+        bp = _load()
+        for reply in ("(cross-examination failed: quota)", "{not json", json.dumps({"other": 1}), "RATIFY a: ok"):
+            self.assertEqual(bp.cross_text(reply), reply)
+        disputed = bp.cross_text(json.dumps({"verdicts": [{"role": "a", "verdict": "challenge", "reason": "no, b.py:2"}],
+                                             "conclusion": "c", "agree": False}))
+        self.assertEqual(disputed, "CHALLENGE a: no, b.py:2\n\nConclusion: c")     # no [[AGREE]], no empty block
+
+
 if __name__ == "__main__":
     unittest.main()

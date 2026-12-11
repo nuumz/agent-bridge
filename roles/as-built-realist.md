@@ -3,6 +3,7 @@ name: as-built-realist
 peer: claude
 stance: neutral
 tier: deep
+effort: high
 max_budget_usd: 0.60
 allowed_modes: ask,plan
 outputs: findings

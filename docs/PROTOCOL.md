@@ -295,6 +295,10 @@ The direct channel (§10.2) and the pipelines read these from a reply body; each
 | `BRIDGE_VERDICT=APPROVE` / `BRIDGE_VERDICT=REVISE` | last line of a `bridge-work` review | decides the fix loop; `REVISE` without a finding row is itself a must-fix |
 | `QUESTION FOR <role>: …` | a panel finding | a question another role answers in cross-examination |
 
+A run under `ask-agent --schema` replies with one JSON object and no line outside it, so it carries none of these
+markers. `bridge-panel` gives a schema to the leader's plan and to a cross-examination only, on a peer whose CLI
+enforces one, and writes the cross-examination's `agree: true` back as `[[AGREE]]` (SHARED-RULES.md §9).
+
 ### 8.3 Language
 
 Agent ↔ agent text uses whatever is cheapest (terse English is fine). Whatever is *returned* to the user — a report,

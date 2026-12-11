@@ -36,13 +36,19 @@ BOARD_BIN = ROOT / "bin" / "bridge-board"
 CLAUDE_TASK_TOOLS = ("Read", "Grep", "Glob", "Bash")
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")      # `--effort` and a role's `effort:` (the Claude CLI's levels)
+
+
 class Adapter:
     name = ""
     binary = ""
     skip_bin_substr: tuple[str, ...] = ()
     supports_worktree = False
     supports_deny = False
-    recovery = False          # narration-only detection + auto --resume (Cursor)
+    # which of ask-agent's `--effort`, `--max-budget` and `--schema` the peer's CLI has a flag for: asked of a peer
+    # without one, the run is refused (exit 2) rather than started without it
+    run_options: frozenset[str] = frozenset()
+    recovery = False         # narration-only detection + auto --resume (Cursor)
     rules_mirror = ""         # where bridge-sync mirrors ~/.claude/CLAUDE.md for this peer
     remote = False            # the run leaves the machine: no board tools, no local paths or messages in its prompt
     env_keep: tuple[str, ...] = ()   # private variables (core.PRIVATE_ENV_VARS) this peer alone may see
@@ -101,6 +107,7 @@ class Claude(Adapter):
     name, binary = "claude", "claude"
     supports_worktree = True
     supports_deny = True
+    run_options = frozenset({"effort", "max_budget", "schema"})
     rules_mirror = "~/.claude/CLAUDE.md (source of truth)"
 
     def _base(self, o: argparse.Namespace) -> list[str]:
@@ -131,6 +138,15 @@ class Claude(Adapter):
             a += ["--allowed-tools", ",".join(allowed)]
         if o.model:
             a += ["--model", o.model]
+        # measured on 2.1.340, 2026-12-11. --max-budget-usd counts this run's own spend, not what the session it
+        # resumes cost before, and is checked after a turn: the run that passes it ends `is_error` with `errors` and no
+        # `result`. With --json-schema the reply is the JSON object alone (`structured_output`), no prose around it
+        if getattr(o, "effort", ""):
+            a += ["--effort", o.effort]
+        if getattr(o, "max_budget", None):
+            a += ["--max-budget-usd", f"{o.max_budget:g}"]
+        if getattr(o, "schema", ""):
+            a += ["--json-schema", o.schema]
         for d in o.add_dir:
             a += ["--add-dir", d]
         if o.worktree is not None:
@@ -197,9 +213,14 @@ class Claude(Adapter):
         if obj is None:
             return Parsed(raw)
         u = obj.get("usage") or {}
+        result = obj.get("result", raw)
+        if isinstance(obj.get("structured_output"), dict):       # --json-schema: the object the CLI validated
+            result = json.dumps(obj["structured_output"], ensure_ascii=False)
+        elif "result" not in obj and isinstance(obj.get("errors"), list) and obj["errors"]:
+            result = "; ".join(str(e) for e in obj["errors"])    # a run stopped by its budget cap: the CLI's reason
         # turns × the context each turn re-sends, and what the run newly pulled into context (cache_write), drive cost;
         # tool calls (the `tool_use` blocks of the assistant events) say how much the run actually did
-        return Parsed(str(obj.get("result", raw)), obj.get("session_id"), u.get("input_tokens", "?"),
+        return Parsed(str(result), obj.get("session_id"), u.get("input_tokens", "?"),
                       u.get("output_tokens", "?"), bool(obj.get("is_error")),
                       f"cost={obj.get('total_cost_usd', '?')} turns={obj.get('num_turns', '?')} "
                       f"cache_write={u.get('cache_creation_input_tokens', '?')} tools={tool_calls(raw)}")

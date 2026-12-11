@@ -5,6 +5,7 @@ fallback_peer: copilot
 mode: ask
 stance: neutral
 tier: deep
+effort: high
 max_budget_usd: 0.70
 allowed_modes: ask,plan
 outputs: findings

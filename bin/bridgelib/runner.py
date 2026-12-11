@@ -755,7 +755,8 @@ def resume_line(peer: str, d: object, mode: str, session: str) -> str:
 
 
 def resume_cmd(peer: str, o: argparse.Namespace, selector: str, target: str) -> str:
-    """The ask-agent command that continues a run: the grants it had (dir, mode, add-dir, model or depth) and the
+    """The ask-agent command that continues a run: the grants it had (dir, mode, add-dir, model or depth, effort,
+    budget cap — not a schema: the answer to an ask-back is prose) and the
     restrictions (deny, no-board), so the next turn lands in the same workspace with no access gained or lost."""
     a = ["ask-agent", peer, "-d", str(o.dir)]
     if getattr(o, "mode", "ask") != "ask":
@@ -770,6 +771,10 @@ def resume_cmd(peer: str, o: argparse.Namespace, selector: str, target: str) -> 
         # the effective depth, standard too: without it a deep thread (resolve_depth) or the answer's own playbook
         # match could switch the answering run to another model or effort than this run had
         a += ["--depth", o.depth]
+    if getattr(o, "effort", ""):
+        a += ["--effort", o.effort]
+    if getattr(o, "max_budget", None):
+        a += ["--max-budget", f"{o.max_budget:g}"]
     if getattr(o, "board", True) is False:
         a.append("--no-board")
     return shlex.join(a + [selector, target])

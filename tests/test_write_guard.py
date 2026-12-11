@@ -106,6 +106,27 @@ class ClaudeArgv(unittest.TestCase):
                 self.assertLess(a.index("--settings"), a.index("--"))
                 self.assertLess(a.index("--mcp-config"), a.index("--"))   # never swallows the prompt
 
+    def test_effort_budget_and_schema_reach_the_cli_and_a_plain_run_carries_none(self):
+        schema = json.dumps({"type": "object"})
+        a = ADAPTERS["claude"].argv(opts(mode="ask", effort="high", max_budget=2.0, schema=schema), "q")
+        for flag, value in (("--effort", "high"), ("--max-budget-usd", "2"), ("--json-schema", schema)):
+            self.assertEqual(a[a.index(flag) + 1], value)
+            self.assertLess(a.index(flag), a.index("--"))             # never swallows the prompt
+        plain = ADAPTERS["claude"].argv(opts(mode="ask"), "q")
+        self.assertFalse({"--effort", "--max-budget-usd", "--json-schema"} & set(plain))
+
+    def test_a_schema_run_answers_with_its_object_and_a_budget_stop_with_the_clis_reason(self):
+        parse = ADAPTERS["claude"].parse
+        # the two result shapes measured on 2.1.340 (2026-12-11), cut to the fields parse() reads
+        shaped = parse(json.dumps({"type": "result", "is_error": False, "result": "{\"agree\":true}", "session_id": "s",
+                                   "structured_output": {"agree": True, "conclusion": "ยืนยัน"}}))
+        self.assertEqual(json.loads(shaped.result), {"agree": True, "conclusion": "ยืนยัน"})
+        self.assertIn("ยืนยัน", shaped.result)                         # not \u-escaped: the panel shows it to peers
+        stopped = parse(json.dumps({"type": "result", "is_error": True, "subtype": "error_max_budget_usd",
+                                    "errors": ["Reached maximum budget ($0.01)"], "session_id": "s"}))
+        self.assertTrue(stopped.is_error)
+        self.assertEqual(stopped.result, "Reached maximum budget ($0.01)")
+
     def test_other_runs_keep_the_full_tool_set(self):
         cases = [({core.TASK_VAR: "7"}, opts(mode="write", board=True)),      # a write task needs its edit tools
                  ({}, opts(mode="ask", board=True)),                          # not dispatched: the caller's own run

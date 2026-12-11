@@ -333,6 +333,25 @@ class Conformance(unittest.TestCase):
             p = self.ask(refused[0], "--dry-run", "-d", str(self.work), *refused[1:], PROMPT)
             self.assertEqual(p.returncode, 2, (refused, p.stderr))
 
+    def test_effort_budget_and_schema_go_to_claude_and_are_refused_where_no_flag_exists(self):
+        schema = self.work / "shape.json"
+        schema.write_text(json.dumps({"type": "object", "required": ["agree"]}))
+        argv = self.dry("claude", "--no-board", "--effort", "high", "--max-budget", "1.5", "--schema", str(schema))
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "1.5")
+        self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), {"type": "object", "required": ["agree"]})
+        # a role's `effort` is the default on a peer that has the flag, and is no reason to refuse one that has not
+        self.assertEqual((lead := self.dry("claude", "--no-board", "--role", "leader"))[lead.index("--effort") + 1], "high")
+        self.assertEqual((low := self.dry("claude", "--no-board", "--role", "leader", "--effort", "low"))
+                         [low.index("--effort") + 1], "low")
+        self.assertNotIn("--effort", self.dry("copilot", "--no-board", "--role", "leader"))
+        for refused in (("copilot", "--effort", "high"), ("copilot", "--max-budget", "1"),
+                        ("copilot", "--schema", "{}"), ("claude", "--max-budget", "0"),
+                        ("claude", "--max-budget", "inf"), ("claude", "--schema", "not json"),
+                        ("claude", "--schema", "[1]"), ("dialog", "--effort", "high"), ("dialog", "--schema", "{}")):
+            p = self.ask(refused[0], "--dry-run", "--no-board", "-d", str(self.work), *refused[1:], PROMPT)
+            self.assertEqual(p.returncode, 2, (refused, p.stderr))
+
     # -- a failed run names the session its partial stream carried (code-built; no peer turn)
     def resume_lines(self, stderr: str) -> list[str]:
         return [ln for ln in stderr.splitlines() if ln.startswith("[bridge] resume:")]

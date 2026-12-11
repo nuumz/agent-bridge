@@ -48,7 +48,7 @@ for _stream in (sys.stdout, sys.stderr):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
 from bridgelib import judge  # noqa: E402
-from bridgelib.adapters import ADAPTERS, Adapter, Parsed  # noqa: E402
+from bridgelib.adapters import ADAPTERS, EFFORTS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
                             LIBRARY_VAR, TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
 from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, end_left_claimed,  # noqa: E402
@@ -213,6 +213,13 @@ def main() -> int:
     ap.add_argument("--depth", default="", choices=["", "deep", "standard"],
                     help="deep = the peer's strongest model and effort where the adapter maps one (Copilot); "
                          "default: the playbook's `depth` for the run's kind. -M overrides it")
+    ap.add_argument("--effort", default="", choices=["", *EFFORTS],
+                    help="reasoning effort for this run (claude; default: the role's `effort`, else the CLI's own)")
+    ap.add_argument("--max-budget", type=float, default=None, metavar="USD",
+                    help="stop this run once it has spent this much at API list price (claude): the run then fails "
+                         "with the CLI's reason. Checked after a turn, so the last turn may pass it")
+    ap.add_argument("--schema", default="", metavar="JSON|FILE",
+                    help="a JSON Schema the answer must match (claude): the answer is then that JSON object alone")
     ap.add_argument("--ignore-quota", action="store_true",
                     help=f"run even if the peer was marked out of quota in the last {QUOTA_TTL // 60} min (exit 7 otherwise)")
     ap.add_argument("--no-board", dest="board", action="store_false",
@@ -275,6 +282,10 @@ def main() -> int:
         if o.mode == "write" or o.worktree is not None:
             print("ask-agent: dialog is read-only (ask/plan) and runs in the given dir — no -m write / -w", file=sys.stderr)
             return 2
+        if o.effort or o.max_budget is not None or o.schema:
+            # two peers, one of which may have no such flag; and a schema-shaped turn cannot end on [[AGREE]]
+            print("ask-agent: dialog takes no --effort / --max-budget / --schema", file=sys.stderr)
+            return 2
         return dialog(o, prompt)
 
     agent = ADAPTERS[o.agent]
@@ -308,6 +319,32 @@ def main() -> int:
             return 2
         if not o.model and rmeta.get("model") and rmeta.get("peer") == agent.name:
             o.model = rmeta["model"]
+        if not o.effort and "effort" in agent.run_options:    # the role's need, on any peer that has a flag for it
+            o.effort = rmeta.get("effort", "")
+            if o.effort and o.effort not in EFFORTS:
+                print(f"ask-agent: role {o.role}: effort must be one of {', '.join(EFFORTS)}, got {o.effort!r}",
+                      file=sys.stderr)
+                return 2
+    asked = [flag for flag, key, given in (("--effort", "effort", o.effort), ("--max-budget", "max_budget", o.max_budget),
+                                           ("--schema", "schema", o.schema))
+             if given not in ("", None) and key not in agent.run_options]
+    if asked:
+        print(f"ask-agent: {agent.name} has no flag for {', '.join(asked)} — a run without it would not be the run "
+              "you asked for", file=sys.stderr)
+        return 2
+    if o.max_budget is not None and not 0 < o.max_budget < float("inf"):
+        print("ask-agent: --max-budget is an amount above 0 (leave it out for no cap)", file=sys.stderr)
+        return 2
+    if o.schema:
+        try:
+            schema = json.loads(Path(o.schema).read_text() if not o.schema.lstrip().startswith("{") else o.schema)
+        except (OSError, ValueError) as exc:           # ValueError: not JSON, or a file that is not text
+            print(f"ask-agent: --schema is neither a JSON object nor a file holding one ({exc})", file=sys.stderr)
+            return 2
+        if not isinstance(schema, dict):
+            print("ask-agent: --schema must be a JSON object", file=sys.stderr)
+            return 2
+        o.schema = json.dumps(schema, ensure_ascii=False)
 
     judged = dispatch_judged(o, prompt, agent.remote)
     if o.allow_fetch and judged:
