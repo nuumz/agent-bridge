@@ -316,12 +316,24 @@ def disabled_skills() -> set[str]:
         data = json.loads(SETTINGS.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return set()
-    return {k for k, v in (data.get("skillOverrides") or {}).items() if v == "off"}
+    # A peer ignores skillOverrides, so a skill kept for the user would reach it as one the model may pick.
+    return {k for k, v in (data.get("skillOverrides") or {}).items() if v in ("off", "user-invocable-only")}
+
+
+def claude_only(skill: Path) -> bool:
+    """Whether the skill's frontmatter says `harness: claude` (setup.sh keeps it out of ~/.agents/skills too)."""
+    try:
+        text = (skill / "SKILL.md").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    front = re.match(r"---\n(.*?)\n---", text, re.DOTALL)
+    return bool(front and re.search(r"""^\s+harness:\s*["']?claude["']?\s*$""", front.group(1), re.MULTILINE))
 
 
 def bridged_skills() -> tuple[list[Path], set[str]]:
-    """(skill dirs to link into every peer, names disabled in settings.json) — computed once, not once per peer."""
+    """(skill dirs to link into every peer, names a peer must not get) — computed once, not once per peer."""
     off = disabled_skills()
+    off |= {s.name for s in SKILLS_SRC.iterdir() if (s / "SKILL.md").is_file() and claude_only(s)}
     skills = [s for s in sorted(SKILLS_SRC.iterdir())
               if (s / "SKILL.md").is_file() and s.name not in off and s.name not in EXCLUDE]
     return skills, off

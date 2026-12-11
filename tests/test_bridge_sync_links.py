@@ -60,5 +60,25 @@ class SkillLinks(unittest.TestCase):
         self.assertEqual(Path(os.readlink(self.dest_dir / "x")), self.src)
 
 
+class PeerSkillFilter(unittest.TestCase):
+    """A skill kept for the user or declared Claude-only never reaches a peer, which ignores skillOverrides."""
+
+    def test_user_invocable_only_and_claude_only_are_withheld(self):
+        bs = _load()
+        bs.QUIET = True
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            src = home / "skills"
+            for name, front in (("shared", ""), ("kept", ""), ("claude-side", "metadata:\n  harness: claude\n")):
+                (src / name).mkdir(parents=True)
+                (src / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: x\n{front}---\nbody\n")
+            settings = home / "settings.json"
+            settings.write_text('{"skillOverrides": {"kept": "user-invocable-only"}}')
+            bs.SKILLS_SRC, bs.SETTINGS = src, settings
+            skills, off = bs.bridged_skills()
+            self.assertEqual([s.name for s in skills], ["shared"])
+            self.assertEqual(off, {"kept", "claude-side"})
+
+
 if __name__ == "__main__":
     unittest.main()
