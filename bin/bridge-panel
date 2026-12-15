@@ -486,7 +486,11 @@ def synth_prompt(name: str, problem: str, findings: dict[str, str], cross: dict[
             "Write the report in the reply body with exactly these headings: "
             "## Root cause (ranked; each with the citing role and file:line, and whether the panel agreed) · "
             "## Trigger and contributing factors · ## Disputed points (who said what, what would settle it) · "
-            "## Decisions for the user (table: question · options · recommendation · if undecided) · "
+            "## Decisions for the user (table: question · options · recommendation · if undecided — include only "
+            "decisions the user truly owns after settling all code/spec facts; number options 1, 2, 3, never A/B; "
+            "each option must be a complete, mutually exclusive, executable end-to-end solution to the actual problem "
+            "stating exact scope, concrete trade-off/risk, and what remains unsolved so the user can decide in one "
+            "turn without a second round; ground the recommendation in the highest-leverage root cause) · "
             "## Next actions (file-level, smallest change first, with the test that fails without it) · "
             "## Confidence (one line). Cite only evidence a role actually gave; mark anything else UNVERIFIED.")
 

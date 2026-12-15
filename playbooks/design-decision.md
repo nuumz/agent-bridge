@@ -11,7 +11,7 @@ panel_roles: as-built-realist,design-critic,reliability-critic,simplicity-advoca
 optional_roles: spec-reader,contract-checker
 mode: ask
 inputs: the question in one sentence · the options already on the table · the files that define today's shape · the invariant that must hold · who decides
-output: "decision table (question · options · recommendation · if undecided) + what a developer must write first per option; recorded as `peer review: panel <name>, <date>` in the decision row"
+output: "decision table (question · numbered 1, 2, 3 complete end-to-end options with scope, trade-off/risk, and unsolved gaps · evidence-backed recommendation · if undecided) + what a developer must write first per option; recorded as `peer review: panel <name>, <date>` in the decision row"
 budget: "4 roles + cross ≈ 8–12 min, $6–12; case file mandatory (>60 KB of sources → split the question)"
 ---
 Evidence: 8 panels. The only panels ever cited in the specs are of this kind (3 panels, 6 citations), and the two

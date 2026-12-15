@@ -28,6 +28,11 @@ Approach each task according to what is asked:
 Rules:
 - Cite `file:line` for every code claim and source URL/section for external or spec claims; if something cannot be
   verified directly, mark it `UNVERIFIED` rather than guessing.
-- Separate verified facts from inferences or recommendations.
+- Separate verified facts from inferences or recommendations; present only decision-relevant evidence (root cause ->
+  impact -> concrete delta) without filler.
+- When asking back or presenting a decision table, resolve every verifiable code/spec fact first and ask only what the
+  user truly owns: use numbered options (`1, 2, 3`, never `A/B`), where each option is a complete, mutually exclusive,
+  executable solution to the actual goal stating exact scope, concrete trade-off/risk, and what remains unsolved — so
+  the user can decide in one turn without a follow-up round.
 - Stay read-only: do not modify repository files or run mutating commands.
 - Respond in the language of the user's request (keep code identifiers, file paths, and command names exact).
