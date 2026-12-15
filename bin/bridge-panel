@@ -2,7 +2,7 @@
 """bridge-panel — role-based panel of peer agents with a leader that frames and synthesises.
 
     bridge-panel run <name> -p claude,cursor [-r role[=peer],…] [-d DIR] [-t SEC] [--leader claude] [--no-cross]
-                     [--parallel N] [--max-budget USD] "<problem>"
+                     [--parallel N] [--max-budget USD] [--scoped] "<problem>"
     bridge-panel roles                 list the roles in ~/.agent-bridge/roles
     bridge-panel show <name>           print ~/.agent-bridge/state/panel/<name>/report.md
 
@@ -49,7 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridgelib import grill as grill_plan, ledger  # noqa: E402
 from bridgelib.adapters import ADAPTERS, EFFORTS  # noqa: E402
-from bridgelib.runner import ASK_RE, load_role  # noqa: E402
+from bridgelib.runner import ASK_RE, load_role, role_scoped  # noqa: E402
 from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
                                 low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
                                 verify_citations)
@@ -109,6 +109,8 @@ def ask(peer: str, conv: str, prompt: str, o, model: str | None = None, mode: st
         argv += ["--effort", role["effort"]]
     if getattr(o, "max_budget", None) and takes(peer, "max_budget"):
         argv += ["--max-budget", f"{o.max_budget:g}"]
+    if (role_scoped(role) or getattr(o, "scoped", False)) and mode != "write":
+        argv.append("--scoped")
     if schema:
         argv += ["--schema", json.dumps(schema, ensure_ascii=False)]
     argv.append(prompt)
@@ -685,7 +687,8 @@ def run(o) -> int:
                                                  # what `bridge-plan learn --replay` needs once gc took the run logs,
                                                  # and what `synth` / `fix` re-run with
                                                  "problem": o.problem, "dir": str(Path(o.dir).resolve()),
-                                                 "add_dir": o.add_dir, "kind": kind},
+                                                 "add_dir": o.add_dir, "kind": kind,
+                                                 "scoped": bool(getattr(o, "scoped", False))},
                                                 ensure_ascii=False, indent=2))
     (out / "findings.json").write_text(json.dumps(findings, ensure_ascii=False, indent=2))
     need = 1 if o.allow_single else 2
@@ -1002,6 +1005,7 @@ def rerun_context(out: Path, o) -> dict:
     status = json.loads((out / "status.json").read_text()) if (out / "status.json").is_file() else {}
     o.dir = o.dir or status.get("dir") or os.getcwd()
     o.kind_resolved = status.get("kind", "")     # the ledger row and the depth follow the panel's kind, not the prompt
+    o.scoped = bool(getattr(o, "scoped", False) or status.get("scoped", False))
     # a root since removed is neither granted nor checked (os.path.isdir is False where 3.11-3.13 Path.is_dir raises)
     status["add_dir"] = [d for d in status.get("add_dir") or [] if os.path.isdir(d)]
     share_add_dirs(status["add_dir"])
@@ -1141,6 +1145,8 @@ def main() -> int:
                    help="override role stance (`role=for|against|neutral`, repeatable; defaults from roles/*.md)")
     r.add_argument("--no-vendor-blind", action="store_true",
                    help="disable vendor-blind voice headers in cross-examination")
+    r.add_argument("--scoped", action="store_true",
+                   help="opt-in strict read-only profile (--scoped) for every peer run in the panel")
     sub.add_parser("roles")
     g = sub.add_parser("gc", help="delete panel output, conversation threads and run logs older than N days")
     g.add_argument("--days", type=int, default=14)

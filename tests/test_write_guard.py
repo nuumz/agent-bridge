@@ -127,6 +127,28 @@ class ClaudeArgv(unittest.TestCase):
         self.assertTrue(stopped.is_error)
         self.assertEqual(stopped.result, "Reached maximum budget ($0.01)")
 
+    def test_scoped_opt_in_reuses_strict_read_only_profile_without_task_env(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(core.TASK_VAR, None)
+            with_board = ADAPTERS["claude"].argv(opts(mode="ask", board=True, scoped=True), "q")
+            self.assertEqual(with_board[with_board.index("--tools") + 1], "Read,Grep,Glob,Bash")
+            self.assertIn("--strict-mcp-config", with_board)
+            self.assertIn("--disable-slash-commands", with_board)
+            servers = json.loads(with_board[with_board.index("--mcp-config") + 1])["mcpServers"]
+            self.assertEqual(list(servers), ["bridge"])
+            self.assertEqual(json.loads(with_board[with_board.index("--settings") + 1]),
+                             {"permissions": {"blockReadsOutsideWorkingDirectories": True}})
+            self.assertLess(with_board.index("--mcp-config"), with_board.index("--"))
+
+            no_board = ADAPTERS["claude"].argv(opts(mode="plan", board=False, scoped=True), "q")
+            self.assertEqual(no_board[no_board.index("--tools") + 1], "Read,Grep,Glob,Bash")
+            self.assertIn("--strict-mcp-config", no_board)
+            self.assertNotIn("--mcp-config", no_board)
+
+            write = ADAPTERS["claude"].argv(opts(mode="write", board=True, scoped=True), "q")
+            self.assertNotIn("--strict-mcp-config", write)
+            self.assertNotIn("--tools", write)
+
     def test_other_runs_keep_the_full_tool_set(self):
         cases = [({core.TASK_VAR: "7"}, opts(mode="write", board=True)),      # a write task needs its edit tools
                  ({}, opts(mode="ask", board=True)),                          # not dispatched: the caller's own run

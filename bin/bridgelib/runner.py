@@ -562,10 +562,11 @@ def list_convs() -> list[dict[str, Any]]:
 CONV_RESUME_WINDOW = 60 * 60
 
 
-def resumable(match: dict[str, Any] | None, peer: str) -> bool:
-    """True when a `find_matching_convs` row may be resumed for `peer`: same directory, a saved session for that peer,
-    and touched within CONV_RESUME_WINDOW."""
+def resumable(match: dict[str, Any] | None, peer: str, *, scoped: bool = False) -> bool:
+    """True when a `find_matching_convs` row may be resumed for `peer`: same directory, matching `--scoped` profile, a
+    saved session for that peer, and touched within CONV_RESUME_WINDOW."""
     return bool(match and match["same_dir"] and match["sessions"].get(peer)
+                and bool(match.get("scoped")) == bool(scoped)
                 and time.time() - float(match.get("updated") or 0) <= CONV_RESUME_WINDOW)
 
 
@@ -625,6 +626,7 @@ def find_matching_convs(workdir: str | None = None, kind: str = "", peer: str = 
             "kind": st.get("kind") or "",
             "role": st.get("role") or "",
             "model": st.get("model") or "",
+            "scoped": bool(st.get("scoped")),
             "sessions": dict(sessions),
             "turns": int(st.get("turns") or 0),
             "updated": st.get("mtime", 0),
@@ -740,6 +742,32 @@ def resolve_depth(o: argparse.Namespace, prompt: str, conv: Conv | None = None) 
         conv.state["depth"] = "deep"          # saved with the request this run records (a dry run saves nothing)
 
 
+def role_scoped(meta: dict[str, Any] | None) -> bool:
+    """True when a role or playbook frontmatter sets `scoped: true|1|yes`."""
+    return bool(meta and str(meta.get("scoped") or "").strip().lower() in ("true", "1", "yes"))
+
+
+def resolve_scoped(o: argparse.Namespace, conv: Conv | None = None) -> None:
+    """Keep a thread's `--scoped` profile across follow-up turns so a resume never switches tool catalog mid-thread."""
+    state = getattr(conv, "state", None)
+    if getattr(o, "mode", "ask") == "write":
+        if isinstance(state, dict) and state.get("scoped") is True:
+            state["scoped"] = False              # write turn forks to full tools; later read turns stay unscoped
+        return
+    if getattr(o, "text", False) or not isinstance(state, dict):
+        return
+    if state.get("scoped") is True:
+        o.scoped = True
+    elif getattr(o, "scoped", False):
+        sessions = state.get("sessions")
+        if isinstance(sessions, dict) and sessions.get("claude"):
+            print(f"[bridge] warning: conv '{state.get('name', '?')}' already holds an unscoped claude session — "
+                  "keeping unscoped profile", file=sys.stderr)
+            o.scoped = False
+        else:
+            state["scoped"] = True                # saved with the request this run records (a dry run saves nothing)
+
+
 def print_resume(agent: Adapter, o: argparse.Namespace, failed: Parsed | None) -> None:
     """`[bridge] resume:` for a failed run whose output named a session. Conv records a session only on success, so
     `--conv` would resume the last good one (or none): the line names the session this run left, as the adapter that
@@ -775,6 +803,8 @@ def resume_cmd(peer: str, o: argparse.Namespace, selector: str, target: str) -> 
         a += ["--effort", o.effort]
     if getattr(o, "max_budget", None):
         a += ["--max-budget", f"{o.max_budget:g}"]
+    if getattr(o, "scoped", False):
+        a.append("--scoped")
     if getattr(o, "board", True) is False:
         a.append("--no-board")
     return shlex.join(a + [selector, target])
@@ -859,6 +889,9 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         role_prefix = f"(Specialist role `{role_name}`: {rmeta['prompt']})\n\n"
         if not getattr(o, "model", "") and rmeta.get("model") and rmeta.get("peer") == agent.name:
             o.model = rmeta["model"]
+        if role_scoped(rmeta) and getattr(o, "mode", "ask") != "write" and not getattr(o, "text", False):
+            o.scoped = True
+    resolve_scoped(o, conv)
     memory_block = ""
     if getattr(o, "memory", False):
         saved_mem = load_memory(str(getattr(o, "dir", "") or ""))

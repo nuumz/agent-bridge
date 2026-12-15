@@ -53,7 +53,8 @@ from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_di
                             LIBRARY_VAR, TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
 from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, end_left_claimed,  # noqa: E402
                               execute, find_matching_convs,
-                              list_convs, load_role, print_parsed, protocol, resolve_depth, resumable)
+                              list_convs, load_role, print_parsed, protocol, resolve_depth, resolve_scoped, resumable,
+                              role_scoped)
 
 # a prompt that leans on an earlier turn; sent with no --conv/--session it reaches a fresh session that has none of
 # it (the 2026-11-15 stale card began as such a follow-up)
@@ -224,6 +225,9 @@ def main() -> int:
                     help=f"run even if the peer was marked out of quota in the last {QUOTA_TTL // 60} min (exit 7 otherwise)")
     ap.add_argument("--no-board", dest="board", action="store_false",
                     help="do not expose the bridge board to the peer (Claude then runs in plan mode)")
+    ap.add_argument("--scoped", action="store_true",
+                    help="opt-in strict read-only profile (claude: Read,Grep,Glob,Bash + board MCP only, no user "
+                         "MCP / skills / slash commands, reads confined to workspace / --add-dir)")
     ap.add_argument("--text", action="store_true",
                     help="text-only one-shot (claude): no tools, no user settings / CLAUDE.md / skills / MCP / hooks, "
                          "no saved session — for a prompt that carries all its data (implies --no-board)")
@@ -301,14 +305,19 @@ def main() -> int:
         return 2
     if o.text:
         # a text-only run saves no session, reads nothing and writes nothing: one prompt in, one answer out
-        if agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.conv_auto or o.session or o.cont or o.allow_fetch:
-            print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session, -c or --allow-fetch",
+        if (agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.conv_auto
+                or o.session or o.cont or o.allow_fetch or o.scoped):
+            print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session, -c, "
+                  "--allow-fetch or --scoped",
                   file=sys.stderr)
             return 2
         o.board = False
 
     if o.allow_fetch and o.mode == "write":
         print("ask-agent: --allow-fetch is read-only only — refused with -m write", file=sys.stderr)
+        return 2
+    if o.scoped and o.mode == "write":
+        print("ask-agent: --scoped is read-only (-m ask|plan) — refused with -m write", file=sys.stderr)
         return 2
 
     if o.role:
@@ -319,6 +328,8 @@ def main() -> int:
             return 2
         if not o.model and rmeta.get("model") and rmeta.get("peer") == agent.name:
             o.model = rmeta["model"]
+        if role_scoped(rmeta) and o.mode != "write" and not o.text:
+            o.scoped = True
         if not o.effort and "effort" in agent.run_options:    # the role's need, on any peer that has a flag for it
             o.effort = rmeta.get("effort", "")
             if o.effort and o.effort not in EFFORTS:
@@ -353,9 +364,9 @@ def main() -> int:
 
     if o.conv_auto and not o.conv and not o.session:
         matches = find_matching_convs(o.dir, kind=o.kind, peer=agent.name, role=o.role, query=prompt, limit=3)
-        # High-confidence reuse guard: same dir, a saved session for this peer, touched within the resume window,
-        # AND the same kind or a >=70 score — the best such row, not merely the best-scored one
-        top = next((m for m in matches if resumable(m, agent.name)
+        # High-confidence reuse guard: same dir, matching --scoped profile, a saved session for this peer, touched
+        # within the resume window, AND the same kind or a >=70 score — the best such row, not merely the best-scored one
+        top = next((m for m in matches if resumable(m, agent.name, scoped=o.scoped)
                     and ((o.kind and m["kind"] == o.kind) or m["score"] >= 70)), None)
         if top:
             o.conv = top["conv"]
@@ -374,6 +385,7 @@ def main() -> int:
     if o.dry_run:
         o.session = session or ""
         resolve_depth(o, prompt, conv)
+        resolve_scoped(o, conv)
         notes = agent.prepare(o, True)
         o.usage_file = "<run log>.usage.json"           # a real run names it after its log
         role_prefix = f"(Specialist role `{o.role}`: {load_role(o.role)['prompt']})\n\n" if o.role else ""
@@ -382,6 +394,7 @@ def main() -> int:
                           "env": {HOP_VAR: "1", **BoardRun(agent, False, Path("-")).env},
                           "prepare": notes, "conv": o.conv or None, "session": session,
                           "role": o.role or None, "model": o.model or None, "allow_fetch": o.allow_fetch,
+                          "scoped": o.scoped,
                           "judge": {"argv": judge.argv(judged[1]), "data": judged[1]} if judged else None},
                          ensure_ascii=False, indent=2))
         return 0

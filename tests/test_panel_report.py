@@ -308,9 +308,40 @@ class Traces(unittest.TestCase):
         self.assertNotIn("patch.md", left)
         self.assertIn("agreement.md", left)
         roots = [str(given), str(spec)]
-        self.assertEqual({k: status[k] for k in ("problem", "dir", "add_dir", "kind")},
-                         {"problem": "Check it", "dir": str(ws), "add_dir": roots, "kind": "doc-readiness"})
+        self.assertEqual({k: status[k] for k in ("problem", "dir", "add_dir", "kind", "scoped")},
+                         {"problem": "Check it", "dir": str(ws), "add_dir": roots, "kind": "doc-readiness",
+                          "scoped": False})
         self.assertTrue(grants and all(g == roots for g in grants))    # what the leader and every role were granted
+
+    def test_role_scoped_and_panel_scoped_pass_dash_dash_scoped_and_persist_in_rerun(self):
+        bp = _load()
+        self.assertTrue(bp.role_scoped({"scoped": "true"}))
+        self.assertFalse(bp.role_scoped({"scoped": "false"}))
+        self.assertFalse(bp.role_scoped({}))
+        seen_argv = []
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d).resolve()
+            o = argparse.Namespace(timeout=30, dir=str(ws), kind_resolved="doc-readiness", scoped=False)
+            with mock.patch.object(bp, "run_tool",
+                                   side_effect=lambda a: (seen_argv.append(a),
+                                                          argparse.Namespace(returncode=0, stdout="ok", stderr=""))[1]):
+                bp.ask("claude", "panel-p-r", "q", o, role={})
+                bp.ask("claude", "panel-p-r", "q", o, role={"scoped": "true"})
+                o.scoped = True
+                bp.ask("claude", "panel-p-r", "q", o, role={})
+                bp.ask("claude", "panel-p-r", "q", o, mode="write", role={"scoped": "true"})
+            self.assertNotIn("--scoped", seen_argv[0])
+            self.assertIn("--scoped", seen_argv[1])
+            self.assertIn("--scoped", seen_argv[2])
+            self.assertNotIn("--scoped", seen_argv[3])
+            panel = ws / "panel" / "p"
+            panel.mkdir(parents=True)
+            (panel / "status.json").write_text(json.dumps({"dir": str(ws), "add_dir": [], "kind": "doc-readiness",
+                                                           "scoped": True}))
+            ro = argparse.Namespace(dir=None, scoped=False)
+            with mock.patch.dict(os.environ):
+                bp.rerun_context(panel, ro)
+            self.assertTrue(ro.scoped)
 
 
 def _load_fix():

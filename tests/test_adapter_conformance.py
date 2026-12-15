@@ -329,9 +329,38 @@ class Conformance(unittest.TestCase):
         plain = self.dry("claude", "--no-board")
         self.assertNotIn("--tools", plain)
         for refused in (("copilot", "--text"), ("claude", "--text", "-m", "write"), ("claude", "--text", "--conv", "x"),
-                        ("claude", "--text", "--session", "s")):
+                        ("claude", "--text", "--session", "s"), ("claude", "--text", "--scoped"),
+                        ("claude", "--scoped", "-m", "write")):
             p = self.ask(refused[0], "--dry-run", "-d", str(self.work), *refused[1:], PROMPT)
             self.assertEqual(p.returncode, 2, (refused, p.stderr))
+
+    def test_scoped_thread_keeps_strict_profile_across_follow_up_turns(self):
+        first = self.ask("claude", "--scoped", "--no-board", "--conv", "scoped-th", "-d", str(self.work), PROMPT)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        follow = self.dry("claude", "--no-board", "--conv", "scoped-th")
+        self.assertIn("--strict-mcp-config", follow)
+        self.assertEqual(follow[follow.index("--tools") + 1], "Read,Grep,Glob,Bash")
+        # --conv-auto without --scoped does not hijack a scoped thread
+        auto_unscoped = self.ask("claude", "--dry-run", "--no-board", "--conv-auto", "-d", str(self.work), PROMPT)
+        self.assertEqual(auto_unscoped.returncode, 0, auto_unscoped.stderr)
+        self.assertIn("starting new thread", auto_unscoped.stderr)
+        self.assertNotIn("--strict-mcp-config", json.loads(auto_unscoped.stdout)["argv"])
+        # --conv-auto with --scoped resumes the matching scoped thread
+        auto_scoped = self.ask("claude", "--dry-run", "--scoped", "--no-board", "--conv-auto", "-d", str(self.work), PROMPT)
+        self.assertEqual(auto_scoped.returncode, 0, auto_scoped.stderr)
+        self.assertIn("resuming 'scoped-th'", auto_scoped.stderr)
+        # a write turn on a scoped thread clears scoped so later read turns keep the write turn's full profile
+        wrote = self.ask("claude", "-m", "write", "--no-board", "--conv", "scoped-th", "-d", str(self.work), PROMPT)
+        self.assertEqual(wrote.returncode, 0, wrote.stderr)
+        after_write = self.dry("claude", "--no-board", "--conv", "scoped-th")
+        self.assertNotIn("--strict-mcp-config", after_write)
+        # an existing unscoped session refuses to flip to --scoped mid-thread
+        plain_first = self.ask("claude", "--no-board", "--conv", "plain-th", "-d", str(self.work), PROMPT)
+        self.assertEqual(plain_first.returncode, 0, plain_first.stderr)
+        flip = self.ask("claude", "--dry-run", "--scoped", "--no-board", "--conv", "plain-th", "-d", str(self.work), PROMPT)
+        self.assertEqual(flip.returncode, 0, flip.stderr)
+        self.assertIn("keeping unscoped profile", flip.stderr)
+        self.assertNotIn("--strict-mcp-config", json.loads(flip.stdout)["argv"])
 
     def test_effort_budget_and_schema_go_to_claude_and_are_refused_where_no_flag_exists(self):
         schema = self.work / "shape.json"
@@ -367,9 +396,10 @@ class Conformance(unittest.TestCase):
         spaced.mkdir()
         second.mkdir()
         opts = ["-d", str(spaced), "-m", "plan", "--add-dir", str(self.extra), "--add-dir", str(second),
-                "--deny", "Bash(curl:*)", "-M", "model-x", "--no-board"]
+                "--deny", "Bash(curl:*)", "-M", "model-x", "--scoped", "--no-board"]
         return spaced, opts, ["-d", str(spaced.resolve()), "-m", "plan", "--add-dir", str(self.extra),
-                              "--add-dir", str(second), "--deny", "Bash(curl:*)", "-M", "model-x", "--no-board"]
+                              "--add-dir", str(second), "--deny", "Bash(curl:*)", "-M", "model-x",
+                              "--scoped", "--no-board"]
 
     def test_a_failed_run_resume_line_keeps_its_grants_and_restrictions(self):
         spaced, opts, flags = self.granted()

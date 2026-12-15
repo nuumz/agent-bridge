@@ -156,19 +156,21 @@ class Claude(Adapter):
             # system prompt instead of ~33k cache-written per call (measured on 2.1.326, 2026-11-22)
             a += ["--tools", "", "--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands",
                   "--no-session-persistence"]
-        elif o.board and o.mode != "write" and os.environ.get(TASK_VAR, "").isdigit():
-            # a dispatched read-only task (a board or A2A request): the read tools and the board, as for Copilot and
-            # Codex — not the user's other MCP servers (mail, drive), skills or slash commands. First turn 35.4k → 18.2k
-            # tokens, and the board tools load without a ToolSearch turn (measured on a PONG, 2026-12-08). The user's
-            # settings stay: their hooks guard what a run may do. The task's text is another agent's (a board peer, an
-            # A2A client): the pre-approved `cat` / `head` / `rg` would read any path it names, so this run's settings
-            # refuse a read outside the workspace and --add-dir (measured on 2.1.340, 2026-12-10: `cat <outside>` printed
-            # the file without it; the Read tool was already refused). A check of the paths a command names, not a
-            # sandbox; a CLI before 2.1.257 ignores the key
-            board = {"command": str(BOARD_BIN), "args": ["serve"], "env": {"AGENT_BRIDGE_AGENT": self.name}}
-            a += ["--tools", ",".join(CLAUDE_TASK_TOOLS), "--strict-mcp-config",
-                  "--mcp-config", json.dumps({"mcpServers": {BOARD_SERVER: board}}), "--disable-slash-commands",
+        elif o.mode != "write" and (getattr(o, "scoped", False)
+                                    or (o.board and os.environ.get(TASK_VAR, "").isdigit())):
+            # a dispatched read-only task (a board or A2A request) or an explicit `--scoped` read-only run: the read
+            # tools and (when board is on) the board, as for Copilot and Codex — not the user's other MCP servers (mail,
+            # drive), skills or slash commands. First turn 35.4k → 18.2k tokens, and the board tools load without a
+            # ToolSearch turn (measured on a PONG, 2026-12-08). The user's settings stay: their hooks guard what a run
+            # may do. On a dispatched task the text is another agent's (a board peer, an A2A client), so pre-approved
+            # `cat` / `head` / `rg` are confined to the workspace and --add-dir (measured on 2.1.340, 2026-12-10:
+            # `cat <outside>` printed the file without it; the Read tool was already refused). A check of the paths a
+            # command names, not a sandbox; a CLI before 2.1.257 ignores the key
+            a += ["--tools", ",".join(CLAUDE_TASK_TOOLS), "--strict-mcp-config", "--disable-slash-commands",
                   "--settings", json.dumps({"permissions": {"blockReadsOutsideWorkingDirectories": True}})]
+            if o.board:
+                board = {"command": str(BOARD_BIN), "args": ["serve"], "env": {"AGENT_BRIDGE_AGENT": self.name}}
+                a += ["--mcp-config", json.dumps({"mcpServers": {BOARD_SERVER: board}})]
         return a
 
     # --fork-session: a resumed run gets a session id of its own, so a peer never writes into the session it resumes
@@ -640,11 +642,19 @@ class Copilot(Adapter):
     @staticmethod
     def _user_mcp_servers(board: bool) -> list[str]:
         """Every server of ~/.copilot/mcp-config.json — a user-registered board server too when the run opts out."""
+        cfg = HOME / ".copilot/mcp-config.json"
         try:
-            servers = json.loads((HOME / ".copilot/mcp-config.json").read_text()).get("mcpServers") or {}
-        except (OSError, ValueError, AttributeError):
+            raw = json.loads(cfg.read_text())
+        except FileNotFoundError:
             return []
-        return [n for n in servers if n != BOARD_SERVER or not board] if isinstance(servers, dict) else []
+        except (OSError, ValueError) as exc:
+            print(f"[bridge] warning: could not parse {cfg} ({exc}) — user MCP servers stay enabled", file=sys.stderr)
+            return []
+        if not isinstance(raw, dict) or not isinstance(raw.get("mcpServers", {}), dict):
+            print(f"[bridge] warning: {cfg} has invalid mcpServers — user MCP servers stay enabled", file=sys.stderr)
+            return []
+        servers = raw.get("mcpServers") or {}
+        return [n for n in servers if n != BOARD_SERVER or not board]
 
     def read_usage(self, parsed, log):
         # the file is the session's running total, like ai_credits_session: on a resumed session it is never this
