@@ -530,7 +530,7 @@ class Copilot(Adapter):
     # A deep run (ask-agent --depth, or the playbook's `depth: deep`) names a model and an effort: left on `auto`, the
     # CLI's router rated reviews and root-cause hunts "medium complexity" and ran 58 of 81 on its mid model
     # (2026-10-30..11-13), and `auto` refuses --reasoning-effort. Model ids change monthly — override here, not in code.
-    DEEP_VAR, DEEP_DEFAULT = "AGENT_BRIDGE_COPILOT_DEEP", "gpt-6.1-sol:high"
+    DEEP_VAR, DEEP_DEFAULT = "AGENT_BRIDGE_COPILOT_DEEP", "gpt-6.2-sol:high"
 
     def auth_hint(self):
         try:
