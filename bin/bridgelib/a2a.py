@@ -41,7 +41,12 @@ from typing import Any
 
 import boardlib
 
-from .core import HOME, STATE, a2a_node_token_var, quota_block
+from . import acp, evidence, ledger, policy
+from .adapters import ADAPTERS
+from .core import HOME, STATE, a2a_node_token_var, end_group, peer_env, quota_block, quota_hit, quota_mark
+
+ACP_FAMILIES = acp.ACP_FAMILIES
+CONTEXT_SUB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 A2A_VERSION = "0.3.0"           # the Agent2Agent protocol version the card announces
 BRIDGE_VERSION = "1.0"          # this transport's own version (the envelope stays v1: an A2A task is one request)
@@ -148,19 +153,25 @@ def strip_headers(body: str) -> str:
 
 
 def agent_card(name: str, url: str, families: list[str], description: str | None = None,
-               auth: bool = True) -> dict:
+               auth: bool = True, *, streaming: bool = False, acp_mode: bool = False) -> dict:
     """The A2A agent card: what this bridge is, where it listens, and the one skill it offers."""
+    default_desc = (
+        "agent-bridge (ACP runtime): warm persistent ACP sessions "
+        f"({', '.join(families)}) with live SSE streaming (message/stream, tasks/resubscribe) and per-client "
+        "contextId thread continuity. Read-only by default."
+        if acp_mode else
+        "agent-bridge: a task sent here becomes a request on the shared board of the coding agents on this "
+        "machine, addressed to one of its peer families; a human dispatches it and the peer's reply is the result. "
+        f"Families reachable through this card: {', '.join(families)}. Read-only by default."
+    )
     card: dict = {
         "name": name,
-        "description": description or (
-            "agent-bridge: a task sent here becomes a request on the shared board of the coding agents on this "
-            "machine, addressed to one of its peer families; a human dispatches it and the peer's reply is the result. "
-            f"Families reachable through this card: {', '.join(families)}. Read-only by default."),
+        "description": description or default_desc,
         "url": url,
         "version": BRIDGE_VERSION,
         "protocolVersion": A2A_VERSION,
         "preferredTransport": "JSONRPC",
-        "capabilities": {"streaming": False, "pushNotifications": False, "stateTransitionHistory": False},
+        "capabilities": {"streaming": bool(streaming), "pushNotifications": False, "stateTransitionHistory": False},
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
         "skills": [{
@@ -674,11 +685,685 @@ def client_bound(name: str, path: Path | None = None) -> bool:
 # ----------------------------------------------------------------------------- server: board mapping
 class Config:
     def __init__(self, name: str, url: str, families: list[str], workdir: str, clients: dict[str, str],
-                 allow_write: bool = False, max_block: int = 60):
+                 allow_write: bool = False, max_block: int = 60, *,
+                 acp_engine: AcpEngine | None = None, card_key: str | None = None,
+                 add_dirs: list[str] | None = None):
         self.name, self.url, self.families, self.workdir = name, url, list(families), str(workdir)
         self.clients, self.allow_write, self.max_block = dict(clients), allow_write, max_block   # clients: at start;
         # the handler authenticates against the table per request, so `client add|remove` need no restart
         self.tls = False                                 # set by make_server: this server speaks TLS itself
+        self.acp_engine = acp_engine
+        self.card_key = card_key
+        self.add_dirs = list(add_dirs or [])
+
+
+class TaskStream:
+    """Thread-safe SSE event buffer + live condition for one A2A task (`a2a:<client>/<seq>`)."""
+
+    def __init__(self, tid_str: str, context_id: str):
+        self.tid_str = tid_str
+        self.context_id = context_id
+        self._cond = threading.Condition()
+        self.events: list[dict[str, Any]] = []
+        self.done = False
+        self.final_state: str | None = None
+        self.metadata: dict[str, Any] = {}
+
+    def emit_chunk(self, text: str) -> None:
+        if not text:
+            return
+        with self._cond:
+            if self.done:
+                return
+            self.events.append({
+                "kind": "artifact-update",
+                "taskId": self.tid_str,
+                "contextId": self.context_id,
+                "artifact": {"artifactId": f"{self.tid_str}/reply", "parts": [{"kind": "text", "text": text}]},
+            })
+            self._cond.notify_all()
+
+    def emit_status(self, state: str, *, final: bool = False, text: str = "", note: str = "",
+                    metadata: dict[str, Any] | None = None) -> None:
+        with self._cond:
+            if self.done:
+                return
+            st: dict[str, Any] = {"state": state, "timestamp": iso(None)}
+            if note:
+                st["message"] = message("agent", note, task=self.tid_str, context=self.context_id)
+            ev: dict[str, Any] = {
+                "kind": "status-update",
+                "taskId": self.tid_str,
+                "contextId": self.context_id,
+                "status": st,
+                "final": bool(final),
+            }
+            if state == "completed" and text:
+                ev["artifact"] = {"artifactId": f"{self.tid_str}/reply", "parts": [{"kind": "text", "text": text}]}
+            if metadata:
+                self.metadata = dict(metadata)
+                ev["metadata"] = dict(metadata)
+            elif self.metadata:
+                ev["metadata"] = dict(self.metadata)
+            self.events.append(ev)
+            if final or state in STOP_STATES:
+                self.done = True
+                self.final_state = state
+            self._cond.notify_all()
+
+    def wait(self, timeout: float) -> bool:
+        end = time.time() + max(0.0, timeout)
+        with self._cond:
+            while not self.done:
+                left = end - time.time()
+                if left <= 0:
+                    return False
+                self._cond.wait(timeout=left)
+            return True
+
+    def subscribe(self, deadline: float, keepalive: float = 15.0):
+        idx = 0
+        last_sent = time.monotonic()
+        while True:
+            with self._cond:
+                while idx >= len(self.events) and not self.done:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        return
+                    if keepalive > 0 and (time.monotonic() - last_sent) >= keepalive:
+                        break
+                    self._cond.wait(timeout=min(left, 1.0))
+                batch = self.events[idx:]
+                idx = len(self.events)
+                finished = self.done
+            if batch:
+                for ev in batch:
+                    yield ev
+                last_sent = time.monotonic()
+            elif not finished and keepalive > 0 and (time.monotonic() - last_sent) >= keepalive:
+                yield None
+                last_sent = time.monotonic()
+            if finished:
+                return
+            if time.time() >= deadline:
+                return
+
+
+class _Slot:
+    """One pooled warm ACP session keyed by `(client, family, mode, model, context_id)`."""
+
+    def __init__(self, key: tuple[str, str, str, str, str], client: str, family: str, mode: str,
+                 model: str | None, context_id: str):
+        self.key = key
+        self.client = client
+        self.family = family
+        self.mode = mode
+        self.model = model
+        self.context_id = context_id
+        self.lock = threading.Lock()
+        self.peer: acp.AcpPeer | None = None
+        self.acp_session: str | None = None
+        self.bootstrapped = False
+        self.busy = False
+        self.closed = False
+        self.last_used = time.monotonic()
+        self.active_stream: TaskStream | None = None
+
+    def emit_chunk(self, text: str) -> None:
+        s = self.active_stream
+        if s is not None:
+            s.emit_chunk(text)
+
+
+class AcpEngine:
+    """Manages warm persistent ACP peers (`copilot --acp`, `agy acp`) behind `bridge-a2a serve --acp`."""
+
+    def __init__(self, workdir: str, families: list[str], *, allow_write: bool = False,
+                 add_dirs: list[str] | None = None, idle_ttl: int = 900, max_sessions: int = 8,
+                 max_concurrent: int = 2, turn_timeout: int = 890):
+        self.workdir = str(Path(workdir).resolve())
+        self.families = list(families)
+        self.allow_write = allow_write
+        self.add_dirs = [str(Path(d).expanduser().resolve()) for d in (add_dirs or ())]
+        self.idle_ttl = max(0, int(idle_ttl))
+        self.max_sessions = max(1, int(max_sessions))
+        self.max_concurrent = max(1, int(max_concurrent))
+        self.turn_timeout = max(5, int(turn_timeout))
+        self._lock = threading.Lock()
+        self._slots: dict[tuple[str, str, str, str, str], _Slot] = {}
+        self._saved_sessions: dict[tuple[str, str, str], str] = {}
+        self._inflight_count: dict[str, int] = {f: 0 for f in self.families}
+        self._semaphores: dict[str, threading.Semaphore] = {
+            f: threading.Semaphore(self.max_concurrent) for f in self.families
+        }
+        self._streams: dict[str, TaskStream] = {}
+        self._task_contexts: dict[str, str] = {}
+        self._task_meta: dict[str, dict[str, Any]] = {}
+        self._cancelled: set[str] = set()
+        self._inflight_peer: dict[str, acp.AcpPeer] = {}
+        self._stop_event = threading.Event()
+        self._closed = False
+        self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
+        self._reaper.start()
+
+    def is_busy(self, family: str) -> bool:
+        with self._lock:
+            return self._inflight_count.get(family, 0) >= self.max_concurrent
+
+    def context_for(self, tid_str: str) -> str | None:
+        with self._lock:
+            return self._task_contexts.get(tid_str)
+
+    def meta_for(self, tid_str: str) -> dict[str, Any] | None:
+        with self._lock:
+            m = self._task_meta.get(tid_str)
+            return dict(m) if m else None
+
+    def get_stream(self, tid_str: str) -> TaskStream | None:
+        with self._lock:
+            return self._streams.get(tid_str)
+
+    def _close_slot(self, slot: _Slot) -> None:
+        slot.closed = True
+        peer = slot.peer
+        slot.peer = None
+        if peer is not None:
+            try:
+                peer.close()
+            except OSError:
+                pass
+            end_group(peer.proc, 5)
+
+    def _reap_locked(self) -> list[_Slot]:
+        now_m = time.monotonic()
+        drop: list[_Slot] = []
+        for k, slot in list(self._slots.items()):
+            if slot.busy:
+                continue
+            if (now_m - slot.last_used) >= self.idle_ttl:
+                self._slots.pop(k, None)
+                drop.append(slot)
+        if len(self._slots) > self.max_sessions:
+            unlocked = sorted(
+                (s for s in self._slots.values() if not s.busy),
+                key=lambda s: s.last_used,
+            )
+            excess = len(self._slots) - self.max_sessions
+            for slot in unlocked[:excess]:
+                self._slots.pop(slot.key, None)
+                drop.append(slot)
+        return drop
+
+    def reap_idle(self) -> int:
+        with self._lock:
+            to_close = self._reap_locked()
+        for slot in to_close:
+            self._close_slot(slot)
+        return len(to_close)
+
+    def _reap_loop(self) -> None:
+        while not self._stop_event.is_set():
+            wait_s = min(30.0, max(0.5, float(self.idle_ttl))) if self.idle_ttl > 0 else 1.0
+            if self._stop_event.wait(timeout=wait_s):
+                break
+            self.reap_idle()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            slots = list(self._slots.values())
+            self._slots.clear()
+        self._stop_event.set()
+        for slot in slots:
+            self._close_slot(slot)
+
+    def cancel_task(self, tid_str: str) -> None:
+        with self._lock:
+            self._cancelled.add(tid_str)
+            peer = self._inflight_peer.get(tid_str)
+            stream = self._streams.get(tid_str)
+        if peer is not None:
+            try:
+                peer.cancel()
+            except (OSError, ValueError):
+                pass
+        if stream is not None and not stream.done:
+            stream.emit_status("canceled", final=True, note="canceled by client")
+
+    def _remember_meta(self, tid_str: str, meta: dict[str, Any]) -> None:
+        with self._lock:
+            self._task_meta[tid_str] = dict(meta)
+            while len(self._task_meta) > 512:
+                self._task_meta.pop(next(iter(self._task_meta)))
+
+    def start_turn(self, *, client: str, topic: str, tid: int, seq: int, task_id_int: int,
+                   task_origin: str, requested_by: str, family: str, mode: str, model: str | None,
+                   shape: str, accept: str, text: str, context_id: str, client_origin_type: str) -> TaskStream:
+        tid_str = task_id(topic, seq)
+        stream = TaskStream(tid_str, context_id)
+        stream.emit_status("submitted", final=False)
+        with self._lock:
+            self._streams[tid_str] = stream
+            while len(self._streams) > 256:
+                self._streams.pop(next(iter(self._streams)))
+            self._task_contexts[tid_str] = context_id
+            while len(self._task_contexts) > 512:
+                self._task_contexts.pop(next(iter(self._task_contexts)))
+            self._inflight_count[family] = self._inflight_count.get(family, 0) + 1
+            if family not in self._semaphores:
+                self._semaphores[family] = threading.Semaphore(self.max_concurrent)
+        t = threading.Thread(
+            target=self._run_task,
+            kwargs={
+                "client": client,
+                "topic": topic,
+                "tid": tid,
+                "seq": seq,
+                "tid_str": tid_str,
+                "task_id_int": task_id_int,
+                "task_origin": task_origin,
+                "requested_by": requested_by,
+                "family": family,
+                "mode": mode,
+                "model": model,
+                "shape": shape,
+                "accept": accept,
+                "text": text,
+                "context_id": context_id,
+                "client_origin_type": client_origin_type,
+                "stream": stream,
+            },
+            daemon=True,
+        )
+        t.start()
+        return stream
+
+    def _acquire_slot(self, client: str, family: str, mode: str, model: str | None, context_id: str) -> _Slot | None:
+        key = (client, family, mode, model or "", context_id)
+        while True:
+            with self._lock:
+                if self._closed:
+                    return None
+                to_close = self._reap_locked()
+                slot = self._slots.get(key)
+                if slot is None:
+                    slot = _Slot(key, client, family, mode, model, context_id)
+                    self._slots[key] = slot
+            for old in to_close:
+                self._close_slot(old)
+            slot.lock.acquire()
+            with self._lock:
+                if self._closed:
+                    slot.lock.release()
+                    return None
+                if not slot.closed and self._slots.get(key) is slot:
+                    slot.busy = True
+                    slot.last_used = time.monotonic()
+                    return slot
+            slot.lock.release()
+
+    def _fail_task(self, conn, tid: int, seq: int, tid_str: str, task_id_int: int, run_id: str,
+                   topic: str, client: str, stream: TaskStream, reason: str,
+                   extra_body: str = "", asked: str | None = None,
+                   meta_usage: dict[str, Any] | None = None) -> None:
+        if meta_usage:
+            self._remember_meta(tid_str, {"usage": meta_usage})
+        still_open = conn.execute(
+            f"SELECT 1 FROM messages m WHERE m.topic_id=? AND m.seq=? AND {boardlib.OPEN_REQUEST}",
+            (tid, seq),
+        ).fetchone() is not None
+        if still_open:
+            body = f"missing: an answer — {reason}" + (f"\n\n{extra_body}" if extra_body else "")
+            try:
+                boardlib.post(conn, tid, run_id, body, "blocked", reply_to=seq, to=topic)
+            except boardlib.BoardError:
+                with boardlib.tx(conn):
+                    conn.execute(
+                        "UPDATE tasks SET status='failed', result=?, updated_at=?, lease_until=NULL "
+                        "WHERE id=? AND status IN ('queued','claimed')",
+                        (reason[:4000], boardlib.now(), task_id_int),
+                    )
+        if asked:
+            boardlib.mark_asked(conn, task_id_int, run_id, asked)
+        try:
+            view = task_view(conn, client, topic, seq, acp_engine=self)
+            view_meta = view.get("metadata")
+            note = ((view.get("status") or {}).get("message") and text_parts(view["status"]["message"])) or reason
+        except RpcError:
+            view_meta = {"usage": meta_usage} if meta_usage else None
+            note = reason
+        stream.emit_status("failed", final=True, note=note, metadata=view_meta)
+
+    def _run_task(self, *, client: str, topic: str, tid: int, seq: int, tid_str: str,
+                  task_id_int: int, task_origin: str, requested_by: str, family: str, mode: str,
+                  model: str | None, shape: str, accept: str, text: str, context_id: str,
+                  client_origin_type: str, stream: TaskStream) -> None:
+        import argparse as _argparse
+        from . import judge, runner
+
+        t0 = time.monotonic()
+        run_id = f"{family}:task{task_id_int}"
+        sem = self._semaphores[family]
+        sem_acquired = False
+        slot: _Slot | None = None
+        peer_pid_registered: int | None = None
+        final_rc = 1
+        acp_sid: str | None = None
+        usage_meta: dict[str, Any] = {}
+        conn = boardlib.connect()
+        try:
+            with self._lock:
+                cancelled_early = tid_str in self._cancelled or self._closed
+            if cancelled_early:
+                stream.emit_status("canceled", final=True, note="canceled")
+                return
+
+            with boardlib.tx(conn):
+                claimed = conn.execute(
+                    "UPDATE tasks SET status='claimed', claimed_by=?, claimed_at=?, lease_until=?, updated_at=? "
+                    "WHERE id=? AND status='queued' RETURNING id",
+                    (run_id, boardlib.now(), boardlib.now() + boardlib.LEASE_S, boardlib.now(), task_id_int),
+                ).fetchone()
+            if claimed is None:
+                stream.emit_status("canceled", final=True, note="canceled before start")
+                return
+            stream.emit_status("working", final=False)
+
+            blocked_msg = quota_block(family)
+            if blocked_msg:
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream, blocked_msg)
+                return
+
+            pol_ok, pol_why, _ = policy.evaluate(family, self.workdir, mode, prompt_bytes=len(text.encode("utf-8")))
+            if not pol_ok:
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                f"policy denied: {pol_why}")
+                return
+
+            if mode == "write" and client_origin_type == "peer":
+                pol_j_ok, pol_j_why, _ = policy.evaluate("claude", self.workdir, "ask")
+                if not pol_j_ok:
+                    self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                    f"policy judge unavailable: policy denied claude ({pol_j_why})")
+                    return
+                dec = judge.run(text, "dispatch", {"task": task_id_int})
+                if not dec.allow:
+                    self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                    f"policy judge denied write ({dec.reason})")
+                    return
+
+            sem.acquire()
+            sem_acquired = True
+
+            with self._lock:
+                if tid_str in self._cancelled or self._closed:
+                    stream.emit_status("canceled", final=True, note="canceled")
+                    return
+
+            slot = self._acquire_slot(client, family, mode, model, context_id)
+            if slot is None:
+                stream.emit_status("canceled", final=True, note="server closed")
+                return
+            opts = _argparse.Namespace(
+                mode=mode,
+                model=model or "",
+                add_dir=list(self.add_dirs),
+                deny=[],
+                board=False,
+                worktree=None,
+                dir=self.workdir,
+                discard_ok=False,
+                depth="",
+            )
+            base_argv, read_roots, acp_mode, acp_model, acp_effort = acp.build_acp_launch(
+                family, ADAPTERS[family], opts
+            )
+            safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{client}_{family}_{context_id}")[:80]
+            log_path = A2A_DIR / "acp" / f"{safe_slug}.jsonl"
+            err_path = A2A_DIR / "acp" / f"{safe_slug}.err"
+
+            resumed = False
+            if slot.peer is not None and slot.peer.proc.poll() is not None:
+                self._close_slot(slot)
+                slot.closed = False
+
+            if slot.peer is None:
+                with self._lock:
+                    saved_sid = self._saved_sessions.get((client, family, context_id))
+                start_q: queue.Queue = queue.Queue()
+                peer = acp.AcpPeer(
+                    base_argv,
+                    self.workdir,
+                    peer_env(),
+                    log_path,
+                    err_path,
+                    start_q,
+                    ask=False,
+                    read_roots=read_roots,
+                    on_chunk=slot.emit_chunk,
+                )
+                try:
+                    slot.acp_session = peer.start(saved_sid, mode=acp_mode, model=acp_model, effort=acp_effort)
+                    resumed = bool(saved_sid)
+                except acp.AcpRefused as exc:
+                    if not (saved_sid and str(exc).startswith("session/load")):
+                        peer.close()
+                        end_group(peer.proc, 5)
+                        raise
+                    peer.close()
+                    end_group(peer.proc, 5)
+                    start_q = queue.Queue()
+                    peer = acp.AcpPeer(
+                        base_argv,
+                        self.workdir,
+                        peer_env(),
+                        log_path,
+                        err_path,
+                        start_q,
+                        ask=False,
+                        read_roots=read_roots,
+                        on_chunk=slot.emit_chunk,
+                    )
+                    try:
+                        slot.acp_session = peer.start(None, mode=acp_mode, model=acp_model, effort=acp_effort)
+                    except Exception:
+                        peer.close()
+                        end_group(peer.proc, 5)
+                        raise
+                    resumed = False
+                except Exception:
+                    peer.close()
+                    end_group(peer.proc, 5)
+                    raise
+                with self._lock:
+                    aborted = self._closed or slot.closed
+                    if not aborted:
+                        slot.peer = peer
+                        slot.bootstrapped = resumed
+                        self._saved_sessions[(client, family, context_id)] = slot.acp_session
+                        while len(self._saved_sessions) > 512:
+                            self._saved_sessions.pop(next(iter(self._saved_sessions)))
+                if aborted:
+                    peer.close()
+                    end_group(peer.proc, 5)
+                    stream.emit_status("canceled", final=True, note="server closed")
+                    return
+            else:
+                resumed = True
+
+            peer = slot.peer
+            acp_sid = slot.acp_session
+            try:
+                boardlib.worker_register(conn, peer.pid, run_id, family, task_id_int, str(log_path))
+                peer_pid_registered = peer.pid
+            except Exception:  # noqa: BLE001
+                pass
+
+            # Drain any leftover events before starting the new turn.
+            while True:
+                try:
+                    peer.events.get_nowait()
+                except queue.Empty:
+                    break
+
+            full_prompt = text
+            if not slot.bootstrapped and not resumed:
+                full_prompt = ADAPTERS[family].preamble(opts) + full_prompt
+            if shape and shape != "text":
+                full_prompt += f"\n\n(Required answer shape: {shape})"
+            if accept:
+                full_prompt += (
+                    f"\n\n(Acceptance criteria — judge each met or not met with file:line evidence in "
+                    f"`| <n> | met or not met | <evidence> |` rows: {accept})"
+                )
+
+            with self._lock:
+                if tid_str in self._cancelled or self._closed:
+                    stream.emit_status("canceled", final=True, note="canceled")
+                    return
+                self._inflight_peer[tid_str] = peer
+            slot.active_stream = stream
+            peer.prompt(full_prompt)
+            slot.bootstrapped = True
+
+            deadline = time.monotonic() + self.turn_timeout
+            result_ev: dict[str, Any] | None = None
+            proto_err: str | None = None
+            timed_out = False
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    try:
+                        peer.cancel()
+                    except (OSError, ValueError):
+                        pass
+                    end_grace = time.monotonic() + 5.0
+                    while time.monotonic() < end_grace:
+                        try:
+                            ev = peer.events.get(timeout=max(0.1, end_grace - time.monotonic()))
+                        except queue.Empty:
+                            break
+                        if ev is None or ev.get("type") in ("result", "protocol_error"):
+                            break
+                    break
+                try:
+                    ev = peer.events.get(timeout=min(left, 1.0))
+                except queue.Empty:
+                    continue
+                if ev is None:
+                    proto_err = "ACP peer exited before answering"
+                    break
+                if ev.get("type") == "protocol_error":
+                    proto_err = ev.get("error") or "ACP protocol error"
+                    break
+                if ev.get("type") == "permission":
+                    continue
+                if ev.get("type") == "result":
+                    result_ev = ev
+                    break
+
+            dt = time.monotonic() - t0
+            usage_meta = {
+                **peer.last_usage,
+                "duration_s": round(dt, 2),
+                "acp_session": acp_sid,
+            }
+            if timed_out or proto_err is not None:
+                self._close_slot(slot)
+                slot.closed = False
+                reason = f"timed out after {self.turn_timeout}s" if timed_out else (proto_err or "ACP error")
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                reason, meta_usage=usage_meta)
+                return
+
+            with self._lock:
+                client_cancelled = tid_str in self._cancelled
+            answer = ((result_ev or {}).get("result") or "").strip()
+            stop = (result_ev or {}).get("stop")
+            is_err = bool((result_ev or {}).get("is_error"))
+            err_msg = ((result_ev or {}).get("error") or "").strip()
+
+            if client_cancelled or stop == "cancelled":
+                self._remember_meta(tid_str, {"usage": usage_meta})
+                stream.emit_status("canceled", final=True, note="canceled", metadata={"usage": usage_meta})
+                return
+
+            if quota_hit(err_msg or answer):
+                quota_mark(family, (err_msg or answer)[:200])
+
+            asked = runner.ASK_RE.search(answer) if answer and not is_err else None
+            if asked:
+                q_text = asked.group(1).strip()
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                f"the run asked back: {q_text}", extra_body=answer, asked=q_text,
+                                meta_usage=usage_meta)
+                return
+
+            if is_err or not answer:
+                reason = err_msg or "the peer returned no text"
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                reason, extra_body=answer, meta_usage=usage_meta)
+                return
+
+            self._remember_meta(tid_str, {"usage": usage_meta})
+            try:
+                boardlib.post(conn, tid, run_id, answer, "answer", reply_to=seq, to=topic)
+            except boardlib.BoardError as exc:
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                f"an answer in the request's shape ({exc})", extra_body=answer,
+                                meta_usage=usage_meta)
+                return
+
+            view = task_view(conn, client, topic, seq, acp_engine=self)
+            stream.emit_status("completed", final=True, text=answer, metadata=view.get("metadata"))
+            final_rc = 0
+        except Exception as exc:  # noqa: BLE001 — never strand an SSE subscriber or queued board task
+            try:
+                self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
+                                f"{type(exc).__name__}: {exc}", meta_usage=usage_meta or None)
+            except Exception:  # noqa: BLE001
+                if not stream.done:
+                    stream.emit_status("failed", final=True, note=f"{type(exc).__name__}: {exc}")
+        finally:
+            if slot is not None:
+                slot.active_stream = None
+                slot.last_used = time.monotonic()
+                slot.busy = False
+                slot.lock.release()
+            with self._lock:
+                self._inflight_peer.pop(tid_str, None)
+                self._cancelled.discard(tid_str)
+                self._inflight_count[family] = max(0, self._inflight_count.get(family, 1) - 1)
+            if sem_acquired:
+                sem.release()
+            if peer_pid_registered is not None:
+                try:
+                    boardlib.worker_unregister(conn, peer_pid_registered)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                if self.idle_ttl == 0:
+                    self.reap_idle()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ledger.record({
+                    "type": "run",
+                    "agent": family,
+                    "mode": mode,
+                    "rc": final_rc,
+                    "transport": "a2a-acp",
+                    "conv": tid_str,
+                    "session": acp_sid,
+                    "dir": self.workdir,
+                    **{k: v for k, v in usage_meta.items() if v is not None},
+                })
+            except OSError:
+                pass
+            conn.close()
 
 
 def normalize_origin(url: str) -> str:
@@ -709,17 +1394,39 @@ def repo_identity(workdir: str | Path) -> dict | None:
     return {"origin": origin, "base": base} if origin and base else None
 
 
+def resolve_context_id(cfg: Config, client: str, raw_context: Any) -> str:
+    """Resolve `contextId` for `client`. Non-ACP allows only `a2a:<client>`; ACP scopes sub-threads under `a2a:<client>:<thread>`."""
+    topic = topic_for(client)
+    if cfg.acp_engine is None:
+        if raw_context and raw_context != topic:
+            raise RpcError(INVALID_PARAMS, f"contextId must be {topic!r}: one context per client")
+        return topic
+    if not raw_context or raw_context == topic:
+        return topic
+    if not isinstance(raw_context, str) or not CONTEXT_SUB_RE.fullmatch(raw_context):
+        raise RpcError(INVALID_PARAMS, "invalid contextId")
+    if raw_context.startswith("a2a:"):
+        if not raw_context.startswith(f"{topic}:"):
+            raise RpcError(INVALID_PARAMS, f"contextId belongs to another client; expected {topic} or {topic}:<thread>")
+        return raw_context
+    return f"{topic}:{raw_context}"
+
+
 def admit(conn, cfg: Config, to: str, repo: Any) -> None:
     """Admission for a send that asked for it (`metadata.admission`, sent by a dispatcher, never by a person): refuse
     rather than queue when the family already has work waiting or running on this board, or is out of quota (`BUSY`),
     or when `metadata.repo` names a repository this server's `-d` does not serve at that commit (`NOT_SERVED`). A
     check before the post, not inside its transaction: two senders racing for the last free family both get in and the
     second waits in the queue, which is today's behaviour, never a loss."""
-    # queued for the family, or claimed by one of its runs (`<to>:task<N>` — an `any` task keeps assignee='any')
-    waiting = conn.execute("SELECT 1 FROM tasks WHERE status IN ('queued','claimed') AND "
-                           "(assignee=? OR claimed_by LIKE ? || ':task%') LIMIT 1", (to, to))
-    if quota_block(to) or waiting.fetchone():
-        raise RpcError(BUSY, f"{to} is busy on this server — try another remote or later")
+    if cfg.acp_engine is not None:
+        if quota_block(to) or cfg.acp_engine.is_busy(to):
+            raise RpcError(BUSY, f"{to} is busy on this server — try another remote or later")
+    else:
+        # queued for the family, or claimed by one of its runs (`<to>:task<N>` — an `any` task keeps assignee='any')
+        waiting = conn.execute("SELECT 1 FROM tasks WHERE status IN ('queued','claimed') AND "
+                               "(assignee=? OR claimed_by LIKE ? || ':task%') LIMIT 1", (to, to))
+        if quota_block(to) or waiting.fetchone():
+            raise RpcError(BUSY, f"{to} is busy on this server — try another remote or later")
     if repo is None:
         return
     mine = repo_identity(cfg.workdir)
@@ -742,8 +1449,7 @@ def ensure_topic(conn, client: str) -> int:
     return tid
 
 
-def submit(conn, cfg: Config, client: str, params: Any) -> dict:
-    """message/send → one board request (a turn for the family `to` names)."""
+def _submit_request(conn, cfg: Config, client: str, params: Any) -> tuple[str, int, TaskStream | None]:
     params = params if isinstance(params, dict) else {}
     msg = params.get("message")
     if not isinstance(msg, dict):
@@ -765,14 +1471,12 @@ def submit(conn, cfg: Config, client: str, params: Any) -> dict:
         raise RpcError(INVALID_PARAMS, "metadata.mode write needs a client bound to a certificate — pair again "
                                        "(bridge-a2a invite / pair)")
     shape = " ".join(str(meta.get("shape") or "text").split()) or "text"
+    model = str(meta.get("model") or "").strip() or None
     topic = topic_for(client)
-    context = msg.get("contextId") or params.get("contextId")
-    if context and context != topic:
-        raise RpcError(INVALID_PARAMS, f"contextId must be {topic!r}: one context per client")
+    context_id = resolve_context_id(cfg, client, msg.get("contextId") or params.get("contextId"))
     conf = params.get("configuration")
     if conf is not None and not isinstance(conf, dict):   # checked before anything lands: a refused send posts nothing
         raise RpcError(INVALID_PARAMS, "configuration must be an object")
-    blocking = bool((conf or {}).get("blocking"))
     if meta.get("admission") is True:
         admit(conn, cfg, to, meta.get("repo"))
     head = f"shape: {shape}\nmode: {mode}\ndir: {cfg.workdir}\n"
@@ -787,21 +1491,69 @@ def submit(conn, cfg: Config, client: str, params: Any) -> dict:
     if msg.get("messageId"):
         head += f"message-id: {' '.join(str(msg['messageId']).split())}\n"
     tid = ensure_topic(conn, client)
+    origin_type = client_origin(client)
     try:
         seq = boardlib.post(conn, tid, topic, head + "\n" + text, "request", None, to,
-                            peer_turn=client_origin(client) == "peer")
+                            peer_turn=origin_type == "peer")
     except boardlib.BoardError as exc:
         raise RpcError(INVALID_PARAMS, str(exc)) from exc
-    view = task_view(conn, client, topic, seq)
+    stream: TaskStream | None = None
+    if cfg.acp_engine is not None:
+        trow = conn.execute("SELECT id, origin, requested_by FROM tasks WHERE topic_id=? AND request_seq=?",
+                            (tid, seq)).fetchone()
+        if trow is None:
+            raise RpcError(INTERNAL, "internal error")
+        stream = cfg.acp_engine.start_turn(
+            client=client,
+            topic=topic,
+            tid=tid,
+            seq=seq,
+            task_id_int=trow["id"],
+            task_origin=trow["origin"],
+            requested_by=trow["requested_by"],
+            family=to,
+            mode=mode,
+            model=model,
+            shape=shape,
+            accept=accept,
+            text=text,
+            context_id=context_id,
+            client_origin_type=origin_type,
+        )
+    return topic, seq, stream
+
+
+def submit(conn, cfg: Config, client: str, params: Any) -> dict:
+    """message/send → one board request (a turn for the family `to` names)."""
+    topic, seq, stream = _submit_request(conn, cfg, client, params)
+    conf = (params or {}).get("configuration") if isinstance(params, dict) else None
+    blocking = bool((conf or {}).get("blocking"))
+    view = task_view(conn, client, topic, seq, acp_engine=cfg.acp_engine)
     if blocking:
-        deadline = time.time() + cfg.max_block
-        while view["status"]["state"] not in TERMINAL and time.time() < deadline:
-            time.sleep(0.5)
-            view = task_view(conn, client, topic, seq)
+        if stream is not None:
+            stream.wait(cfg.max_block)
+            view = task_view(conn, client, topic, seq, acp_engine=cfg.acp_engine)
+        else:
+            deadline = time.time() + cfg.max_block
+            while view["status"]["state"] not in TERMINAL and time.time() < deadline:
+                time.sleep(0.5)
+                view = task_view(conn, client, topic, seq)
     return view
 
 
-def task_view(conn, client: str, topic: str, seq: int) -> dict:
+def submit_stream(cfg: Config, client: str, params: Any) -> tuple[dict, TaskStream]:
+    """message/stream → submit and return `(initial_view, TaskStream)` for SSE delivery."""
+    conn = boardlib.connect()
+    try:
+        topic, seq, stream = _submit_request(conn, cfg, client, params)
+        if stream is None:
+            raise RpcError(UNSUPPORTED, "streaming is not supported: use message/send, then tasks/get")
+        return task_view(conn, client, topic, seq, acp_engine=cfg.acp_engine), stream
+    finally:
+        conn.close()
+
+
+def task_view(conn, client: str, topic: str, seq: int, *, acp_engine: AcpEngine | None = None) -> dict:
     """The A2A Task for request `seq` on the client's topic, read off the board: the request is the task, the board
     task's status says submitted/working, the closing reply says completed/failed, a withdrawal says canceled."""
     me = topic_for(client)
@@ -843,22 +1595,32 @@ def task_view(conn, client: str, topic: str, seq: int) -> dict:
     if state == "failed":
         note, result_text = public_note(result_text) or "the peer could not answer", ""
     tid_str = task_id(topic, seq)
+    ctx_id = (acp_engine.context_for(tid_str) if acp_engine is not None else None) or topic
     status: dict = {"state": state, "timestamp": iso(ts)}
     if note:
-        status["message"] = message("agent", note, task=tid_str, context=topic)
-    history = [message("user", strip_headers(req["body"]), head.get("message-id"), tid_str, topic)]
+        status["message"] = message("agent", note, task=tid_str, context=ctx_id)
+    history = [message("user", strip_headers(req["body"]), head.get("message-id"), tid_str, ctx_id)]
     if closer is not None and closer["author"] != me:
-        history.append(message("agent", closer["body"], task=tid_str, context=topic))
-    return {"id": tid_str, "contextId": topic, "kind": "task", "status": status,
+        history.append(message("agent", closer["body"], task=tid_str, context=ctx_id))
+    meta_out: dict[str, Any] = {
+        "to": fam,
+        "mode": head.get("mode"),
+        "shape": head.get("shape"),
+        "board": {"topic": topic, "seq": seq, "task": task["id"] if task else None,
+                  "status": task["status"] if task else None},
+        # what the answer proves: checked = every file:line it cites resolved here (L1); claimed = the
+        # run's word alone (L0) — a client never reads `completed` as more than that
+        "level": LEVELS.get(task["status"]) if task else None,
+    }
+    if acp_engine is not None:
+        extra_meta = acp_engine.meta_for(tid_str)
+        if extra_meta:
+            meta_out.update(extra_meta)
+    return {"id": tid_str, "contextId": ctx_id, "kind": "task", "status": status,
             "artifacts": ([{"artifactId": f"{tid_str}/reply", "name": "reply",
                             "parts": [{"kind": "text", "text": result_text}]}] if result_text else []),
             "history": history,
-            "metadata": {"to": fam, "mode": head.get("mode"), "shape": head.get("shape"),
-                         "board": {"topic": topic, "seq": seq, "task": task["id"] if task else None,
-                                   "status": task["status"] if task else None},
-                         # what the answer proves: checked = every file:line it cites resolved here (L1); claimed = the
-                         # run's word alone (L0) — a client never reads `completed` as more than that
-                         "level": LEVELS.get(task["status"]) if task else None}}
+            "metadata": meta_out}
 
 
 LEVELS = {"done": "checked", "unverified": "claimed"}
@@ -870,14 +1632,16 @@ def public_note(text: str) -> str:
     return text.replace(str(HOME), "~").strip()
 
 
-def cancel(conn, client: str, topic: str, seq: int) -> dict:
-    view = task_view(conn, client, topic, seq)
+def cancel(conn, client: str, topic: str, seq: int, *, acp_engine: AcpEngine | None = None) -> dict:
+    view = task_view(conn, client, topic, seq, acp_engine=acp_engine)
     if view["status"]["state"] in TERMINAL:
         raise RpcError(NOT_CANCELABLE, f"task is already {view['status']['state']}")
     tid = conn.execute("SELECT id FROM topics WHERE name=?", (topic,)).fetchone()["id"]
     # the requester withdrawing closes its request and cancels the queued task (boardlib._settle_turn)
     boardlib.post(conn, tid, topic_for(client), "withdrawn by the client (tasks/cancel)", "done", seq, None)
-    return task_view(conn, client, topic, seq)
+    if acp_engine is not None:
+        acp_engine.cancel_task(task_id(topic, seq))
+    return task_view(conn, client, topic, seq, acp_engine=acp_engine)
 
 
 def dispatch(cfg: Config, client: str, method: str, params: Any) -> Any:
@@ -887,10 +1651,10 @@ def dispatch(cfg: Config, client: str, method: str, params: Any) -> Any:
             return submit(conn, cfg, client, params)
         if method == "tasks/get":
             topic, seq = split_task_id((params or {}).get("id") if isinstance(params, dict) else None)
-            return task_view(conn, client, topic, seq)
+            return task_view(conn, client, topic, seq, acp_engine=cfg.acp_engine)
         if method == "tasks/cancel":
             topic, seq = split_task_id((params or {}).get("id") if isinstance(params, dict) else None)
-            return cancel(conn, client, topic, seq)
+            return cancel(conn, client, topic, seq, acp_engine=cfg.acp_engine)
         if method in ("message/stream", "tasks/resubscribe"):
             raise RpcError(UNSUPPORTED, "streaming is not supported: use message/send, then tasks/get")
         if method.startswith("tasks/pushNotificationConfig"):
@@ -956,7 +1720,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path.split("?", 1)[0] in WELL_KNOWN:          # the card is public; everything else needs a token
-            self._send(200, agent_card(self.cfg.name, self.cfg.url, self.cfg.families))   # bearer is always the rule
+            acp_on = self.cfg.acp_engine is not None
+            card = agent_card(self.cfg.name, self.cfg.url, self.cfg.families, streaming=acp_on, acp_mode=acp_on)
+            if self.cfg.card_key:
+                card = sign_card(card, self.cfg.card_key.encode("utf-8"))
+            self._send(200, card)   # bearer is always the rule
             return
         self._send(404, {"error": "not found", "agent_card": WELL_KNOWN[0]})
 
@@ -1031,6 +1799,10 @@ class Handler(BaseHTTPRequestHandler):
                        close=True)
             return
         quiet = getattr(self.server, "quiet", False)
+        if isinstance(req, dict) and req.get("method") in ("message/stream", "tasks/resubscribe") \
+                and self.cfg.acp_engine is not None:
+            self._handle_sse(client, req, quiet)
+            return
         if isinstance(req, list):
             if not 1 <= len(req) <= BATCH_MAX:
                 self._send(200, {"jsonrpc": "2.0", "id": None, "error": RpcError(
@@ -1039,6 +1811,73 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, [handle(self.cfg, client, r, quiet) for r in req])
             return
         self._send(200, handle(self.cfg, client, req, quiet))
+
+    def _handle_sse(self, client: str, req: dict, quiet: bool) -> None:
+        rid = req.get("id")
+        if req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            self._send(200, {"jsonrpc": "2.0", "id": rid,
+                             "error": RpcError(INVALID_REQUEST, "not a JSON-RPC 2.0 request").as_dict()})
+            return
+        method, params = req["method"], req.get("params")
+        engine = self.cfg.acp_engine
+        assert engine is not None
+        single_ev: dict | None = None
+        stream: TaskStream | None = None
+        try:
+            if method == "message/stream":
+                _view, stream = submit_stream(self.cfg, client, params)
+            else:
+                topic, seq = split_task_id((params or {}).get("id") if isinstance(params, dict) else None)
+                if topic != topic_for(client):
+                    raise RpcError(TASK_NOT_FOUND, f"no such task: {task_id(topic, seq)}")
+                tid_str = task_id(topic, seq)
+                stream = engine.get_stream(tid_str)
+                if stream is None:
+                    conn = boardlib.connect()
+                    try:
+                        view = task_view(conn, client, topic, seq, acp_engine=engine)
+                    finally:
+                        conn.close()
+                    st = dict(view["status"])
+                    state = st.get("state")
+                    single_ev = {
+                        "kind": "status-update",
+                        "taskId": view["id"],
+                        "contextId": view["contextId"],
+                        "status": st,
+                        "final": state in STOP_STATES,
+                        "metadata": view.get("metadata"),
+                    }
+                    if view.get("artifacts"):
+                        single_ev["artifact"] = view["artifacts"][0]
+        except RpcError as exc:
+            self._send(200, {"jsonrpc": "2.0", "id": rid, "error": exc.as_dict()})
+            return
+        except Exception:  # noqa: BLE001
+            if not quiet:
+                print(f"[a2a] internal error serving {client} {method}:", file=sys.stderr)
+                traceback.print_exc()
+            self._send(200, {"jsonrpc": "2.0", "id": rid, "error": RpcError(INTERNAL, "internal error").as_dict()})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        events_iter = [single_ev] if single_ev is not None else stream.subscribe(time.time() + engine.turn_timeout + 30)
+        try:
+            for ev in events_iter:
+                if ev is None:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                payload = json.dumps({"jsonrpc": "2.0", "id": rid, "result": ev}, ensure_ascii=False)
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8", "replace"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
 
 class _Server(ThreadingHTTPServer):
@@ -1264,12 +2103,139 @@ class Client:
                 return
             time.sleep(min(poll, max(0.0, deadline - time.time())))
 
+    def _consume_sse(self, resp, deadline: float, method: str, state_bag: dict[str, Any]):
+        """Parse an `text/event-stream` response for `message/stream` or `tasks/resubscribe`."""
+        data_lines: list[str] = []
+        total_bytes = 0
+        max_stream_bytes = MAX_BODY * 4
+        chunks: list[str] = state_bag.setdefault("chunks", [])
+        while time.time() < deadline:
+            raw_line = resp.readline(MAX_BODY + 1)
+            if len(raw_line) > MAX_BODY:
+                raise A2AError(f"{method}: SSE event line exceeded 1 MiB limit")
+            total_bytes += len(raw_line)
+            if total_bytes > max_stream_bytes:
+                raise A2AError(f"{method}: SSE stream exceeded 4 MiB total limit")
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line == "":
+                if data_lines:
+                    raw_ev = "\n".join(data_lines)
+                    data_lines.clear()
+                    ev_obj = json.loads(raw_ev)
+                    if not isinstance(ev_obj, dict):
+                        continue
+                    if "error" in ev_obj:
+                        err = ev_obj["error"] if isinstance(ev_obj["error"], dict) else {}
+                        raise A2AError(f"{method}: {err.get('message', 'error')} (code {err.get('code')})",
+                                       err.get("code") if isinstance(err.get("code"), int) else None)
+                    res = ev_obj.get("result")
+                    if not isinstance(res, dict):
+                        continue
+                    kind = res.get("kind")
+                    if kind == "task":
+                        state_bag["task_id"] = res.get("id") or state_bag.get("task_id")
+                        state_bag["ctx_id"] = res.get("contextId") or state_bag.get("ctx_id")
+                        state = (res.get("status") or {}).get("state")
+                        if state != state_bag.get("last_state"):
+                            state_bag["last_state"] = state
+                            yield "task", res
+                        if state in STOP_STATES:
+                            state_bag["done"] = True
+                            return
+                    elif kind == "artifact-update":
+                        state_bag["task_id"] = res.get("taskId") or state_bag.get("task_id")
+                        state_bag["ctx_id"] = res.get("contextId") or state_bag.get("ctx_id")
+                        art = res.get("artifact") or {}
+                        part_txt = "".join(
+                            str(p.get("text", "")) for p in art.get("parts") or []
+                            if isinstance(p, dict) and (p.get("kind") or p.get("type")) == "text"
+                        )
+                        if part_txt:
+                            chunks.append(part_txt)
+                            yield "chunk", part_txt
+                    elif kind == "status-update":
+                        state_bag["task_id"] = res.get("taskId") or state_bag.get("task_id")
+                        state_bag["ctx_id"] = res.get("contextId") or state_bag.get("ctx_id")
+                        st = res.get("status") or {}
+                        state = st.get("state")
+                        art = res.get("artifact")
+                        text_final = ""
+                        if isinstance(art, dict):
+                            text_final = "".join(
+                                str(p.get("text", "")) for p in art.get("parts") or []
+                                if isinstance(p, dict) and (p.get("kind") or p.get("type")) == "text"
+                            )
+                        if not text_final and chunks:
+                            text_final = "".join(chunks).strip()
+                        if state != "completed" and text_final and "message" not in st:
+                            st = {**st, "message": message("agent", text_final,
+                                                            task=state_bag["task_id"], context=state_bag["ctx_id"])}
+                        task_view: dict[str, Any] = {
+                            "kind": "task",
+                            "id": state_bag["task_id"],
+                            "contextId": state_bag["ctx_id"],
+                            "status": st,
+                        }
+                        if state == "completed":
+                            task_view["artifacts"] = [{"artifactId": f"art_{state_bag['task_id']}",
+                                                       "parts": [{"kind": "text", "text": text_final}]}]
+                        if isinstance(res.get("metadata"), dict):
+                            task_view["metadata"] = res["metadata"]
+                        if state != state_bag.get("last_state") or res.get("final"):
+                            state_bag["last_state"] = state
+                            yield "task", task_view
+                        if res.get("final") or state in STOP_STATES:
+                            state_bag["done"] = True
+                            return
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+
+    def resubscribe(self, tid: str, deadline: float):
+        """Re-attach to an in-flight or recently finished task via `tasks/resubscribe` SSE."""
+        payload = {"jsonrpc": "2.0", "id": secrets.token_hex(8), "method": "tasks/resubscribe", "params": {"id": tid}}
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Accept": "text/event-stream, application/json", "Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+        state_bag: dict[str, Any] = {"task_id": tid, "ctx_id": None, "last_state": None, "chunks": [], "done": False}
+        try:
+            with _opener_for(self.url).open(req, timeout=self._budget()) as resp:  # noqa: S310
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" not in ctype:
+                    raw = resp.read(MAX_BODY + 1)
+                    if len(raw) > MAX_BODY:
+                        raise A2AError(f"tasks/resubscribe: response exceeds {MAX_BODY} bytes")
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed, dict) and "error" in parsed:
+                        err = parsed["error"] if isinstance(parsed["error"], dict) else {"message": str(parsed["error"])}
+                        code = err.get("code")
+                        raise A2AError(f"tasks/resubscribe: {err.get('message', 'error')} (code {code})",
+                                       code if isinstance(code, int) else None)
+                    res = parsed.get("result") if isinstance(parsed, dict) else None
+                    if isinstance(res, dict):
+                        yield "task", res
+                    return
+                for ev in self._consume_sse(resp, deadline, "tasks/resubscribe", state_bag):
+                    yield ev
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise A2AError(f"{self.url}: unauthorized — the server does not accept this token; run "
+                               "`bridge-a2a doctor`, or ask its operator for a new invite and `bridge-a2a pair` "
+                               "again", 401) from exc
+            raise A2AError(f"{self.url}: HTTP {exc.code} {exc.reason}", exc.code) from exc
+
     def stream_send(self, text: str, deadline: float, to: str | None = None, mode: str | None = None,
                     shape: str | None = None, context: str | None = None, model: str | None = None,
                     add_dirs: list[str] | None = None, poll: float = 2.0, accept: str | None = None):
         """Stream a task via A2A `message/stream` SSE, yielding `("chunk", text)` or `("task", task_dict)`.
-        Automatically falls back to `send()` + `wait()` polling if streaming is unsupported (-32004/-32601)
-        or if the SSE stream drops before reaching a stop state."""
+        Automatically falls back to `tasks/resubscribe` or `send()` + `wait()` polling if streaming is unsupported
+        (-32004/-32601) or if the SSE stream drops before reaching a stop state."""
         meta = {k: v for k, v in {"to": to, "mode": mode, "shape": shape, "accept": accept, "model": model,
                                   "add_dirs": add_dirs or None}.items() if v}
         msg = message("user", text)
@@ -1289,10 +2255,7 @@ class Client:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
 
-        task_id: str | None = None
-        ctx_id: str | None = None
-        chunks: list[str] = []
-        last_state: str | None = None
+        state_bag: dict[str, Any] = {"task_id": None, "ctx_id": None, "last_state": None, "chunks": [], "done": False}
 
         try:
             with _opener_for(self.url).open(req, timeout=self._budget()) as resp:  # noqa: S310
@@ -1314,7 +2277,7 @@ class Client:
                         yield "task", res
                         if res.get("kind") == "message":
                             return
-                        task_id = res.get("id") or task_id
+                        task_id = res.get("id")
                         last_state = (res.get("status") or {}).get("state")
                         if last_state in STOP_STATES:
                             return
@@ -1324,87 +2287,10 @@ class Client:
                         return
                     raise _StreamFallback()
 
-                data_lines: list[str] = []
-                total_bytes = 0
-                max_stream_bytes = MAX_BODY * 4
-                while time.time() < deadline:
-                    raw_line = resp.readline(MAX_BODY + 1)
-                    if len(raw_line) > MAX_BODY:
-                        raise A2AError("message/stream: SSE event line exceeded 1 MiB limit")
-                    total_bytes += len(raw_line)
-                    if total_bytes > max_stream_bytes:
-                        raise A2AError("message/stream: SSE stream exceeded 4 MiB total limit")
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                    if line == "":
-                        if data_lines:
-                            raw_ev = "\n".join(data_lines)
-                            data_lines.clear()
-                            ev_obj = json.loads(raw_ev)
-                            if not isinstance(ev_obj, dict):
-                                continue
-                            if "error" in ev_obj:
-                                err = ev_obj["error"] if isinstance(ev_obj["error"], dict) else {}
-                                raise A2AError(f"message/stream: {err.get('message', 'error')} (code {err.get('code')})",
-                                               err.get("code") if isinstance(err.get("code"), int) else None)
-                            res = ev_obj.get("result")
-                            if not isinstance(res, dict):
-                                continue
-                            kind = res.get("kind")
-                            if kind == "task":
-                                task_id = res.get("id") or task_id
-                                ctx_id = res.get("contextId") or ctx_id
-                                state = (res.get("status") or {}).get("state")
-                                if state != last_state:
-                                    last_state = state
-                                    yield "task", res
-                                if state in STOP_STATES:
-                                    return
-                            elif kind == "artifact-update":
-                                task_id = res.get("taskId") or task_id
-                                ctx_id = res.get("contextId") or ctx_id
-                                art = res.get("artifact") or {}
-                                part_txt = "".join(
-                                    str(p.get("text", "")) for p in art.get("parts") or []
-                                    if isinstance(p, dict) and (p.get("kind") or p.get("type")) == "text"
-                                )
-                                if part_txt:
-                                    chunks.append(part_txt)
-                                    yield "chunk", part_txt
-                            elif kind == "status-update":
-                                task_id = res.get("taskId") or task_id
-                                ctx_id = res.get("contextId") or ctx_id
-                                st = res.get("status") or {}
-                                state = st.get("state")
-                                art = res.get("artifact")
-                                text_final = ""
-                                if isinstance(art, dict):
-                                    text_final = "".join(
-                                        str(p.get("text", "")) for p in art.get("parts") or []
-                                        if isinstance(p, dict) and (p.get("kind") or p.get("type")) == "text"
-                                    )
-                                if not text_final and chunks:
-                                    text_final = "".join(chunks).strip()
-                                task_view: dict[str, Any] = {
-                                    "kind": "task",
-                                    "id": task_id,
-                                    "contextId": ctx_id,
-                                    "status": st,
-                                }
-                                if state == "completed":
-                                    task_view["artifacts"] = [{"artifactId": f"art_{task_id}",
-                                                               "parts": [{"kind": "text", "text": text_final}]}]
-                                if state != last_state or res.get("final"):
-                                    last_state = state
-                                    yield "task", task_view
-                                if res.get("final") or state in STOP_STATES:
-                                    return
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if line.startswith("data:"):
-                        data_lines.append(line[5:].lstrip())
+                for ev in self._consume_sse(resp, deadline, "message/stream", state_bag):
+                    yield ev
+                if state_bag["done"]:
+                    return
         except _StreamFallback:
             task = self.send(text, to=to, mode=mode, shape=shape, context=context, model=model, add_dirs=add_dirs,
                              accept=accept)
@@ -1432,15 +2318,41 @@ class Client:
                 return
             raise A2AError(f"{self.url}: HTTP {exc.code} {exc.reason}", exc.code) from exc
         except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            if task_id and last_state not in STOP_STATES and time.time() < deadline:
-                for polled in self.wait(task_id, deadline, poll):
-                    yield "task", polled
+            tid = state_bag.get("task_id")
+            if tid and state_bag.get("last_state") not in STOP_STATES and time.time() < deadline:
+                resub_done, skip_chunks = False, len(state_bag["chunks"])
+                try:
+                    for ev in self.resubscribe(tid, deadline):
+                        if ev[0] == "chunk" and skip_chunks > 0:
+                            skip_chunks -= 1
+                            continue
+                        yield ev
+                        if ev[0] == "task" and (ev[1].get("status") or {}).get("state") in STOP_STATES:
+                            resub_done = True
+                except (A2AError, OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+                if not resub_done and time.time() < deadline:
+                    for polled in self.wait(tid, deadline, poll):
+                        yield "task", polled
                 return
             raise A2AError(f"cannot reach {self.url}: {type(exc).__name__}: {exc or 'stream lost'}") from exc
 
-        if task_id and last_state not in STOP_STATES and time.time() < deadline:
-            for polled in self.wait(task_id, deadline, poll):
-                yield "task", polled
+        tid = state_bag.get("task_id")
+        if tid and state_bag.get("last_state") not in STOP_STATES and time.time() < deadline:
+            resub_done, skip_chunks = False, len(state_bag["chunks"])
+            try:
+                for ev in self.resubscribe(tid, deadline):
+                    if ev[0] == "chunk" and skip_chunks > 0:
+                        skip_chunks -= 1
+                        continue
+                    yield ev
+                    if ev[0] == "task" and (ev[1].get("status") or {}).get("state") in STOP_STATES:
+                        resub_done = True
+            except (A2AError, OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError):
+                pass
+            if not resub_done and time.time() < deadline:
+                for polled in self.wait(tid, deadline, poll):
+                    yield "task", polled
 
 
 class _StreamFallback(Exception):
@@ -1596,9 +2508,11 @@ class RemotePeer:
             if final_task.get("kind") == "message":
                 state = "completed"
                 result = text_parts(final_task)
+                raw_out_tok = None
             else:
                 state = (final_task.get("status") or {}).get("state") or "completed"
                 result = text_of(final_task) or "".join(chunks).strip()
+                raw_out_tok = ((final_task.get("metadata") or {}).get("usage") or {}).get("output_tokens")
             stop = "end_turn" if state == "completed" else ("cancelled" if state == "canceled" else state)
             is_error = state in ("failed", "rejected", "input-required", "auth-required")
             err = (result or state) if is_error else None
@@ -1608,7 +2522,7 @@ class RemotePeer:
                 "error": err,
                 "is_error": is_error,
                 "stop": stop,
-                "usage": {"output_tokens": None},
+                "usage": {"output_tokens": raw_out_tok if isinstance(raw_out_tok, int) and not isinstance(raw_out_tok, bool) else None},
                 "session_id": self.context_id,
             })
             return

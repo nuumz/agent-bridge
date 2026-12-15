@@ -64,7 +64,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
 from bridgelib import a2a, evidence, ledger, policy  # noqa: E402
 from bridgelib.a2a import A2AError, RemotePeer  # noqa: E402
-from bridgelib.acp import AcpError, AcpPeer, AcpRefused  # noqa: E402
+from bridgelib.acp import AcpError, AcpPeer, AcpRefused, build_acp_launch  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (BOARD_PROTOCOL, GIT_DISCARD, HOP_VAR, PEER_TALK_RULE, POLICY_DENIED_RC, ROOT, STATE, bridge_owned, detach,  # noqa: E402
                             end_group, err_summary, hop_active, peer_env, quota_block, quota_hit, quota_mark)
@@ -389,19 +389,12 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
     remote_url = (getattr(o, "remote", None) or os.environ.get(a2a.URL_VAR, "")).strip()
     seen_mesh: set[tuple[str, str]] = set()
     recent_remote_digests: set[str] = set()
+    acp_read_roots: list[str] = []
+    acp_mode: str | None = None
+    acp_model: str | None = None
+    acp_effort: str | None = None
     if acp:
-        if family == "agy":
-            # `agy acp --sandbox` (never --dangerously-skip-permissions); `session/set_mode("default")` is enforced in
-            # spawn_acp() so edits and commands request permission, which AcpPeer fails closed (or cards under --ask-user)
-            base_argv = [agent.resolve(), "acp", "--sandbox",
-                         *(x for d in opts.add_dir for x in ("--add-dir", d))]
-        else:
-            # the one-shot argv minus its output format; a read-only run has no shell deny for what discards work, and
-            # under ACP the CLI asks instead of refusing — every request is refused (AcpPeer ask=False), and with
-            # --ask-user what must never run is refused by DENIED_RE below (the deny flags only make the CLI ask)
-            flags = [a for a in agent._base(opts) if a not in ("--output-format", "json")]
-            base_argv = [agent.resolve(), "--acp", *flags,
-                         *(f"--deny-tool=shell({c}{s})" for c in GIT_DISCARD for s in ("", ":*"))]
+        base_argv, acp_read_roots, acp_mode, acp_model, acp_effort = build_acp_launch(family, agent, opts)
     elif not remote:
         base_argv = [agent.resolve(), *agent._base(opts), "--input-format", "stream-json"]
     peer_log, err = LIVE / peer / "peer.jsonl", LIVE / peer / "peer.err"
@@ -415,12 +408,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
             q: queue.Queue = queue.Queue()
             if link["acp"]:
                 link["acp"].close()
-            a = link["acp"] = AcpPeer(base_argv, o.dir, peer_env(), peer_log, err, q, ask=ask_user)
+            a = link["acp"] = AcpPeer(base_argv, o.dir, peer_env(), peer_log, err, q, ask=ask_user,
+                                      read_roots=acp_read_roots)
             try:
-                if family == "agy":
-                    session["id"] = a.start(sid, mode="default", model=o.model or None)
-                else:
-                    session["id"] = a.start(sid)
+                session["id"] = a.start(sid, mode=acp_mode, model=acp_model, effort=acp_effort)
                 break
             except AcpError as exc:
                 print(f"[live] {peer}: {exc}", file=sys.stderr)

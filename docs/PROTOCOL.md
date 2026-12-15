@@ -366,16 +366,16 @@ listens on loopback unless told otherwise, and is needed for nothing local.
 |---|---|
 | a client with a bearer token (`bridge-a2a client add <name>`) | identity `a2a:<name>`, leader of its own topic `a2a:<name>` (created on first use) |
 | `message/send` — text parts, `metadata.to` (a family the operator allowed with `--peers`), `metadata.mode` (`ask` default, `plan`, `write` only under `--allow-write`), `metadata.shape`, optional `metadata.accept` | one `request` on that topic, `to` = the family (a turn: a task queued for it), header lines `shape:`, `mode:`, `dir:` (the operator's `--dir`, never the client's), `accept:` (when sent, on one line), `message-id:` |
-| Task `id` / `contextId` | `<topic>/<seq>` / the topic |
-| `submitted` · `working` | the queued task · the task claimed by a dispatch |
+| Task `id` / `contextId` | `<topic>/<seq>` / the topic (`a2a:<name>`; `--acp` also accepts `a2a:<name>:<thread>` or a short `<thread>` scoped under it) |
+| `submitted` · `working` | the queued task · the task claimed by a dispatch (or immediately executed by `AcpEngine` under `--acp`) |
 | `completed` (artifact = the reply text) · `failed` (status message = the `blocked` body or the task's failure) | the closing `answer`/`done` · `blocked` from a run of that family (§6.2), or a board task that ended without a reply |
-| `metadata.level`: `checked` · `claimed`; `metadata.board.status` `asked` | the board task closed `done` (every file:line the answer cites resolved on the server, L1) · `unverified` (the run's word alone, L0) — a client never reads `completed` as more; a run that asked back is `failed` with its question as the message, to send again with the answer |
-| `canceled` | the requester's own closing reply (`tasks/cancel` posts it), which cancels the queued task |
+| `metadata.level`: `checked` · `claimed`; `metadata.board.status` `asked`; optional `metadata.usage` | the board task closed `done` (every file:line the answer cites resolved on the server, L1) · `unverified` (the run's word alone, L0) — a client never reads `completed` as more; a run that asked back is `failed` with its question as the message, to send again with the answer; `--acp` also populates `metadata.usage` (`input_tokens`, `output_tokens`, `total_tokens`, `tool_calls`, `duration_s`, `acp_session`) |
+| `canceled` | the requester's own closing reply (`tasks/cancel` posts it), which cancels the queued task (and sends `session/cancel` to any live `--acp` peer) |
 | `tasks/get` | the request, its board task and its replies, read as the client only (another client's task is `TaskNotFound`) |
-| `configuration.blocking` | the server polls the board up to `--max-block` seconds before answering |
+| `configuration.blocking` | the server polls the board (or waits on the `TaskStream` under `--acp`) up to `--max-block` seconds before answering |
 | `POST /pair` `{"code", "cert"?}` — not JSON-RPC, the one unauthenticated write; served only over TLS, every answer closes the connection | a one-time code from `bridge-a2a invite <client>` (8 characters, 10 min, single use; 10 wrong codes void every pending one) answers `{"token", "client", "families", "name", "expires", "cert"}` — that client's token, rotated if it had one, its origin kept; `expires` is the epoch second it ends (null: never). `cert` in the request is the client's own PEM certificate: the server binds the client to it — from then on the token is that client only on a TLS connection made with that certificate's key — and answers its SHA-256 as `cert`; without one the client is token-only (`cert: null`), and a pairing replaces an earlier binding either way. 403 for a wrong, used or expired code or a server without TLS, 400 for a malformed body or certificate (the code is not spent) |
-| `metadata.admission: true` (sent by a dispatcher, never by a person), optional `metadata.repo` `{origin, base}` (normalised origin URL, HEAD sha; sent only with a `write`) | nothing is posted when the family already has a queued or claimed task or is out of quota (error `-32010` BUSY), or when `repo` is given and the operator's `--dir` is not a checkout of that origin holding that commit (error `-32011` NOT_SERVED); otherwise as `message/send` |
-| not offered: `message/stream`, push notifications (`capabilities` says so; `UnsupportedOperation` / `PushNotificationNotSupported`) | the board has no push channel either; polling is the model |
+| `metadata.admission: true` (sent by a dispatcher, never by a person), optional `metadata.repo` `{origin, base}` (normalised origin URL, HEAD sha; sent only with a `write`) | nothing is posted when the family already has a queued or claimed task or (under `--acp`) `--acp-max-concurrent` busy workers, or is out of quota (error `-32010` BUSY), or when `repo` is given and the operator's `--dir` is not a checkout of that origin holding that commit (error `-32011` NOT_SERVED); otherwise as `message/send` |
+| streaming & push notifications | default `bridge-a2a serve`: `capabilities.streaming: false` (`message/stream` and `tasks/resubscribe` return `UnsupportedOperation`; the board uses polling). Opt-in `bridge-a2a serve --acp`: `capabilities.streaming: true`, SSE `message/stream` and `tasks/resubscribe` (`artifact-update` chunks + `status-update` lifecycle). Push notifications are always `PushNotificationNotSupported` |
 | a JSON-RPC batch | 1..32 requests, answered in order; `[]` or more is one `InvalidRequest`. A body is at most 1 MiB with a plain-decimal `Content-Length`; an error response closes the connection; at most 64 connections at once (503 beyond); an internal failure is the bare `InternalError` — its cause stays in the server's log |
 
 What the server enforces, on every request: the token (kept as its SHA-256), its expiry, and for a client bound to
@@ -385,8 +385,9 @@ on a TLS server only from a bound client; one topic
 per client, so a client never reads or closes another's requests; the operator's family list as the egress gate;
 the operator's directory; the peer task cap of §6.5 (a client holds at most five open turns on its topic; they are
 user-origin for dispatch, since the operator issued the token — unless the operator added the client with
-`client add --peer`, which queues its turns `origin=peer`); and the rule that **nothing on the board spawns
-anything** — a remote task waits in `submitted` until a human runs `bridge-board dispatch`.
+`client add --peer`, which queues its turns `origin=peer`); and under default `serve` the rule that **nothing on the board spawns
+anything** — a remote task waits in `submitted` until a human runs `bridge-board dispatch` (only when the operator explicitly
+starts `bridge-a2a serve --acp` does the server itself maintain a bounded warm pool of `copilot` / `agy` ACP sessions to answer directly, while still settling every turn on `board.db`).
 
 Outbound, `bridge-a2a send` (what `ask-agent a2a` runs through the `a2a` adapter) fetches the remote card, sends one
 `message/send` and polls `tasks/get` until a terminal state, printing JSON Lines — `card`, `task` per state change,

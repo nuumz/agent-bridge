@@ -65,7 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
 from bridgelib import a2a, protocol, vault  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
-from bridgelib.core import (A2A_HOST_VAR, DISABLED, EXIT_BUSY, EXIT_NOT_SERVED, IDENTITY_VAR,  # noqa: E402
+from bridgelib.core import (A2A_HOST_VAR, A2A_TO_VAR, DISABLED, EXIT_BUSY, EXIT_NOT_SERVED, IDENTITY_VAR,  # noqa: E402
                             a2a_node_token_var, detach, hop_active)
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
@@ -124,18 +124,37 @@ def lan_tls(o) -> int:
 def serve(o) -> int:
     if getattr(o, "lan", False) and (rc := lan_tls(o)):
         return rc
-    families = [f for f in o.peers.split(",") if f]
+    acp_mode = bool(getattr(o, "acp", False))
+    raw_peers = o.peers if o.peers is not None else ("copilot" if acp_mode else "claude")
+    families = [f.strip() for f in raw_peers.split(",") if f.strip()]
     local = [n for n, a in ADAPTERS.items() if n not in DISABLED and not a.remote]
     bad = [f for f in families if f not in local]
     if not families or bad:
-        print(f"bridge-a2a: --peers must name enabled local adapters out of {', '.join(local)} (got {o.peers!r})"
+        print(f"bridge-a2a: --peers must name enabled local adapters out of {', '.join(local)} (got {raw_peers!r})"
               + (" — a2a would relay a client's text to another remote with your own token, and pointed at this "
                  "server it would queue a turn for every turn" if "a2a" in bad else ""), file=sys.stderr)
         return 2
+    if acp_mode:
+        bad_acp = [f for f in families if f not in a2a.ACP_FAMILIES]
+        if bad_acp:
+            print(f"bridge-a2a: --acp supports {', '.join(a2a.ACP_FAMILIES)} only (got {', '.join(bad_acp)})",
+                  file=sys.stderr)
+            return 2
+        missing_bins = [f for f in families if not ADAPTERS[f].resolve()]
+        if missing_bins:
+            print(f"bridge-a2a: --acp peer binary not found for {', '.join(missing_bins)}", file=sys.stderr)
+            return 2
     workdir = Path(o.dir).resolve()
     if not workdir.is_dir():
         print(f"bridge-a2a: no such dir: {o.dir}", file=sys.stderr)
         return 2
+    add_dirs: list[str] = []
+    for d in getattr(o, "add_dir", []) or []:
+        p = Path(d).expanduser().resolve()
+        if not p.is_dir():
+            print(f"bridge-a2a: no such --add-dir: {d}", file=sys.stderr)
+            return 2
+        add_dirs.append(str(p))
     if a2a.migrate_clients():
         print("[a2a] clients.json held tokens in clear: rewritten as hashes (the tokens still work)", file=sys.stderr)
     clients = a2a.load_clients()
@@ -148,7 +167,9 @@ def serve(o) -> int:
         print("bridge-a2a: --cert and --key go together", file=sys.stderr)
         return 2
     scheme = "https" if o.cert else "http"
-    cfg = a2a.Config(o.name, o.url or "", families, str(workdir), clients, o.allow_write, o.max_block)
+    card_key = getattr(o, "card_key", None) or os.environ.get(a2a.CARD_KEY_VAR) or None
+    cfg = a2a.Config(o.name, o.url or "", families, str(workdir), clients, o.allow_write, o.max_block,
+                     card_key=card_key, add_dirs=add_dirs)
     try:
         srv = a2a.make_server(cfg, o.bind, o.port, o.quiet, cert=o.cert, key=o.key)
     except OSError as exc:                       # the port is taken, or (ssl.SSLError) the cert/key do not load
@@ -160,14 +181,30 @@ def serve(o) -> int:
         print("[a2a] no client tokens yet: only the agent card is served (bridge-a2a client add <name>)", file=sys.stderr)
     if o.detach:
         detach(a2a.A2A_DIR / "server.log")               # the listening socket survives the fork
+    acp_engine: a2a.AcpEngine | None = None
+    if acp_mode:
+        # instantiate after detach() so background reaper threads and locks never cross os.fork()
+        acp_engine = a2a.AcpEngine(
+            str(workdir),
+            families,
+            allow_write=o.allow_write,
+            add_dirs=add_dirs,
+            idle_ttl=getattr(o, "acp_idle", 900),
+            max_sessions=getattr(o, "acp_max_sessions", 8),
+            max_concurrent=getattr(o, "acp_max_concurrent", 2),
+        )
+        cfg.acp_engine = acp_engine
     a2a.A2A_DIR.mkdir(parents=True, exist_ok=True)
     a2a.SERVER_STATE.write_text(json.dumps({"pid": os.getpid(), "url": cfg.url, "bind": o.bind,
                                             "port": srv.server_port, "families": families, "dir": str(workdir),
-                                            "allow_write": o.allow_write, "clients": sorted(clients),
+                                            "allow_write": o.allow_write, "acp": acp_mode,
+                                            "clients": sorted(clients),
                                             "cert": str(Path(o.cert).resolve()) if o.cert else None,
                                             "started": int(time.time())}, indent=2) + "\n")
-    print(f"[a2a] {cfg.name} listening at {cfg.url} — peers {','.join(families)}, dir {workdir}, "
-          f"write {'allowed' if o.allow_write else 'refused'}, clients {', '.join(sorted(clients)) or 'none'}",
+    print(f"[a2a] {cfg.name} listening at {cfg.url} — peers {','.join(families)}"
+          + (" (ACP streaming)" if acp_mode else "")
+          + f", dir {workdir}, write {'allowed' if o.allow_write else 'refused'}, "
+            f"clients {', '.join(sorted(clients)) or 'none'}",
           file=sys.stderr, flush=True)
 
     def stop_signal(signum, _frame):
@@ -180,6 +217,8 @@ def serve(o) -> int:
     except SystemExit:
         pass
     finally:
+        if acp_engine is not None:
+            acp_engine.close()
         srv.server_close()
         if load_server_state().get("pid") == os.getpid():
             a2a.SERVER_STATE.unlink(missing_ok=True)
@@ -573,6 +612,7 @@ def send(o) -> int:
     norm_url = url.rstrip("/")
     card_key = os.environ.get(a2a.CARD_KEY_VAR)
     pin_tofu = getattr(o, "pin", False)
+    to_family = getattr(o, "to", None) or os.environ.get(A2A_TO_VAR) or None
     context = o.context
     if context == "last":
         last = a2a.last_context()
@@ -617,16 +657,19 @@ def send(o) -> int:
                                             or bool((info.get("capabilities") or {}).get("streaming")))
         if use_stream:
             try:
-                for ev_kind, payload in cli.stream_send(text, deadline, to=o.to, mode=o.mode, shape=o.shape,
+                for ev_kind, payload in cli.stream_send(text, deadline, to=to_family, mode=o.mode, shape=o.shape,
                                                         context=context, model=o.model, add_dirs=o.add_dir, poll=o.poll,
                                                         accept=getattr(o, "accept", None)):
                     if ev_kind == "chunk":
                         emit({"type": "chunk", "text": payload})
                     elif ev_kind == "task":
                         if payload.get("kind") == "message":
-                            emit({"type": "result", "state": "completed", "text": a2a.text_parts(payload),
-                                  "task_id": payload.get("taskId"), "context_id": payload.get("contextId"),
-                                  "agent": info.get("name"), "url": url})
+                            res_ev = {"type": "result", "state": "completed", "text": a2a.text_parts(payload),
+                                      "task_id": payload.get("taskId"), "context_id": payload.get("contextId"),
+                                      "agent": info.get("name"), "url": url}
+                            if isinstance(payload.get("metadata"), dict):
+                                res_ev["metadata"] = payload["metadata"]
+                            emit(res_ev)
                             return 0
                         tid = payload.get("id") or tid
                         ctx = payload.get("contextId") or ctx
@@ -643,14 +686,18 @@ def send(o) -> int:
             elif state not in a2a.STOP_STATES:
                 state = "timeout"
         else:
-            task = cli.send(text, o.to, o.mode, o.shape, context, o.model, o.add_dir, admission=admission,
+            task = cli.send(text, to_family, o.mode, o.shape, context, o.model, o.add_dir, admission=admission,
                             accept=getattr(o, "accept", None))
             if task.get("kind") == "message":        # the answer itself, no task to poll (A2A allows it)
-                emit({"type": "result", "state": "completed", "text": a2a.text_parts(task), "task_id": task.get("taskId"),
-                      "context_id": task.get("contextId"), "agent": info.get("name"), "url": url})
+                res_ev = {"type": "result", "state": "completed", "text": a2a.text_parts(task),
+                          "task_id": task.get("taskId"), "context_id": task.get("contextId"),
+                          "agent": info.get("name"), "url": url}
+                if isinstance(task.get("metadata"), dict):
+                    res_ev["metadata"] = task["metadata"]
+                emit(res_ev)
                 return 0
             tid, ctx = task.get("id"), task.get("contextId")
-            a2a.remember_context(url, ctx)
+            a2a.remember_context(norm_url, ctx)
             state = (task.get("status") or {}).get("state")
             emit({"type": "task", "id": tid, "context_id": ctx, "state": state})
             final = task
@@ -685,8 +732,11 @@ def send(o) -> int:
     answer = a2a.text_of(final)
     if state == "timeout":
         answer = answer or "no reply within --timeout; the task was withdrawn (tasks/cancel)"
-    emit({"type": "result", "state": state, "text": answer, "task_id": tid, "context_id": ctx,
-          "agent": info.get("name"), "url": url})
+    res_out = {"type": "result", "state": state, "text": answer, "task_id": tid, "context_id": ctx,
+               "agent": info.get("name"), "url": url}
+    if isinstance(final, dict) and isinstance(final.get("metadata"), dict):
+        res_out["metadata"] = final["metadata"]
+    emit(res_out)
     if state != "completed":
         print(f"[a2a] {state}: {answer or '(no message from the peer)'}", file=sys.stderr)
         return 1
@@ -734,8 +784,15 @@ def main() -> int:
     p.add_argument("--bind", default="127.0.0.1"); p.add_argument("--port", type=int, default=8411)
     p.add_argument("--name", default=f"agent-bridge@{os.uname().nodename}")
     p.add_argument("--url", help="the URL to announce in the card (default: built from --bind/--port)")
-    p.add_argument("--peers", default="claude", help="families a client may address, comma-separated (the egress gate)")
+    p.add_argument("--peers", default=None, help="families a client may address, comma-separated (default: copilot with --acp, else claude)")
     p.add_argument("-d", "--dir", default=os.getcwd(), help="the workspace every inbound turn runs in")
+    p.add_argument("--add-dir", action="append", default=[], help="extra readable root for --acp peers (repeatable)")
+    p.add_argument("--acp", action="store_true",
+                   help="run warm persistent ACP sessions (copilot --acp / agy acp) directly with SSE streaming")
+    p.add_argument("--acp-idle", type=int, default=900, help="seconds before an idle --acp session is reaped (default 900)")
+    p.add_argument("--acp-max-sessions", type=int, default=8, help="max warm --acp sessions kept pooled (default 8)")
+    p.add_argument("--acp-max-concurrent", type=int, default=2, help="max concurrent --acp turns per family (default 2)")
+    p.add_argument("--card-key", help=f"HS256 secret to sign the agent card (default: {a2a.CARD_KEY_VAR})")
     p.add_argument("--allow-write", action="store_true", help="accept metadata.mode=write (dispatch still needs --allow-write)")
     p.add_argument("--max-block", type=int, default=60, help="seconds a blocking message/send may wait")
     p.add_argument("--cert"); p.add_argument("--key")

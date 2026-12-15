@@ -913,6 +913,8 @@ class A2A(Adapter):
             a.append("--admission")              # dispatched: a busy remote refuses and the task re-queues here
         if o.model:
             a += ["--model", o.model]
+        elif getattr(o, "depth", "") == "deep" and os.environ.get(A2A_TO_VAR) == "copilot":
+            a += ["--model", os.environ.get(Copilot.DEEP_VAR) or Copilot.DEEP_DEFAULT]
         return a                                 # no --add-dir: a local path grant means nothing to the remote (SECURITY.md)
 
     def argv(self, o, prompt):
@@ -940,11 +942,20 @@ class A2A(Adapter):
             err = next((e.get("message", "") for e in reversed(events) if e.get("type") == "error"), "")
             return Parsed(err or "A2A stream incomplete: no result event.", is_error=True)
         state, text = res.get("state", "?"), res.get("text") or ""
+        meta = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
+        u = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+        tok_in = u["input_tokens"] if u.get("input_tokens") is not None else "?"
+        tok_out = u["output_tokens"] if u.get("output_tokens") is not None else "?"
+        metrics: dict[str, int | float] = {}
+        if isinstance(u.get("tool_calls"), int) and not isinstance(u.get("tool_calls"), bool):
+            metrics["tool_calls"] = u["tool_calls"]
+        if isinstance(u.get("duration_s"), (int, float)) and not isinstance(u.get("duration_s"), bool):
+            metrics["duration_s"] = round(float(u["duration_s"]), 2)
         extra = f"task={res.get('task_id', '?')} state={state} agent={res.get('agent', '?')}"
         if state != "completed":
             text = f"A2A task {state}" + (f": {text}" if text else "")
-        return Parsed(text or "(the remote agent returned no text)", res.get("context_id"), "?", "?",
-                      state != "completed" or not res.get("text"), extra)
+        return Parsed(text or "(the remote agent returned no text)", res.get("context_id"), tok_in, tok_out,
+                      state != "completed" or not res.get("text"), extra, metrics)
 
 
 class Antigravity(Adapter):

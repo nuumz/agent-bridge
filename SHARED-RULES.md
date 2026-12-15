@@ -201,16 +201,17 @@ flags, the `-c mcp_servers.*` overrides (documented TOML parsing, undocumented f
 `--json` output is the stream above, then update this paragraph.
 
 **A2A (remote).** `ask-agent a2a` runs `bridge-a2a send --url $AGENT_BRIDGE_A2A_URL --mode <mode> --timeout <t-5>
-[--model M] [--context <id>|last] -- <prompt>` — or, dispatched, `--remote <node>` for `--url`, plus `--admission`,
-`--to <family>` and for an owner-host task `--shape "unified diff"` (§7 dispatch, docs/FEDERATION.md): the bridge's own client fetches the remote agent card,
-sends one `message/send` and polls `tasks/get` until a terminal state, printing JSON Lines (`card`, `task` per state,
+[--to <family>] [--model M] [--context <id>|last] -- <prompt>` — or, dispatched, `--remote <node>` for `--url`, plus `--admission`,
+`--to <family>` and for an owner-host task `--shape "unified diff"` (§7 dispatch, docs/FEDERATION.md): the bridge's own client fetches the remote agent card
+(verifying HMAC `HS256` signatures when `AGENT_BRIDGE_A2A_CARD_KEY` is set or TOFU-pinning with `--pin` / `card --pin`, failing closed on mismatch),
+uses SSE `message/stream` automatically when the card advertises `capabilities.streaming` (or `--stream`, except `--admission` sends which use `message/send`), with automatic `tasks/resubscribe` and `message/send` + `tasks/get` polling fallback, printing JSON Lines (`card`, `chunk`, `task` per state,
 `result`) that the adapter parses — `result.text` is the answer, `result.context_id` the session (`--session` /
-`--conv` continue that context; `-c` continues the last one used for that URL), a state other than `completed` is
+`--conv` continue that context; `-c` continues the last one used for that URL), `result.metadata.usage` carries token/tool metrics (`input_tokens`, `output_tokens`, `tool_calls`, `duration_s`) when reported, `chunk` events stream live in `bridge-watch`, and on `--depth deep` when `AGENT_BRIDGE_A2A_TO=copilot` and `-M` is omitted `AGENT_BRIDGE_COPILOT_DEEP` (`<model>:<effort>`) is forwarded; a state other than `completed` is
 the error line (`[a2a] <state>: <the peer's message>` on stderr, so a usage-limit message there marks the quota like
 the others). A `Message` result (A2A lets a server answer without a task) is the answer; `input-required` and
 `auth-required` stop the poll (the remote waits for a person, not for time); every HTTP call is bounded by the run's
 deadline, and a task the client gives up on (timeout, SIGTERM) is withdrawn with `tasks/cancel`; a missing card is a
-warning, not a failure; the card is fetched without the token and from the URL's origin; no `http_proxy` is honoured
+warning, not a failure (unless HMAC verification or TOFU pinning is active, which fails closed); the card is fetched without the token and from the URL's origin; no `http_proxy` is honoured
 (a tunnel URL stays local). The token is read from `AGENT_BRIDGE_A2A_TOKEN` only, never passed on a command line, never appears in
 `--dry-run` or a run log, and is dropped from every other peer's environment (`core.PRIVATE_ENV_VARS`; the adapter's
 `env_keep` names what its run alone may see). No deny flag and no hold: the bridge sends text, a mode and a shape — the remote's own rails
@@ -241,7 +242,7 @@ never runs for work that already crossed a machine, and is judged first when the
 it (§7 dispatch, the route checkpoint (a′)); one that `dispatch` runs
 gets the request body alone and the bridge posts the remote's reply (§6). The server side
 (`bridge-a2a serve`) is in §6 and `docs/PROTOCOL.md` §10.4; verified end to end in `tests/test_a2a.py` against
-the real binary on loopback.
+the real binary on loopback. **Opt-in ACP streaming (`bridge-a2a serve --acp`).** Supports `copilot` (default `--peers copilot`, driven over `copilot --acp`) and `agy` (`agy acp`): holds a warm persistent `AcpPeer` pool (`--acp-idle`, `--acp-max-sessions`, `--acp-max-concurrent`, `--add-dir`, optional `--card-key` / `AGENT_BRIDGE_A2A_CARD_KEY` `HS256` card signing), runs turns immediately without waiting for `bridge-board dispatch`, serves SSE `message/stream` and `tasks/resubscribe` (`capabilities.streaming: true`) alongside `message/send`, `tasks/get`, and `tasks/cancel` (which forwards `session/cancel`), scopes per-client conversation threads under `a2a:<client>` / `a2a:<client>:<thread>` with transparent `session/load` recovery after idle reap, enforces `AcpPeer(ask=False)` read-root confinement, quota fail-fast, `policy.evaluate`, and fail-closed `judge.run` on `client add --peer` write turns, and settles every turn onto `board.db` (preserving L1 citation checking `checked` vs `claimed` and recording `transport: "a2a-acp"` ledger rows; verified in `tests/test_a2a_acp.py`).
 
 **Copilot workspace bootstrap.** Each prompt names its resolved cwd, nearest git root (including a worktree's
 `.git` file), existing `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.github/copilot-instructions.md` files from root

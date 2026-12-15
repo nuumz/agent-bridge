@@ -155,11 +155,13 @@ def render(peer: str, d: dict) -> tuple[str, str] | None:
             u = r.get("usage") or {}
             return "done", f"status={status} in={u.get('input_tokens', '?')} out={u.get('output_tokens', '?')}"
         return None
-    if peer == "a2a":                                     # `bridge-a2a send`: card · task per state · result
+    if peer == "a2a":                                     # `bridge-a2a send`: card · task · chunk · result
         if t == "card":
             return "init", f"agent={d.get('agent', '?')} url={d.get('url', '')}"
         if t == "task":
             return "tool", f"{d.get('state', '?')} {d.get('id', '')}"
+        if t == "chunk" and (d.get("text") or "").strip():
+            return "text", one_line(d["text"], 160)
         if t == "result":
             return ("done" if d.get("state") == "completed" else "error"), one_line(f"{d.get('state')} {d.get('text', '')}", 160)
         if t == "error":

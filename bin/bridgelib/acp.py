@@ -22,6 +22,7 @@ every permission request is answered `reject` at once, and `allow_always` is nev
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import queue
@@ -30,6 +31,7 @@ import threading
 from pathlib import Path
 
 PROTOCOL_VERSION = 1
+ACP_FAMILIES = ("copilot", "agy")
 # a CLI notice Copilot streams as the first chunk of a process's first turn ("Warning: Run /login again to use
 # Connectors. …"): not the model's words, so it is kept in the log and left out of the answer
 NOISE_PREFIX = "Warning: "
@@ -58,10 +60,35 @@ class AcpPeer:
         err: Path,
         events: queue.Queue,
         ask: bool = False,
+        *,
+        read_roots: list[str | Path] | None = None,
+        on_chunk=None,
     ):
         self.events, self.ask, self.cwd = events, ask, cwd
+        self._on_chunk = on_chunk
+        roots: list[Path] = []
+        seen_roots: set[Path] = set()
+        for raw_root in (cwd, *(read_roots or ())):
+            if not raw_root:
+                continue
+            rp = Path(os.path.realpath(os.path.expanduser(str(raw_root))))
+            if rp not in seen_roots:
+                seen_roots.add(rp)
+                roots.append(rp)
+        self._read_roots = roots
         self.session: str | None = None
         self._enforced_mode: str | None = None
+        self.agent_info: dict = {}
+        self.agent_capabilities: dict = {}
+        self._tool_calls = 0
+        self.last_usage: dict[str, int | None] = {
+            "input_tokens": None,
+            "output_tokens": None,
+            "total_tokens": None,
+            "tool_calls": 0,
+        }
+        Path(log).parent.mkdir(parents=True, exist_ok=True)
+        Path(err).parent.mkdir(parents=True, exist_ok=True)
         self._err = open(err, "a")
         self.proc = subprocess.Popen(
             argv,
@@ -178,6 +205,17 @@ class AcpPeer:
                 text = (u.get("content") or {}).get("text") or ""
                 if not (not self._chunks and text.startswith(NOISE_PREFIX)):
                     self._chunks.append(text)
+                    if text and self._on_chunk is not None:
+                        try:
+                            self._on_chunk(text)
+                        except Exception:  # noqa: BLE001 — callback errors never break the reader
+                            pass
+            elif (
+                kind == "tool_call"
+                and self._turn is not None
+                and not self._loading
+            ):
+                self._tool_calls += 1
         elif method == "session/request_permission":
             self._permission(rid, d.get("params") or {})
         elif method is not None:
@@ -251,7 +289,14 @@ class AcpPeer:
         res, err = d.get("result") or {}, d.get("error")
         usage = res.get("usage") or {}
         text = "".join(self._chunks).strip()
-        self._turn, self._chunks = None, []
+        tool_calls = self._tool_calls
+        self._turn, self._chunks, self._tool_calls = None, [], 0
+        self.last_usage = {
+            "input_tokens": usage.get("inputTokens"),
+            "output_tokens": usage.get("outputTokens"),
+            "total_tokens": usage.get("totalTokens"),
+            "tool_calls": tool_calls,
+        }
         with self._ask_lock:
             self._cancelling = False
         for rid in list(
@@ -281,11 +326,14 @@ class AcpPeer:
         timeout: float = 60,
         mode: str | None = None,
         model: str | None = None,
+        *,
+        effort: str | None = None,
+        mcp_servers: list[dict] | None = None,
     ) -> str:
         """Handshake, then a new session or — given an id — that session loaded. Returns the session id.
         When `mode` is given (e.g. `default` for `agy acp`), enforces it via `session/set_mode` (fail closed);
         when `model` is given, sets it via `session/set_model` (falling back to `session/set_config_option`)."""
-        self._call(
+        init_res = self._call(
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -296,12 +344,15 @@ class AcpPeer:
             },
             timeout,
         )
+        self.agent_info = init_res.get("agentInfo") or {}
+        self.agent_capabilities = init_res.get("agentCapabilities") or {}
+        mcps = list(mcp_servers or [])
         if session:
             self._loading = True
             try:
                 self._call(
                     "session/load",
-                    {"sessionId": session, "cwd": self.cwd, "mcpServers": []},
+                    {"sessionId": session, "cwd": self.cwd, "mcpServers": mcps},
                     timeout,
                 )
             finally:
@@ -309,7 +360,7 @@ class AcpPeer:
             self.session = session
         else:
             self.session = self._call(
-                "session/new", {"cwd": self.cwd, "mcpServers": []}, timeout
+                "session/new", {"cwd": self.cwd, "mcpServers": mcps}, timeout
             ).get("sessionId")
             if not self.session:
                 raise AcpError("session/new: no sessionId in the answer")
@@ -335,6 +386,15 @@ class AcpPeer:
                     {"sessionId": self.session, "configId": "model", "value": model},
                     timeout,
                 )
+        if effort:
+            try:
+                self._call(
+                    "session/set_config_option",
+                    {"sessionId": self.session, "configId": "reasoningEffort", "value": effort},
+                    timeout,
+                )
+            except AcpRefused:
+                pass
         return self.session
 
     def prompt(self, text: str) -> None:
@@ -342,7 +402,7 @@ class AcpPeer:
         # the id is set before the request is on the wire: the pump may read the first chunk at once
         with self._lock:
             self._next += 1
-            self._chunks, self._turn = [], self._next
+            self._chunks, self._tool_calls, self._turn = [], 0, self._next
             self.proc.stdin.write(
                 json.dumps(
                     {
@@ -391,13 +451,17 @@ class AcpPeer:
             return False
         paths = [loc.get("path") for loc in call.get("locations") or [] if isinstance(loc, dict)]
         raw = call.get("rawInput")
-        if isinstance(raw, dict) and isinstance(raw.get("Path") or raw.get("path"), str):
-            paths.append(raw.get("Path") or raw.get("path"))
+        if isinstance(raw, dict):
+            for key in ("Path", "path"):
+                if isinstance(raw.get(key), str) and raw.get(key):
+                    paths.append(raw[key])
         if not paths or not all(isinstance(x, str) and x for x in paths):
             return False
-        root = Path(os.path.realpath(self.cwd))
         try:
-            return all(Path(os.path.realpath(os.path.join(self.cwd, x))).is_relative_to(root) for x in paths)
+            return all(
+                any(Path(os.path.realpath(os.path.join(self.cwd, x))).is_relative_to(r) for r in self._read_roots)
+                for x in paths
+            )
         except (OSError, ValueError):
             return False
 
@@ -443,3 +507,72 @@ class AcpPeer:
         except OSError:
             pass
         self._err.close()
+
+
+def build_acp_launch(family: str, agent, opts) -> tuple[list[str], list[str], str | None, str | None, str | None]:
+    """Resolve `(base_argv, read_roots, enforced_mode, model, effort)` for an ACP peer (`copilot` or `agy`)."""
+    if family not in ACP_FAMILIES:
+        raise AcpError(f"ACP is not supported for family {family!r}")
+    binary = agent.resolve()
+    if not binary:
+        raise AcpError(f"{family}: binary {agent.binary!r} not found on PATH")
+    add_dirs = list(getattr(opts, "add_dir", []) or [])
+    if family == "agy":
+        add_args = [x for d in add_dirs for x in ("--add-dir", d)] if opts.mode != "write" else []
+        base_argv = [binary, "acp", "--sandbox", *add_args]
+        read_roots = [opts.dir, *(add_dirs if opts.mode != "write" else [])]
+        enforced_mode = "default" if opts.mode != "write" else None
+        return base_argv, read_roots, enforced_mode, (opts.model or None), None
+
+    from .core import GIT_DISCARD
+
+    raw_model = str(getattr(opts, "model", "") or "").strip()
+    model: str | None = None
+    effort: str | None = None
+    if raw_model:
+        if ":" in raw_model:
+            m_part, _, e_part = raw_model.partition(":")
+            model = m_part or None
+            effort = e_part or None
+        else:
+            model = raw_model
+    elif getattr(opts, "depth", "") == "deep":
+        m_raw = os.environ.get(agent.DEEP_VAR) or agent.DEEP_DEFAULT
+        m_part, _, e_part = m_raw.partition(":")
+        model = m_part or None
+        effort = e_part or None
+
+    cloned = argparse.Namespace(**vars(opts))
+    cloned.model = model or ""
+    cloned.add_dir = [] if opts.mode == "write" else add_dirs
+    raw_flags = agent._base(cloned)
+    flags: list[str] = []
+    skip_next = False
+    for idx, tok in enumerate(raw_flags):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--output-format" and idx + 1 < len(raw_flags) and raw_flags[idx + 1] == "json":
+            skip_next = True
+            continue
+        flags.append(tok)
+
+    if opts.mode != "write" or not getattr(opts, "discard_ok", False):
+        flag_set = set(flags)
+        for c in GIT_DISCARD:
+            for s in ("", ":*"):
+                deny_flag = f"--deny-tool=shell({c}{s})"
+                if deny_flag not in flag_set:
+                    flags.append(deny_flag)
+                    flag_set.add(deny_flag)
+
+    if effort and not any(f.startswith("--reasoning-effort=") for f in flags):
+        flags.append(f"--reasoning-effort={effort}")
+
+    base_argv = [binary, "--acp", *flags]
+    read_roots = [
+        opts.dir,
+        *(add_dirs if opts.mode != "write" else []),
+        *(str(p) for p in agent._own_instructions(opts)),
+    ]
+    return base_argv, read_roots, None, model, effort

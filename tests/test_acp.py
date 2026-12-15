@@ -4,16 +4,21 @@ sent), a cancel ends the turn, and a loaded session's replayed history never rea
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import queue
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bin"))
 from bridgelib import acp
+from bridgelib.adapters import ADAPTERS
+from bridgelib.core import GIT_DISCARD
 
 FAKEBIN = ROOT / "tests" / "fakebin"
 
@@ -250,6 +255,132 @@ class AcpPeerTest(unittest.TestCase):
         with self.assertRaises(acp.AcpError):
             p.start(timeout=10)
         self.assertIsNone(events.get(timeout=10))
+
+    def test_read_roots_allow_add_dir_and_instructions_but_refuse_symlink_escape(self):
+        extra = tempfile.TemporaryDirectory()
+        self.addCleanup(extra.cleanup)
+        instr = tempfile.TemporaryDirectory()
+        self.addCleanup(instr.cleanup)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+
+        extra_file = Path(extra.name) / "spec.md"
+        extra_file.write_text("spec\n")
+        instr_file = Path(instr.name) / "rules.instructions.md"
+        instr_file.write_text("rules\n")
+        secret = Path(outside.name) / "secret.txt"
+        secret.write_text("secret\n")
+        escape_link = Path(extra.name) / "escape"
+        escape_link.symlink_to(secret)
+
+        for target, expect_answered, expect_choice in (
+            (extra_file, "read", "allow_once"),
+            (instr_file, "read", "allow_once"),
+            (escape_link, "rejected", "reject_once"),
+        ):
+            with self.subTest(target=str(target)):
+                events: queue.Queue = queue.Queue()
+                child_env = {
+                    **os.environ,
+                    "PATH": f"{FAKEBIN}{os.pathsep}{os.environ['PATH']}",
+                    "HOME": str(self.dir),
+                    "FAKEBIN_ACP": "permission",
+                    "FAKEBIN_ACP_KIND": "read",
+                    "FAKEBIN_ACP_PATH": str(target),
+                }
+                p = acp.AcpPeer(
+                    ["copilot", "--acp"],
+                    str(self.dir),
+                    child_env,
+                    self.dir / "peer.jsonl",
+                    self.dir / "peer.err",
+                    events,
+                    ask=False,
+                    read_roots=[extra.name, instr.name],
+                )
+                self.peers.append(p)
+                p.start()
+                p.prompt("read it")
+                asked = events.get(timeout=10)
+                self.assertEqual((asked["kind"], asked["answered"]), ("read", expect_answered))
+                self.assertEqual(events.get(timeout=10)["result"], f"the client chose {expect_choice}")
+
+    def test_on_chunk_and_last_usage_and_effort_and_mcp_servers(self):
+        rpc_log = self.dir / "rpc.jsonl"
+        chunks: list[str] = []
+        events: queue.Queue = queue.Queue()
+        child_env = {
+            **os.environ,
+            "PATH": f"{FAKEBIN}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.dir),
+            "FAKEBIN_ACP": "answer",
+            "FAKEBIN_RESULT": "src/retry.py:12 never backs off",
+            "FAKEBIN_ACP_LOG": str(rpc_log),
+        }
+        p = acp.AcpPeer(
+            ["copilot", "--acp"],
+            str(self.dir),
+            child_env,
+            self.dir / "peer.jsonl",
+            self.dir / "peer.err",
+            events,
+            on_chunk=chunks.append,
+        )
+        self.peers.append(p)
+        sid = p.start(model="gpt-6.1-sol", effort="high", mcp_servers=[{"name": "bridge"}])
+        self.assertEqual(sid, "acp-session-1")
+        self.assertEqual(p.agent_info.get("name"), "Copilot")
+        self.assertTrue(p.agent_capabilities.get("loadSession"))
+        p.prompt("check retry")
+        ev = events.get(timeout=10)
+        self.assertEqual(ev["result"], "src/retry.py:12 never backs off")
+        self.assertEqual("".join(chunks), "src/retry.py:12 never backs off")
+        self.assertFalse(any(c.startswith(acp.NOISE_PREFIX) for c in chunks))
+        self.assertEqual(
+            p.last_usage,
+            {"input_tokens": 100, "output_tokens": 7, "total_tokens": 107, "tool_calls": 0},
+        )
+        logged = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+        by_method = {row["method"]: row["params"] for row in logged}
+        self.assertEqual(by_method["session/new"]["mcpServers"], [{"name": "bridge"}])
+        self.assertEqual(by_method["session/set_model"]["modelId"], "gpt-6.1-sol")
+        self.assertEqual(
+            by_method["session/set_config_option"],
+            {"sessionId": "acp-session-1", "configId": "reasoningEffort", "value": "high"},
+        )
+
+    def test_build_acp_launch_copilot_strips_json_and_maps_deep_effort_and_discards(self):
+        extra = tempfile.TemporaryDirectory()
+        self.addCleanup(extra.cleanup)
+        opts = argparse.Namespace(
+            mode="ask",
+            model="",
+            add_dir=[extra.name],
+            deny=[],
+            board=False,
+            worktree=None,
+            dir=str(self.dir),
+            discard_ok=False,
+            depth="deep",
+        )
+        env = {
+            "PATH": f"{FAKEBIN}{os.pathsep}{os.environ['PATH']}",
+            "AGENT_BRIDGE_COPILOT_DEEP": "gpt-6.1-sol:high",
+        }
+        with mock.patch.dict(os.environ, env):
+            argv, read_roots, enforced_mode, model, effort = acp.build_acp_launch(
+                "copilot", ADAPTERS["copilot"], opts
+            )
+        self.assertEqual(argv[1], "--acp")
+        self.assertNotIn("--output-format", argv)
+        self.assertIn("--reasoning-effort=high", argv)
+        self.assertIn("--model=gpt-6.1-sol", argv)
+        self.assertIsNone(enforced_mode)
+        self.assertEqual((model, effort), ("gpt-6.1-sol", "high"))
+        self.assertIn(str(self.dir), read_roots)
+        self.assertIn(extra.name, read_roots)
+        for cmd in GIT_DISCARD:
+            self.assertIn(f"--deny-tool=shell({cmd})", argv)
 
 
 if __name__ == "__main__":
