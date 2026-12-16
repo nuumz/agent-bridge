@@ -602,6 +602,10 @@ class Copilot(Adapter):
                   f"--allow-tool={BOARD_SERVER}"]
         if getattr(o, "usage_file", ""):
             a += [f"--usage-output-file={o.usage_file}"]       # tokens and the model that ran: not in the JSONL
+        # No `task` in any mode: its built-in sub-agents ran a read-only review past the caller's -t (119 reads, 2.8M
+        # tokens, killed at 540 s with no answer, 2026-12-01), and a write run spends the same way before its first
+        # edit; --excluded-tools hides it from the model (measured, 1.0.119)
+        a += ["--excluded-tools=task"]
         if o.mode == "write":
             a += ["--allow-all-tools"]            # …minus history, the caller's checkout, and a second hop
             denied = GIT_DENY + (GIT_OPTION_FORMS if getattr(o, "discard_ok", False) else GIT_DISCARD) + BRIDGE_CMDS
@@ -611,9 +615,7 @@ class Copilot(Adapter):
             # --no-ask-user, refuses whatever it would ask about — git log --output=, git grep -O, rg --pre, find -exec,
             # `git -c`, `git -C`, a redirect (measured on 1.0.112 in a scratch repo, 2026-11-16). An allow rule such as
             # shell(git log) would let `git log --output=<file>` write, so there is none.
-            # No `task`: its built-in sub-agents ran a read-only review past the caller's -t (119 reads, 2.8M tokens,
-            # killed at 540 s with no answer, 2026-12-01); --excluded-tools hides it from the model (measured, 1.0.119)
-            a += ["--deny-tool=write", "--excluded-tools=task"]
+            a += ["--deny-tool=write"]
             denied = GIT_DENY + BRIDGE_CMDS
         for c in denied:
             a += [f"--deny-tool=shell({c})", f"--deny-tool=shell({c}:*)"]
