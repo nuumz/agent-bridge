@@ -67,7 +67,15 @@ class CopilotRunSurface(unittest.TestCase):
 
     def test_no_mcp_server_but_the_board_loads(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(adapters, "HOME", Path(d)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):                            # missing config: silent
+                self.assertEqual(Copilot._user_mcp_servers(board=True), [])
+            self.assertEqual(err.getvalue(), "")
             (Path(d) / ".copilot").mkdir()
+            (Path(d) / ".copilot/mcp-config.json").write_text("{}")          # empty object: silent
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(Copilot._user_mcp_servers(board=True), [])
+            self.assertEqual(err.getvalue(), "")
             (Path(d) / ".copilot/mcp-config.json").write_text(json.dumps({"mcpServers": {
                 "chrome-bot-mcp": {}, "microsoft/markitdown": {}, "bridge": {}}}))
             argv = Copilot().argv(self.opts(mode="write", board=True), "q")
@@ -77,10 +85,15 @@ class CopilotRunSurface(unittest.TestCase):
             self.assertNotIn("--disable-mcp-server=bridge", argv)
             argv = Copilot().argv(self.opts(board=False), "q")            # --no-board: the user's own entry goes too
             self.assertIn("--disable-mcp-server=bridge", argv)
-            (Path(d) / ".copilot/mcp-config.json").write_text("{not json")       # unreadable: the built-ins still go
-            argv = Copilot().argv(self.opts(), "q")
-            self.assertIn("--disable-builtin-mcps", argv)
-            self.assertFalse([a for a in argv if a.startswith("--disable-mcp-server")])
+            for bad in ("{not json", "[]", '{"mcpServers": []}', '{"mcpServers": null}'):
+                (Path(d) / ".copilot/mcp-config.json").write_text(bad)       # unreadable/invalid: warn + built-ins go
+                warn = io.StringIO()
+                with contextlib.redirect_stderr(warn):
+                    argv = Copilot().argv(self.opts(), "q")
+                self.assertIn("[bridge] warning:", warn.getvalue(), bad)
+                self.assertIn("user MCP servers stay enabled", warn.getvalue(), bad)
+                self.assertIn("--disable-builtin-mcps", argv)
+                self.assertFalse([a for a in argv if a.startswith("--disable-mcp-server")])
 
     def test_usage_file_gives_the_sessions_tokens_and_the_model_that_ran(self):
         argv = Copilot().argv(self.opts(usage_file="/r/x.usage.json"), "q")

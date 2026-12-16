@@ -28,7 +28,7 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 
 ```bash
 ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--role ROLE] [--allow-fetch] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
+          [--role ROLE] [--allow-fetch] [--scoped] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
           [--deny tool]... [-c | --session id] [--effort LEVEL] [--max-budget USD] [--schema JSON|FILE]
           [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
@@ -81,11 +81,16 @@ settled turns move verbatim to `transcript.archive.md`, the first turn is kept i
 settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved session, no preamble (implies `--no-board`;
 refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
 
-A dispatched read-only Claude task (`bridge-board dispatch`, `-m ask|plan`, board on — an A2A request included) runs
-with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only MCP server (`--strict-mcp-config`), no
+A dispatched read-only Claude task (`bridge-board dispatch`, `-m ask|plan`, board on — an A2A request included), or any
+read-only Claude run opted in with `--scoped` (`ask-agent --scoped`, `bridge-panel run --scoped`, or `scoped: true` in a
+role's or playbook's frontmatter; refused with `-m write` or `--text`: exit 2), runs
+with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only MCP server (`--strict-mcp-config`; no
+`--mcp-config` under `--no-board`), no
 skill or slash command, and reads confined to the workspace and `--add-dir` (`--settings`
 `permissions.blockReadsOutsideWorkingDirectories`: the pre-approved `cat` / `head` / `rg` refuse a path outside them);
-the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k.
+the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k. A `--conv` thread that ran
+`--scoped` keeps `--scoped` across follow-up turns and `resume` commands (and `--conv-auto` matches only threads with
+the same profile) so a continuation never switches tool catalog mid-thread.
 Each dispatched task opens a fresh peer session chosen for the task (family, model, role). It never resumes an
 earlier task's session: the board thread carries the continuity. A resume after the prompt cache expires costs more than
 a new start. `--conv` / `--session` are for one conversation continued within minutes, when a multi-turn job needs it
@@ -174,12 +179,12 @@ How the common options map onto each CLI:
 | `-m write` | `--permission-mode acceptEdits` (+ `--disallowed-tools Bash(git restore:*)…` outside a bridge-owned worktree) | `--force` + a temporary global deny `Shell(git commit)`/`push`/`tag` (+ `restore`/`checkout`/… outside a bridge-owned worktree) | `--allow-all-tools` + `--deny-tool=shell(git commit)` … (+ `shell(git restore)`… outside a bridge-owned worktree) + `--excluded-tools=task`, as in every mode | `exec --sandbox workspace-write` (no network; `restore`/`checkout`/… are prompt-only outside a bridge-owned worktree — no deny flag) |
 | git commit/push/tag denied by | `--disallowed-tools Bash(git commit:*)…` + PreToolUse hook | `permissions.deny` in `~/.cursor/cli-config.json` (an ask, plan or write run holds the three entries and their `git -C` / `-c` / `--git-dir` / `--work-tree` forms for its duration) | `--deny-tool=shell(git …)` in every mode; a write run also denies the `git -C` / `-c` / `--git-dir` / `--work-tree` forms, in a bridge-owned worktree too (a read-only run leaves `git -C` to the read-only check, which refuses it even for a read; the preamble says so) | the sandbox: Codex keeps `<root>/.git` of every writable root read-only in `workspace-write` (protected metadata paths `.git`, `.agents`, `.codex`, `.aws` in codex-rs `protocol/src/permissions.rs`), so a commit cannot land; `push` has no network |
 | `-M model` | `--model` | `--model` (always passed: `auto` unless `-M`, so the app's last pick in cli-config.json never leaks in) | `--model=` | `--model` |
-| `--depth deep` (default: the playbook's `depth:` for the run's kind — `review-change`, `defect-root-cause`, `design-decision`, `spec-vs-code`, `analyze-decide-fix`; a `--conv` thread that ran deep stays deep until a run with `--kind` sets its depth; `--session` / `-c` alone carry no depth, so pass `--depth` or `--kind`; `--depth standard` turns it off for one run) | peer default | peer default | `--model=<id> --reasoning-effort=<level>` from `AGENT_BRIDGE_COPILOT_DEEP` (`model:effort`, default `gpt-6.1-sol:high`); `-M` wins. Any other run passes no `--model`, so the CLI's own default applies (`auto` refuses an effort flag) | peer default |
+| `--depth deep` (default: the playbook's `depth:` for the run's kind — `review-change`, `defect-root-cause`, `design-decision`, `spec-vs-code`, `analyze-decide-fix`; a `--conv` thread that ran deep stays deep until a run with `--kind` sets its depth; `--session` / `-c` alone carry no depth, so pass `--depth` or `--kind`; `--depth standard` turns it off for one run) | peer default | peer default | `--model=<id> --reasoning-effort=<level>` from `AGENT_BRIDGE_COPILOT_DEEP` (`model:effort`, default `gpt-6.2-sol:high`); `-M` wins. Any other run passes no `--model`, so the CLI's own default applies (`auto` refuses an effort flag) | peer default |
 | `--effort` / `--max-budget` / `--schema` | `--effort` / `--max-budget-usd` / `--json-schema` (measured on 2.1.340, 2026-12-11) | refused, exit 2 | refused, exit 2 (a deep run sets its effort from `--depth`) | refused, exit 2 |
 | `--session id` / `-c` | `--resume id --fork-session` / `--continue --fork-session` (the peer never writes into the session it resumes — with `-c` in your own directory that is yours) | `--resume id` / `--continue` | `--resume=id` / `--continue` | `exec … resume <thread_id>` / `exec … resume --last` (the exec-level flags stay before `resume`: `--sandbox`, `--cd`, `-c` are not global there). Codex has no fork flag: `-c` appends to the newest Codex session on the machine, which may be your own interactive one — prefer `--session <thread_id>` |
 | `-w [name]` | `--worktree [name]` → `<repo>/.claude/worktrees/<name>` (locked) | `--worktree [name]` → `~/.cursor/worktrees/<repo>/<name>` | not supported (use `git worktree add` + `-d`) | not supported (use `git worktree add` + `-d`) |
 | `--add-dir` | `--add-dir` | `--add-dir` | `--add-dir=` | not passed: an extra root would be *writable* in `workspace-write`, and the read-only sandbox reads the disk without a grant |
-| board MCP | `--allowed-tools mcp__bridge` (registered user-scope by `bridge-sync`) | `--approve-mcps` (`~/.cursor/mcp.json` by `bridge-sync`) | `--additional-mcp-config` with `bridge` (env `AGENT_BRIDGE_AGENT=copilot`, `AGENT_BRIDGE_HOP=1`) + `--allow-tool=bridge` on the run itself — nothing is written to `~/.copilot`; every other MCP server (the built-in GitHub one, each in `~/.copilot/mcp-config.json`) is disabled for the run | `-c mcp_servers.bridge.command=… -c …args=["serve"] -c …env={AGENT_BRIDGE_AGENT="codex", AGENT_BRIDGE_HOP="1"}` on the run itself — nothing is written to `~/.codex/config.toml`; the marker makes a server that cannot find the run's pid `codex@hop`, never `codex@primary` |
+| board MCP | `--allowed-tools mcp__bridge` (registered user-scope by `bridge-sync`) | `--approve-mcps` (`~/.cursor/mcp.json` by `bridge-sync`) | `--additional-mcp-config` with `bridge` (env `AGENT_BRIDGE_AGENT=copilot`, `AGENT_BRIDGE_HOP=1`) + `--allow-tool=bridge` on the run itself — nothing is written to `~/.copilot`; every other MCP server (the built-in GitHub one, each in `~/.copilot/mcp-config.json`; a malformed or invalid config file emits `[bridge] warning:` on stderr) is disabled for the run | `-c mcp_servers.bridge.command=… -c …args=["serve"] -c …env={AGENT_BRIDGE_AGENT="codex", AGENT_BRIDGE_HOP="1"}` on the run itself — nothing is written to `~/.codex/config.toml`; the marker makes a server that cannot find the run's pid `codex@hop`, never `codex@primary` |
 | output parsed from | `--output-format stream-json --verbose` (last line = `result`: `result`, `session_id`, `usage`; earlier lines feed `bridge-watch`) | `--output-format stream-json` (`assistant` chunks, `result`) | `--output-format json` JSONL (`assistant.message` content, `result.sessionId` + `usage.premiumRequests`/`totalApiDurationMs`; `EDITED=` in the bridge line when `codeChanges.filesModified` is non-empty); `--usage-output-file <log>.usage.json` gives the session's `tokens_session_in`/`_out` and the `model` that ran (`currentModel`) | `exec --json` JSONL (`thread.started.thread_id` = the session; `item.completed` items: `agent_message.text` is the answer, `command_execution` / `mcp_tool_call` the tool calls, `file_change.changes` → `EDITED=`; `turn.completed.usage` the tokens; a `turn.failed` / `error` message is the error line; no `turn.completed` = incomplete, not a success) |
 
 **Commits are the lead's** (user ruling 2026-11-16). No peer commits, pushes or tags, in any mode — the rows above
@@ -773,7 +778,7 @@ a timed-out turn was abandoned at 15 s and the respawned peer still held the ear
 
 ## 9. Panel — role-based peers with a leader (`bridge-panel`)
 
-`bridge-panel run <name> -p <peers> [-r role[=peer],…] [-d DIR] [-t SEC] [--leader claude] [--no-cross] [--parallel N] [--detach] [--stance role=for|against|neutral]… [--no-vendor-blind] "<problem>"`
+`bridge-panel run <name> -p <peers> [-r role[=peer],…] [-d DIR] [-t SEC] [--leader claude] [--no-cross] [--parallel N] [--max-budget USD] [--scoped] [--detach] [--stance role=for|against|neutral]… [--no-vendor-blind] "<problem>"`
 (`--stance` overrides a role's frontmatter stance; a worker with stance `against` gets the line "Assigned stance:
 AGAINST (anti-sycophancy guard) — actively stress-test assumptions, hunt for failure modes or simpler alternatives,
 and do not ratify unverified claims.", one with `for` "Assigned stance: FOR — build the strongest evidence-backed
@@ -902,7 +907,8 @@ traces `learn --replay` measures a change on. `status.json` keeps the panel's `p
 
 A role file = frontmatter (`name`, `peer`, optional `model` → `-M`, optional `mode` → `-m` (default `ask`), optional
 `timeout` → raises `-t` for that role only, never lowers it (as-built-realist: 600), `summary`, optional
-`allowed_modes` (comma list: a run of that role with another `-m` exits 2 before spawning), `stance`
+`allowed_modes` (comma list: a run of that role with another `-m` exits 2 before spawning), `scoped` (`true` →
+`--scoped` on read-only runs), `stance`
 (`for|against|neutral`, the panel's default for the role), optional `effort` (`low|medium|high|xhigh|max` →
 `--effort` on a peer whose CLI has the flag, on its fallback peer too; any other peer runs without it; a value outside
 the list — on a role this panel may run: named, the leader, the bench, the implementer under `--fix` — stops

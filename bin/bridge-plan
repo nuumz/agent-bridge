@@ -286,6 +286,7 @@ def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None
         "max_budget_usd": float(rmeta["max_budget_usd"]) if rmeta.get("max_budget_usd") else None,
         "mode": eff_mode,
         "allow_fetch": allow_fetch and picked == "agy",
+        "scoped": (runner.role_scoped(rmeta) or runner.role_scoped(book)) and eff_mode != "write",
         "specialties": rmeta.get("specialties", ""),
         "avoid": rmeta.get("avoid", ""),
         "reason": why,
@@ -444,7 +445,8 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
                 "specialties": rm.get("specialties", ""),
                 "why": rwhy,
             })
-        specialist = {"form": "panel", "peers": eff_peers, "roles": role_details}
+        specialist = {"form": "panel", "peers": eff_peers, "roles": role_details,
+                      "scoped": runner.role_scoped(book)}
     elif form == "pipeline":
         sk = workskills.pick(request, [], "")
         skill_picked = sk["name"] if sk else (book.get("skill") or "none")
@@ -485,7 +487,7 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
     # Build ready-to-run command carrying specialist model, role, skill and fetch; a matched thread is continued only
     # while it is resumable (runner.CONV_RESUME_WINDOW), otherwise the task opens a fresh session (user, 2026-12-08)
     for c in convs:
-        c["resumable"] = runner.resumable(c, primary_peer)
+        c["resumable"] = runner.resumable(c, primary_peer, scoped=bool(specialist.get("scoped")))
     # only a direct command carries --conv; a higher score past the window must not hide a resumable thread
     top_conv = next((c for c in convs if c["resumable"]), None) if form == "direct" else None
     if form == "direct":
@@ -496,13 +498,16 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
             parts += ["-M", specialist["model"]]
         if specialist.get("allow_fetch"):
             parts.append("--allow-fetch")
+        if specialist.get("scoped"):
+            parts.append("--scoped")
         parts += ["--kind", chosen_kind]
         if top_conv:
             parts += ["--conv", top_conv["conv"]]
         cmd = shlex.join(parts) + ' "<prompt>"'
     elif form == "panel":
         roles_arg = ",".join(f"{r}={p}" for r, p, _ in picks if p) or book.get("panel_roles", "")
-        cmd = f"bridge-panel run {slug_name} -p {eff_peers} -r {roles_arg} -d {workdir} -t 420 --kind {chosen_kind} \"<problem>\""
+        scoped_flag = " --scoped" if specialist.get("scoped") else ""
+        cmd = f"bridge-panel run {slug_name} -p {eff_peers} -r {roles_arg} -d {workdir} -t 420{scoped_flag} --kind {chosen_kind} \"<problem>\""
     elif form == "pipeline":
         sk_flag = f" --skill {skill_picked}" if skill_picked and skill_picked != "none" else ""
         cmd = f"bridge-work run {slug_name} -d {workdir} -p {eff_peers}{sk_flag} --files '<globs>' --verify '<cmd>' \"<task>\""
@@ -629,7 +634,8 @@ def plan(o) -> int:
             print(f"bridge-plan: the panel leader runs on {lead}, which -p {peers} does not name — add it to -p",
                   file=sys.stderr)
             return 3
-        cmd = (f"bridge-panel run {name} -p {peers} -r {roles} -d {o.dir} -t 420 --kind {kind}"
+        scoped_flag = " --scoped" if runner.role_scoped(book) else ""
+        cmd = (f"bridge-panel run {name} -p {peers} -r {roles} -d {o.dir} -t 420{scoped_flag} --kind {kind}"
                + (f" --agreement {card}" if level != "routine" else "") + ' "<problem>"')
         via = (f'Agent(subagent_type="{SUBAGENT}peer-panel", prompt="name={name} peers={peers} roles={roles} '
                f'kind={kind}' + (f" agreement={card}" if level != "routine" else "") + f' dir={o.dir} — <problem>")')
@@ -653,10 +659,12 @@ def plan(o) -> int:
             parts += ["-M", route_info["model"]]
         if route_info.get("allow_fetch"):
             parts.append("--allow-fetch")
+        if route_info.get("scoped"):
+            parts.append("--scoped")
         parts += ["--kind", kind]
         matched = runner.find_matching_convs(o.dir, kind=kind, peer=peer, role=route_info.get("role", ""),
                                              query=o.request, limit=3)
-        resumed = next((c for c in matched if runner.resumable(c, peer)), None)
+        resumed = next((c for c in matched if runner.resumable(c, peer, scoped=bool(route_info.get("scoped")))), None)
         if resumed:
             parts += ["--conv", resumed["conv"]]
         cmd = shlex.join(parts) + ' "<prompt>"'
