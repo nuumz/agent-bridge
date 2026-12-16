@@ -912,8 +912,8 @@ def _handle_dispatch_inbox(conn, o, live: list[dict], busy_families: set[str], f
     # 1. Preemptive interrupts for currently running local workers
     remaining_live: list[dict] = []
     for w in live:
-        fam = w.get("family") or ""
-        tid_run = w.get("task_id")
+        fam = w["family"] or ""
+        tid_run = w["task_id"]
         if fam not in local_fams or tid_run is None:
             remaining_live.append(w)
             continue
