@@ -506,6 +506,62 @@ class Turns(unittest.TestCase):
             self.assertNotIn(local, remote)
         self.assertEqual(popen.call_args.kwargs["env"]["AGENT_BRIDGE_IDENTITY"], "a2a:task2")
 
+    def test_dispatch_resumes_an_a2a_clients_thread_per_context_and_starts_a_judged_write_fresh(self):
+        board, me, work = _load(), "a2a:alice", str(Path(self.tmp.name).resolve())
+        tid = boardlib.topic_id(self.conn, me, me)
+        boardlib.member_add(self.conn, tid, me, "leader")
+
+        def turn(ctx: str, mode: str = "ask", author: str = me) -> None:
+            boardlib.post(self.conn, tid, author, f"shape: text\nmode: {mode}\ndir: {work}\ncontext: {ctx}\n\nGo on.",
+                          "request", to="claude")
+
+        def dispatch() -> tuple[list, list | None, str]:
+            o = argparse.Namespace(max_agents=5, include_peer_tasks=False)
+            with mock.patch.object(board.subprocess, "Popen") as popen, \
+                    mock.patch.object(board.B, "live_workers", return_value=[]), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                started = board.dispatch_once(self.conn, o, ["claude"], [work], "/bin/ask-agent")
+            argv = popen.call_args.args[0] if popen.called else None
+            return started, argv, err.getvalue()
+
+        def conv_of(argv: list) -> str | None:
+            return argv[argv.index("--conv") + 1] if "--conv" in argv else None
+
+        def close_all() -> None:
+            self.conn.execute("UPDATE tasks SET status='done' WHERE status='claimed'")
+
+        turn("a2a:alice:t1")
+        started, argv, _ = dispatch()
+        self.assertEqual(started, ["#1→claude"])
+        t1 = conv_of(argv)
+        self.assertRegex(t1, r"^a2a\+alice\+[0-9a-f]{16}$")
+        self.assertNotIn("Recent messages", argv[-1], "the topic holds every thread of the client")
+        turn("a2a:alice:t1")                     # its first run is claimed but not yet a live worker: one session
+        started, argv, err = dispatch()
+        self.assertEqual((started, argv), ([], None))
+        self.assertIn("task #2: a claude turn of a2a:alice is starting (one session per thread)", err)
+        close_all()
+        started, argv, _ = dispatch()
+        self.assertEqual((started, conv_of(argv)), (["#2→claude"], t1), "the same thread resumes the same conv")
+        close_all()
+        turn("a2a:alice:t2")
+        _, argv, _ = dispatch()
+        self.assertNotIn(conv_of(argv), (None, t1), "another thread, another session")
+        close_all()
+        row = {"topic": me, "requested_by": me, "mode": "ask", "body": "context: a2a:alice:t1\n\nx"}
+        self.assertEqual(board.a2a_conv(row, work, "claude"), t1)
+        self.assertNotEqual(board.a2a_conv(row, work, "cursor"), t1, "each family its own state file")
+        turn("a2a:alice:t1", mode="write")       # a judged write reads only its own text: never a resumed session
+        started, argv, _ = dispatch()
+        self.assertEqual((started, conv_of(argv)), (["#4→claude"], None))
+        close_all()
+        for ctx, author in (("a2a:alice:t1", USER),        # not the client's own turn: not a header the server wrote
+                            ("a2a:bob:t1", me)):            # a context of another client
+            turn(ctx, author=author)
+            _, argv, _ = dispatch()
+            self.assertIsNone(conv_of(argv), ctx)
+            close_all()
+
     def test_dispatch_names_why_a_queued_turn_did_not_start(self):
         board = _load()
         boardlib.post(self.conn, self.tid, USER, REQUEST, "request", to="cursor")

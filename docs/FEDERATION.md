@@ -31,7 +31,7 @@ Gaps, as the panel corrected them:
 | G2 | no view of a remote's load: a task that crosses to a busy remote waits there, holding this side's run until the send timeout (~895 s), and then ends `failed`, not re-queued (`runner.py` `finish`) | **closed, §8.5 B** (admission) |
 | G3 | a peer-origin task (`ask`/`plan`; writes are already judged) crossed as an A2A turn, which the receiver records `origin='user'` | **closed**: the route judge (§8.5 E) and, on the receiver, per-client origin (§8.4) |
 | G4 | a run on the receiver posts a child task (`requested_by=<fam>:task<N>`) that its own `dispatch` routes to its own remote: A → B → A | **closed, §8.5 B′** (`route=hop`) |
-| G5 | per-repository egress exists (policy.json `deny_peers: ["a2a"]`, checked on every run), but the default is open: any repository's task crosses once a URL is set | documented; a default-deny is phase 3 |
+| G5 | per-repository egress exists (policy.json `deny_peers: ["a2a"]`, checked on every run), but the default is open: any repository's task crosses once a URL is set | **closed** (`policy.json` `defaults.allow_remote: false` + per-repo `allow_remote` / `allow_remotes` / `deny_remotes`, `bridge-a2a policy init`, checked in `dispatch_once` and `runner.py`) |
 
 ## 3. Rails kept
 
@@ -70,8 +70,8 @@ Test: `tests/test_routing_and_closure.py` — each requester class stays queued,
   each token is in the macOS Keychain or `AGENT_BRIDGE_A2A_TOKEN_<NODE>` (§9) and reaches only its node's a2a run.
 - A busy key per node that keeps the identity `a2a:task<N>` (PROTOCOL §2 and `is_turn_run` unchanged) and records the
   node on the claimed task.
-- Default-deny egress for a new remote (G5), through policy.json rather than a second rule list — **not built**: today
-  a configured remote may receive any repository's task unless policy.json `deny_peers: ["a2a"]` says otherwise.
+- Default-deny egress for remotes (G5), through `policy.json` (`defaults.allow_remote: false` + per-repo `allow_remote: true` / `allow_remotes` / `deny_remotes`, scaffolded via `bridge-a2a policy init --allow-repo <dir>` and checked by `bridge-board dispatch`, `runner.py`, and `bridge-a2a doctor`) — **built**.
+- Board+dispatch SSE streaming (`message/stream`, `tasks/resubscribe` via `boardlib.wait_for_wakeup`), operator `--add-dir` allowlist propagation (`serve --add-dir` → `add-dirs:` header → `dispatch --add-dir` with write-mode `--allow-write` gate), and public Agent Card `bridge` capabilities (`families`, `allow_write`, `runtime`, `streaming`, `extra_read_roots`) — **built**.
 - Docs: SECURITY (outbound tokens), README, `bridge-a2a` docstring, PROTOCOL §10.3/§10.4.
 
 ## 7. Rulings (user, 2026-12-07)

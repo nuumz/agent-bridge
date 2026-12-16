@@ -117,8 +117,9 @@
       "name": "an A2A client's request: a turn on its own topic (docs/PROTOCOL.md §10.4)",
       "envelope": {"v": 1, "topic": "a2a:alice", "seq": 1, "author": "a2a:alice", "kind": "request", "to": "claude",
                    "reply_to": null, "created_at": 1761301200,
-                   "body": "shape: file:line findings\nmode: ask\ndir: /home/alice/src/myrepo\nmessage-id: 3f9c1a2b\n\nReview src/payment/ for retry bugs.",
-                   "headers": {"shape": "file:line findings", "mode": "ask", "dir": "/home/alice/src/myrepo", "message-id": "3f9c1a2b"},
+                   "body": "shape: file:line findings\nmode: ask\ndir: /home/alice/src/myrepo\nmessage-id: 3f9c1a2b\ncontext: a2a:alice:5e0d17c4a9b2\n\nReview src/payment/ for retry bugs.",
+                   "headers": {"shape": "file:line findings", "mode": "ask", "dir": "/home/alice/src/myrepo", "message-id": "3f9c1a2b",
+                               "context": "a2a:alice:5e0d17c4a9b2"},
                    "citations": []}
     },
     {

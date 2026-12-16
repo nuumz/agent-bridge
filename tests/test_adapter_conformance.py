@@ -434,6 +434,25 @@ class Conformance(unittest.TestCase):
         # Conv records a session only on success, so `--conv killed` would resume none: the line names the session
         self.assertEqual(self.resume_lines(p.stderr), [self.resume("fb-claude-part")])
 
+    def test_a_dispatched_thread_drops_a_session_that_failed_to_resume_and_a_run_by_hand_keeps_it(self):
+        state = self.home / ".agent-bridge" / "state" / "conv" / "a2a+c+t" / "state.json"
+        sessions = lambda: json.loads(state.read_text())["sessions"]   # noqa: E731
+        first = self.ask("claude", "--no-board", "--conv", "a2a+c+t", "-d", str(self.work), PROMPT)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("claude", sessions())
+        by_hand = self.ask("claude", "--no-board", "--conv", "a2a+c+t", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1")
+        self.assertEqual(by_hand.returncode, 1, by_hand.stderr)
+        self.assertIn("claude", sessions(), "a person re-runs it by hand: the session stays")
+        quota = self.ask("claude", "--no-board", "--conv", "a2a+c+t", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1",
+                         FAKEBIN_STDOUT="You have hit your usage limit\n", AGENT_BRIDGE_TASK="6")
+        self.assertEqual(quota.returncode, 7, quota.stderr)
+        self.assertIn("claude", sessions(), "out of quota: the session is fine, the vendor is not")
+        shutil.rmtree(self.home / ".agent-bridge" / "state" / "quota")      # the mark would fail the next run fast
+        dispatched = self.ask("claude", "--no-board", "--conv", "a2a+c+t", "-d", str(self.work), PROMPT,
+                              FAKEBIN_EXIT="1", AGENT_BRIDGE_TASK="7")
+        self.assertEqual(dispatched.returncode, 1, dispatched.stderr)
+        self.assertNotIn("claude", sessions(), "a board task's failed resume: the next turn starts fresh")
+
     def test_a_partial_stream_without_a_session_gets_no_resume_line(self):
         p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1",
                      FAKEBIN_STDOUT='{"type":"assistant","message":{"content":[]}}\n')

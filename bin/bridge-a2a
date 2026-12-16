@@ -63,7 +63,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib import a2a, protocol, vault  # noqa: E402
+from bridgelib import a2a, policy, protocol, vault  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (A2A_HOST_VAR, A2A_TO_VAR, DISABLED, EXIT_BUSY, EXIT_NOT_SERVED, IDENTITY_VAR,  # noqa: E402
                             a2a_node_token_var, detach, hop_active)
@@ -169,7 +169,7 @@ def serve(o) -> int:
     scheme = "https" if o.cert else "http"
     card_key = getattr(o, "card_key", None) or os.environ.get(a2a.CARD_KEY_VAR) or None
     cfg = a2a.Config(o.name, o.url or "", families, str(workdir), clients, o.allow_write, o.max_block,
-                     card_key=card_key, add_dirs=add_dirs)
+                     card_key=card_key, add_dirs=add_dirs, streaming=not getattr(o, "no_stream", False))
     try:
         srv = a2a.make_server(cfg, o.bind, o.port, o.quiet, cert=o.cert, key=o.key)
     except OSError as exc:                       # the port is taken, or (ssl.SSLError) the cert/key do not load
@@ -197,7 +197,8 @@ def serve(o) -> int:
     a2a.A2A_DIR.mkdir(parents=True, exist_ok=True)
     a2a.SERVER_STATE.write_text(json.dumps({"pid": os.getpid(), "url": cfg.url, "bind": o.bind,
                                             "port": srv.server_port, "families": families, "dir": str(workdir),
-                                            "allow_write": o.allow_write, "acp": acp_mode,
+                                            "add_dirs": add_dirs, "allow_write": o.allow_write,
+                                            "acp": acp_mode, "streaming": cfg.streaming,
                                             "clients": sorted(clients),
                                             "cert": str(Path(o.cert).resolve()) if o.cert else None,
                                             "started": int(time.time())}, indent=2) + "\n")
@@ -463,6 +464,8 @@ def doctor(o) -> int:
                  "bridge-a2a doctor prints this only — allow it in System Settings › Network › Firewall, or: sudo "
                  f"/usr/libexec/ApplicationFirewall/socketfilterfw --add '{_python_app()}' --unblockapp '{_python_app()}'")
         table = a2a.client_table()
+        if st.get("add_dirs"):
+            print(f"  ..   extra read roots (--add-dir): {len(st['add_dirs'])} ({', '.join(st['add_dirs'])})")
         if not table:
             print("  ..   clients: none yet (bridge-a2a invite <name>)")
         for name, e in sorted(table.items()):
@@ -495,6 +498,12 @@ def doctor(o) -> int:
                 line(exc.code != 401, "token accepted" if exc.code != 401 else "token accepted (401)",
                      f"`unset {a2a_node_token_var(node)}`: a stale exported token wins over the Keychain" if where == "env"
                      else "the server no longer knows this token: ask for a new invite and pair again")
+    if remotes and not o.node:
+        if policy.remote_guard_active():
+            line(True, f"remote egress policy (G5): default-deny active ({policy.policy_file()})")
+        else:
+            print("  ..   remote egress policy (G5): open by default — to lock down company repos run: "
+                  "`bridge-a2a policy init --allow-repo <dir>`")
     if o.node and o.node not in remotes:
         print(f"no remote {o.node!r}")
         return 1
@@ -502,6 +511,24 @@ def doctor(o) -> int:
         print("nothing set up: serve --lan + invite on the answering machine, pair on the asking one (README)")
     print("all good" if not bad else f"{bad} thing(s) to fix")
     return 1 if bad else 0
+
+
+def policy_cmd(o) -> int:
+    """Manage G5 default-deny remote egress in policy.json."""
+    if o.pcmd == "init":
+        p, data = policy.init_remote_guard(o.allow_repo, allow_remotes=o.allow_remote or None)
+        print(f"wrote {p} (defaults.allow_remote=false; opted-in repos: {len(data.get('repos') or {})})")
+        return 0
+    try:
+        data = policy.load_policy()
+    except ValueError as exc:
+        print(f"bridge-a2a: {exc}", file=sys.stderr)
+        return 1
+    if data is None:
+        print(f"no policy file at {policy.policy_file()} (default-allow; run `bridge-a2a policy init --allow-repo <dir>`)")
+        return 0
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
 
 
 # ----------------------------------------------------------------------------- remotes (outbound)
@@ -638,6 +665,19 @@ def send(o) -> int:
                 raise a2a.CardTrustError(f"{norm_url}: cannot fetch agent card for verification ({exc})") from exc
             print(f"[a2a] no agent card at {url} ({exc}) — sending anyway", file=sys.stderr)
         emit({"type": "card", "agent": info.get("name"), "url": url, "protocolVersion": info.get("protocolVersion")})
+        br_caps = info.get("bridge") if isinstance(info.get("bridge"), dict) else None
+        if br_caps is not None:
+            if o.mode == "write" and br_caps.get("allow_write") is False and os.environ.get(A2A_HOST_VAR) != "owner":
+                msg = f"remote {url} does not accept mode=write (card bridge.allow_write=false)"
+                emit({"type": "error", "message": msg, "code": a2a.INVALID_PARAMS})
+                print(f"[a2a] {msg}", file=sys.stderr)
+                return 1
+            served_fams = br_caps.get("families")
+            if to_family and isinstance(served_fams, list) and served_fams and to_family not in served_fams:
+                msg = f"remote {url} does not serve family {to_family!r} (card serves: {', '.join(served_fams)})"
+                emit({"type": "error", "message": msg, "code": a2a.INVALID_PARAMS})
+                print(f"[a2a] {msg}", file=sys.stderr)
+                return 1
         # the repository check is for a write the receiver would host (FEDERATION ruling 6): an ask/plan crosses as it
         # always did, and an owner-host task carries the files it may change. A write whose checkout has no shareable
         # identity (no origin, or a local path) cannot be matched there: not served, decided here, nothing sent
@@ -786,7 +826,8 @@ def main() -> int:
     p.add_argument("--url", help="the URL to announce in the card (default: built from --bind/--port)")
     p.add_argument("--peers", default=None, help="families a client may address, comma-separated (default: copilot with --acp, else claude)")
     p.add_argument("-d", "--dir", default=os.getcwd(), help="the workspace every inbound turn runs in")
-    p.add_argument("--add-dir", action="append", default=[], help="extra readable root for --acp peers (repeatable)")
+    p.add_argument("--add-dir", action="append", default=[], help="extra readable root allowed for inbound peers (repeatable)")
+    p.add_argument("--no-stream", action="store_true", help="disable SSE streaming (message/stream, tasks/resubscribe) on board mode")
     p.add_argument("--acp", action="store_true",
                    help="run warm persistent ACP sessions (copilot --acp / agy acp) directly with SSE streaming")
     p.add_argument("--acp-idle", type=int, default=900, help="seconds before an idle --acp session is reaped (default 900)")
@@ -827,6 +868,11 @@ def main() -> int:
     r.add_parser("token", help="store a node's token in the macOS Keychain (read from stdin)").add_argument("node")
     p = sub.add_parser("doctor", help="check this machine's server and remotes end to end; says what to fix")
     p.add_argument("node", nargs="?", help="check one remote only")
+    po = sub.add_parser("policy", help="manage G5 default-deny remote egress in policy.json").add_subparsers(dest="pcmd", required=True)
+    pi = po.add_parser("init", help="enable defaults.allow_remote=false and opt in listed repo dirs")
+    pi.add_argument("--allow-repo", action="append", default=[], help="repo dir allowed to send to remotes (repeatable)")
+    pi.add_argument("--allow-remote", action="append", default=[], help="limit opted-in repos to named remote node(s) (repeatable)")
+    po.add_parser("show", help="print current policy.json")
     p = sub.add_parser("send")
     p.add_argument("prompt", nargs="*"); p.add_argument("--url")
     p.add_argument("--remote", help="a node from `bridge-a2a remote add`: its URL from the file, its token from "
@@ -845,7 +891,7 @@ def main() -> int:
     p.add_argument("--timeout", type=float, default=900); p.add_argument("--poll", type=float, default=2.0)
     o = ap.parse_args()          # options before `--`, the prompt after it (what the a2a adapter sends)
     return {"serve": serve, "stop": stop, "status": status, "client": client, "card": card, "send": send,
-            "remote": remote, "invite": invite, "pair": pair, "doctor": doctor}[o.cmd](o)
+            "remote": remote, "invite": invite, "pair": pair, "doctor": doctor, "policy": policy_cmd}[o.cmd](o)
 
 
 if __name__ == "__main__":

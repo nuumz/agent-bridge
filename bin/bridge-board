@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -42,7 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib as B  # noqa: E402
-from bridgelib import a2a, ledger, protocol, runner  # noqa: E402
+from bridgelib import a2a, ledger, policy, protocol, runner  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import A2A_HOST_VAR as HOST_VAR, A2A_NODE_VAR as NODE_VAR, A2A_TO_VAR as TO_VAR  # noqa: E402
 from bridgelib.core import OWNER_FILE_CAP, OWNER_TOTAL_CAP  # noqa: E402
@@ -655,7 +656,7 @@ def dispatch(o: argparse.Namespace) -> int:
             return 0
         if started:
             print(f"[dispatch] started {started}", file=sys.stderr)
-        time.sleep(o.watch)
+        B.wait_for_wakeup(o.watch)
 
 
 SPECIALIST_ORDER = {
@@ -710,6 +711,22 @@ def pick_specialist_family(t: dict, families: list[str], busy_families: set[str]
     return pool[0], f"fallback:{kind}"
 
 
+def a2a_conv(t: dict, workdir: str, fam: str) -> str | None:
+    """The `ask-agent --conv` that resumes the family's session of an A2A client's thread (docs/PROTOCOL.md §10.4):
+    the `context:` header the server wrote on the client's own turn, keyed with the directory (a claude session
+    resumes only from its cwd) and the family (two families' runs on one thread may overlap, and a conv's state file
+    is rewritten whole by each). A write turn a judge checks starts fresh: the judge reads that turn's text alone, not
+    what earlier turns left in the session."""
+    topic = t["topic"] or ""
+    if not topic.startswith("a2a:") or t["requested_by"] != topic or (t["mode"] == "write" and B.judged_origin(t)):
+        return None
+    ctx = B.header(t["body"] or "").get("context", "")
+    if ctx != topic and not ctx.startswith(f"{topic}:"):
+        return None
+    key = hashlib.sha256("\0".join((ctx, workdir, fam)).encode()).hexdigest()[:16]
+    return f"a2a+{topic[4:]}+{key}"
+
+
 def task_prompt(t: dict, identity: str, remote: bool = False, conn=None) -> str:
     """What a dispatched run is told. Includes topic listeners/counterparts and close criteria so every run
     knows its audience, expected reply shape, and how to close ownership cleanly."""
@@ -747,10 +764,77 @@ def task_prompt(t: dict, identity: str, remote: bool = False, conn=None) -> str:
             f"\n\nTASK: {t['title']}\n\n{t['body'] or ''}")
 
 
+def _within_dir(path: str, root: str) -> bool:
+    p = os.path.realpath(os.path.expanduser(path)).casefold()
+    r = os.path.realpath(os.path.expanduser(root)).casefold().rstrip(os.sep)
+    return p == r or p.startswith(r + os.sep)
+
+
+def _server_add_dirs() -> list[str]:
+    """Operator-configured `--add-dir` roots from the live local `bridge-a2a serve` state, or []."""
+    try:
+        st = json.loads(a2a.SERVER_STATE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    pid = st.get("pid")
+    if not (pid and B.proc_alive(int(pid), "bridge-a2a")):
+        return []
+    raw = st.get("add_dirs")
+    if not isinstance(raw, list):
+        return []
+    return [str(Path(d).expanduser().resolve()) for d in raw if isinstance(d, str) and Path(d).expanduser().is_dir()]
+
+
+def _task_add_dirs(t: dict, dispatch_add_dirs: list[str], write_dirs: list[str], workdir: str) -> list[str]:
+    """Compute safe `--add-dir` grants for a local dispatched task:
+    - Only directories inside operator allowlists (`dispatch --add-dir`, plus live `bridge-a2a serve --add-dir`
+      for `a2a:*` client turns) are ever granted — a peer cannot forge an arbitrary `add-dirs:` header.
+    - In `mode=write`, an extra root is passed ONLY if it is also in `write_dirs` (`--allow-write`), so a
+      read-only `--add-dir` never becomes writable under Claude `-m write`."""
+    permitted = list(dispatch_add_dirs)
+    is_a2a_turn = (t.get("topic") or "").startswith("a2a:") and t.get("requested_by") == t.get("topic")
+    if is_a2a_turn:
+        for d in _server_add_dirs():
+            if d not in permitted:
+                permitted.append(d)
+    if not permitted:
+        return []
+
+    raw_hdr = B.header(t.get("body") or "").get("add-dirs", "")
+    requested: list[str] = []
+    if raw_hdr:
+        try:
+            parsed = json.loads(raw_hdr)
+            if isinstance(parsed, list):
+                requested = [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+        except json.JSONDecodeError:
+            requested = []
+
+    candidates = requested if requested else list(dispatch_add_dirs)
+    out: list[str] = []
+    wcanon = str(Path(workdir).expanduser().resolve())
+    for raw in candidates:
+        p = Path(raw).expanduser()
+        if not p.is_dir():
+            continue
+        rp = str(p.resolve())
+        if _within_dir(rp, wcanon):
+            continue
+        if not any(_within_dir(rp, root) for root in permitted):
+            continue
+        if t.get("mode") == "write" and not any(_within_dir(rp, wd) for wd in write_dirs):
+            continue
+        if rp not in out:
+            out.append(rp)
+    return out
+
+
 def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent: str) -> list[str]:
     B.sweep(conn)
     live = B.live_workers(conn)
     busy_families = {r["family"] for r in live}
+    dispatch_add_dirs = [str(Path(d).expanduser().resolve())
+                         for d in (getattr(o, "add_dir", None) or []) if d and Path(d).expanduser().is_dir()]
     started, waiting, claimed_nodes = [], [], set()
     for t in conn.execute("SELECT t.*, p.name AS topic FROM tasks t JOIN topics p ON p.id=t.topic_id "
                           "WHERE t.status='queued' ORDER BY t.priority DESC, t.id").fetchall():
@@ -815,20 +899,43 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
         workdir = t["dir"] or os.getcwd()
         identity = f"{fam}:task{t['id']}"
         remote = fam in ADAPTERS and ADAPTERS[fam].remote
+        conv = None if remote else a2a_conv(t_dict, workdir, fam)
+        if conv and conn.execute("SELECT 1 FROM tasks WHERE topic_id=? AND status='claimed' AND claimed_by LIKE ? "
+                                 "|| ':task%' LIMIT 1", (t["topic_id"], fam)).fetchone():
+            # a run is a live worker only from its on_start: until then a claimed turn of this client is what says
+            # its session is in use — two runs resumed from one session would fork it and lose a turn
+            waiting.append(f"task #{t['id']}: a {fam} turn of {t['topic']} is starting (one session per thread)")
+            continue
         node = nodes[0] if remote else None                  # the identity stays a2a:task<N>; the row names the node
+        if remote and node:
+            # G5 per-repo remote egress gate: if policy.json denies sending this repo to `node`, never claim it on `a2a`
+            eff_mode = "plan" if t["route"] == "owner" else t["mode"]
+            pol_ok, pol_why, _ = policy.evaluate("a2a", workdir, eff_mode, remote_node=node)
+            if not pol_ok:
+                if t["assignee"] == "any":
+                    with B.tx(conn):
+                        conn.execute("UPDATE tasks SET route='local', updated_at=? WHERE id=? AND status='queued'",
+                                     (B.now(), t["id"]))
+                    waiting.append(f"task #{t['id']}: remote {node} denied by policy ({pol_why}) — staying local")
+                else:
+                    waiting.append(f"task #{t['id']}: remote {node} denied by policy ({pol_why})")
+                continue
         with B.tx(conn):
             conn.execute("UPDATE tasks SET status='claimed', claimed_by=?, claimed_at=?, lease_until=?, updated_at=?, "
                          "node=? WHERE id=? AND status='queued'",
                          (identity, B.now(), B.now() + B.LEASE_S, B.now(), node, t["id"]))
             B._log(conn, t["topic_id"], f"task #{t['id']} dispatched to {identity}" + (f" on {node}" if node else "")
                    + f" ({route_why}) in {workdir}")
+        B.touch_wakeup()
         owner = remote and t["route"] == "owner"
         prompt = owner_prompt(t_dict, workdir) if owner else task_prompt(t_dict, identity, remote, conn=conn)
         if prompt is None:              # the named files cannot be sent (missing, a symlink, too large): it stays here
             B.requeue(conn, t["id"], identity, None, "local")
             waiting.append(f"task #{t['id']}: its files: cannot be sent to a remote — it runs here (route=local)")
             continue
-        recent = [] if remote else recent_context(conn, t["topic_id"])   # other messages never leave the machine
+        # other messages never leave the machine; a resumed A2A thread has its own history, and the topic holds every
+        # thread of that client
+        recent = [] if remote or conv else recent_context(conn, t["topic_id"])
         if recent:                                          # saves the worker a board_read round-trip
             prompt += f"\n\n{B.RECENT_HEAD}\n" + fmt_msgs(recent)
         log = B.BOARD_DIR / "dispatch" / f"task{t['id']}-{fam}.log"
@@ -841,10 +948,13 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
                 env[TO_VAR] = to
             if owner:                                        # runner.finish applies the diff it gets back
                 env[HOST_VAR] = "owner"
+        extra_dirs = [] if remote else _task_add_dirs(t_dict, dispatch_add_dirs, write_dirs, workdir)
         try:
             with open(log, "w") as lf:
                 # an owner-host write runs as `plan` there: the remote only proposes a diff; the write happens here
-                subprocess.Popen([ask_agent, fam, "-d", workdir, "-m", "plan" if owner else t["mode"], "--", prompt],
+                subprocess.Popen([ask_agent, fam, "-d", workdir, "-m", "plan" if owner else t["mode"],
+                                  *(x for d in extra_dirs for x in ("--add-dir", d)),
+                                  *(["--conv", conv] if conv else []), "--", prompt],
                                  cwd=workdir, env=env,
                                  stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         except OSError as exc:
@@ -902,6 +1012,7 @@ def main() -> int:
                                     "a remote is configured or AGENT_BRIDGE_A2A_URL is set; a task that already "
                                     "crossed never crosses again, one the user did not queue is judged first)")
     p.add_argument("--allow-write", default="", help="comma-separated dirs in which mode=write tasks may run")
+    p.add_argument("--add-dir", action="append", default=[], help="extra readable root granted to dispatched runs (repeatable)")
     p.add_argument("--include-peer-tasks", action="store_true"); p.add_argument("--watch", type=int, default=0, help="poll every N s")
     p = sub.add_parser("peers", help="list active peer agents in the local registry")
     p.add_argument("--room"); p.add_argument("--family"); p.add_argument("--json", action="store_true")

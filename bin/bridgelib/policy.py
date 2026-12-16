@@ -59,8 +59,9 @@ def load_policy() -> dict[str, Any] | None:
     return data
 
 
-_LIST_KEYS = ("allow_peers", "deny_peers", "allow_modes", "deny_modes", "allow_library")
-_BOOL_KEYS = ("allow_fetch", "deny_fetch")
+_LIST_KEYS = ("allow_peers", "deny_peers", "allow_modes", "deny_modes", "allow_library",
+              "allow_remotes", "deny_remotes")
+_BOOL_KEYS = ("allow_fetch", "deny_fetch", "allow_remote")
 
 
 def _rule_error(where: str, rule: Any) -> str:
@@ -145,8 +146,8 @@ def _union_lists(a: Any, b: Any) -> list[str]:
 
 
 def evaluate(peer: str, workdir: str, mode: str = "ask", *, allow_fetch: bool = False,
-             prompt_bytes: int = 0) -> tuple[bool, str, dict[str, Any]]:
-    """Evaluate pre-action policy for `(peer, workdir, mode, allow_fetch, prompt_bytes)`.
+             prompt_bytes: int = 0, remote_node: str | None = None) -> tuple[bool, str, dict[str, Any]]:
+    """Evaluate pre-action policy for `(peer, workdir, mode, allow_fetch, prompt_bytes, remote_node)`.
 
     Returns `(allowed, reason, details)`. Fails closed if `policy.json` exists and is corrupt.
     """
@@ -164,6 +165,7 @@ def evaluate(peer: str, workdir: str, mode: str = "ask", *, allow_fetch: bool = 
     # Additive deny lists: a repo rule never silently clears global `defaults.deny_peers` / `defaults.deny_modes`
     deny_peers = _union_lists(defaults.get("deny_peers"), repo_rule.get("deny_peers"))
     deny_modes = _union_lists(defaults.get("deny_modes"), repo_rule.get("deny_modes"))
+    deny_remotes = _union_lists(defaults.get("deny_remotes"), repo_rule.get("deny_remotes"))
 
     details: dict[str, Any] = {
         "enforced": True,
@@ -173,6 +175,8 @@ def evaluate(peer: str, workdir: str, mode: str = "ask", *, allow_fetch: bool = 
         "allow_fetch": allow_fetch,
         "prompt_bytes": prompt_bytes,
     }
+    if remote_node:
+        details["remote_node"] = remote_node
 
     allow_peers = merged.get("allow_peers")
     if isinstance(allow_peers, list) and peer not in allow_peers:
@@ -182,6 +186,31 @@ def evaluate(peer: str, workdir: str, mode: str = "ask", *, allow_fetch: bool = 
     if peer in deny_peers:
         scope = f"repo {matched_repo}" if matched_repo else "defaults"
         return False, f"peer `{peer}` is denied by deny_peers for {scope}", details
+
+    if peer == "a2a":
+        scope = f"repo {matched_repo}" if matched_repo else "defaults"
+        if "*" in deny_remotes or (remote_node and remote_node in deny_remotes):
+            target = f"remote `{remote_node}`" if remote_node else "remote egress"
+            return False, f"{target} is denied by deny_remotes for {scope}", details
+        allow_remotes = merged.get("allow_remotes")
+        repo_allow_remotes = repo_rule.get("allow_remotes")
+        if isinstance(allow_remotes, list):
+            node_ok = ("*" in allow_remotes) or (bool(remote_node) and remote_node in allow_remotes)
+            if not node_ok:
+                target = f"remote `{remote_node}`" if remote_node else "remote egress"
+                return False, f"{target} is not in allow_remotes ({allow_remotes}) for {scope}", details
+        # G5 default-deny remote egress: when `allow_remote` resolves to False, only repos that explicitly opt in
+        # via `allow_remote: true` or a matching `allow_remotes` list may cross to a remote node.
+        explicit_remote_opt_in = (
+            repo_rule.get("allow_remote") is True
+            or (isinstance(repo_allow_remotes, list)
+                and ("*" in repo_allow_remotes or (bool(remote_node) and remote_node in repo_allow_remotes)))
+        )
+        if merged.get("allow_remote") is False and not explicit_remote_opt_in:
+            return (False,
+                    f"remote egress (a2a) is denied by default (allow_remote=false) for {scope} — "
+                    f"opt this repo in under policy.json repos",
+                    details)
 
     if mode in deny_modes:
         scope = f"repo {matched_repo}" if matched_repo else "defaults"
@@ -222,6 +251,47 @@ def library_allowed(shelf: str, workdir: str) -> tuple[bool, str]:
     if not isinstance(allowed, list) or shelf not in allowed:
         return False, f"shelf `{shelf}` is not in allow_library ({allowed or []}) for {scope}"
     return True, f"allow_library for {scope}"
+
+
+def remote_guard_active() -> bool:
+    """True when `policy.json` enforces default-deny remote egress (`defaults.allow_remote=false` or `a2a` in `defaults.deny_peers`)."""
+    try:
+        pol = load_policy()
+    except ValueError:
+        return True  # corrupt policy already fails closed
+    if not pol:
+        return False
+    defaults = pol.get("defaults") if isinstance(pol.get("defaults"), dict) else {}
+    if defaults.get("allow_remote") is False:
+        return True
+    deny_peers = defaults.get("deny_peers")
+    return isinstance(deny_peers, list) and "a2a" in deny_peers
+
+
+def init_remote_guard(allow_repos: list[str] | None = None, *, allow_remotes: list[str] | None = None) -> tuple[Path, dict[str, Any]]:
+    """Create or update `policy.json` with G5 default-deny remote egress (`defaults.allow_remote: false`)
+    while preserving any existing rules and opting in each repo listed in `allow_repos`."""
+    p = policy_file()
+    existing = load_policy() if (p.exists() or p.is_symlink()) else None
+    data: dict[str, Any] = json.loads(json.dumps(existing)) if existing else {}
+    defaults = data.setdefault("defaults", {})
+    defaults["allow_remote"] = False
+    repos = data.setdefault("repos", {})
+    for raw in allow_repos or []:
+        canon = os.path.realpath(os.path.expanduser(str(raw)))
+        entry = repos.setdefault(canon, {})
+        if allow_remotes:
+            cur = [r for r in entry.get("allow_remotes", []) if isinstance(r, str)]
+            for r in allow_remotes:
+                if r not in cur:
+                    cur.append(r)
+            entry["allow_remotes"] = cur
+            entry["allow_remote"] = True
+        else:
+            entry["allow_remote"] = True
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return p, data
 
 
 def provider_fingerprint(workdir: str = "", blocked: Callable[[str], str | None] | None = None) -> dict[str, dict[str, Any]]:

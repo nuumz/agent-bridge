@@ -211,7 +211,10 @@ class Server(unittest.TestCase):
         self.assertEqual(card["protocolVersion"], a2a.A2A_VERSION)
         self.assertEqual(card["skills"][0]["id"], "bridge-request")
         self.assertIn("claude, cursor", card["description"])
-        self.assertFalse(card["capabilities"]["streaming"])
+        self.assertTrue(card["capabilities"]["streaming"])
+        self.assertEqual(card["bridge"]["families"], ["claude", "cursor"])
+        self.assertFalse(card["bridge"]["allow_write"])
+        self.assertEqual(card["bridge"]["runtime"], "board")
         self.assertEqual(card["securitySchemes"]["bearer"]["scheme"], "bearer")
         with urllib.request.urlopen(self.url + "/.well-known/agent.json", timeout=5) as r:   # the older name too
             self.assertEqual(json.loads(r.read())["name"], "test-bridge")
@@ -759,7 +762,7 @@ class Server(unittest.TestCase):
     def test_send_becomes_a_turn_on_the_clients_own_topic(self):
         task = self.client().send("Review src/retry.py for retry bugs.", to="cursor", shape="file:line findings")
         self.assertEqual(task["status"]["state"], "submitted")
-        self.assertEqual(task["contextId"], "a2a:alice")
+        self.assertRegex(task["contextId"], r"^a2a:alice:[0-9a-f]{12}$")   # none sent: a new thread
         self.assertRegex(task["id"], r"^a2a:alice/\d+$")
         self.assertEqual(task["history"][0]["role"], "user")
         self.assertEqual(task["history"][0]["parts"][0]["text"], "Review src/retry.py for retry bugs.")
@@ -771,7 +774,7 @@ class Server(unittest.TestCase):
         self.assertEqual((req["author"], req["kind"], req["addressee"]), ("a2a:alice", "request", "cursor"))
         self.assertEqual(boardlib.header(req["body"]),
                          {"shape": "file:line findings", "mode": "ask", "dir": str(self.work),
-                          "message-id": task["history"][0]["messageId"]})
+                          "message-id": task["history"][0]["messageId"], "context": task["contextId"]})
         board_task = self.conn.execute("SELECT * FROM tasks WHERE topic_id=? AND request_seq=?",
                                        (tid, self.seq_of(task))).fetchone()
         self.assertEqual((board_task["assignee"], board_task["status"], board_task["origin"], board_task["dir"]),
@@ -868,12 +871,32 @@ class Server(unittest.TestCase):
         self.assertEqual(self.client().send("Review part 6.")["status"]["state"], "submitted")
         self.assertEqual(self.client(self.bob).send("Mine.")["status"]["state"], "submitted")   # per client topic
 
+    def test_a_context_names_the_clients_thread_and_rides_on_its_turn(self):
+        def context_of(task: dict) -> str:
+            req = self.conn.execute("SELECT body FROM messages WHERE topic_id=? AND seq=?",
+                                    (self.tid(), self.seq_of(task))).fetchone()
+            return boardlib.header(req["body"])["context"]
+
+        first, second = self.client().send("One."), self.client().send("Two.")
+        self.assertNotEqual(first["contextId"], second["contextId"], "none sent: each send starts its own thread")
+        for sent, resolved in ((first["contextId"], first["contextId"]), ("t1", "a2a:alice:t1"),
+                               ("a2a:alice:t1", "a2a:alice:t1"), ("a2a:alice", "a2a:alice")):
+            with self.subTest(sent=sent):
+                task = self.client().send("Go on.", context=sent)
+                self.client().cancel(task["id"])                       # under the open-turn cap
+                self.assertEqual((task["contextId"], context_of(task)), (resolved, resolved))
+                self.assertEqual(self.client().get(task["id"])["contextId"], resolved)
+        for bad in ("a2a:alice:", "a2a:alice::x", "a2a:bob:t1", "has space"):
+            with self.subTest(bad=bad), self.assertRaises(a2a.A2AError) as cm:
+                self.client().send("x", context=bad)
+            self.assertEqual(cm.exception.code, a2a.INVALID_PARAMS)
+
     def test_a_client_sees_only_its_own_tasks_and_errors_carry_their_codes(self):
         task = self.client().send("Review it.")
         for call, code in ((lambda: self.client(self.bob).get(task["id"]), a2a.TASK_NOT_FOUND),
                            (lambda: self.client().get("nonsense"), a2a.TASK_NOT_FOUND),
                            (lambda: self.client().rpc("tasks/foo", {}), a2a.METHOD_NOT_FOUND),
-                           (lambda: self.client().rpc("message/stream", {}), a2a.UNSUPPORTED),
+                           (lambda: self.client().rpc("message/stream", {}), a2a.INVALID_PARAMS),
                            (lambda: self.client().rpc("tasks/pushNotificationConfig/set", {}), a2a.PUSH_UNSUPPORTED),
                            (lambda: self.client().send("x", to="codex"), a2a.INVALID_PARAMS),
                            (lambda: self.client().send("x", mode="write"), a2a.INVALID_PARAMS),
@@ -1139,16 +1162,20 @@ class Server(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "result")
         self.assertEqual((events[-1]["state"], events[-1]["text"]), ("completed", ANSWER))
         parsed = ADAPTERS["a2a"].parse(p.stdout)
-        self.assertEqual((parsed.result, parsed.session, parsed.is_error), (ANSWER, "a2a:alice", False))
+        self.assertEqual((parsed.result, parsed.is_error), (ANSWER, False))
+        self.assertRegex(parsed.session, r"^a2a:alice:[0-9a-f]{12}$")
         self.assertIn("state=completed", parsed.extra)
-        self.assertEqual(json.loads(a2a.LAST_CONTEXT.read_text())[self.url], "a2a:alice")
-        # the next send with --context last continues the same context (one topic per client)
+        self.assertEqual(json.loads(a2a.LAST_CONTEXT.read_text())[self.url], parsed.session)
+        # the next send with --context last continues the same thread: its turn carries that context
         self.reply_when_asked("blocked", "missing: the build log; default: none", after=1)
         p2 = subprocess.run([sys.executable, str(BIN / "bridge-a2a"), "send", "--url", self.url, "--context", "last",
                              "--timeout", "20", "--poll", "0.2", "--", "And the build?"],
                             capture_output=True, text=True, env=self.cli_env(), timeout=60, check=False)
         self.assertEqual(p2.returncode, 1, p2.stderr)
         self.assertIn("[a2a] failed: missing: the build log", p2.stderr)
+        last = self.conn.execute("SELECT body FROM messages WHERE topic_id=? AND kind='request' ORDER BY seq DESC "
+                                 "LIMIT 1", (self.tid(),)).fetchone()
+        self.assertEqual(boardlib.header(last["body"])["context"], parsed.session)
         bad = ADAPTERS["a2a"].parse(p2.stdout)
         self.assertTrue(bad.is_error)
         self.assertIn("A2A task failed: missing: the build log", bad.result)

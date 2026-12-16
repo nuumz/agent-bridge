@@ -343,6 +343,12 @@ class Conv:
     def session_for(self, peer: str) -> str | None:
         return self.state["sessions"].get(peer)
 
+    def forget(self, peer: str) -> None:
+        """Drop `peer`'s session so the next turn starts fresh — one that failed to resume (expired at the vendor, a
+        session of another cwd) would fail every later turn of the thread."""
+        if self.state["sessions"].pop(peer, None) is not None and self.state_path.is_file():
+            self.state_path.write_text(json.dumps(self.state, indent=2))
+
     def record(self, frm: str, to: str, text: str, session: str | None = None, peer: str | None = None,
                author: str | None = None, meta: dict[str, Any] | None = None) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -662,6 +668,13 @@ def end_left_claimed(rc: int) -> None:
         print(f"[bridge] warning: could not close task #{task} on the board: {err}", file=sys.stderr)
 
 
+def forget_dispatched(conv: Conv | None, session: str | None, board: BoardRun, peer: str) -> None:
+    """A board task's run (an A2A client's thread) that failed on a resumed session drops it: no one is there to
+    re-run it by hand. A quota failure keeps it — the session is fine, the vendor is not."""
+    if conv and session and board.task_id is not None:
+        conv.forget(peer)
+
+
 def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None,
             conv: Conv | None, frm: str = "caller") -> tuple[int, Parsed | None, Path | None]:
     """One bridged call: prepare workspace, run, parse, auto-recover, record. Returns (rc, parsed, log)."""
@@ -905,9 +918,11 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
             f"{indented_mem}\n)\n" if indented_mem else ""
         ) + memory_hint
     def evaluate(text: str) -> tuple[bool, str, dict]:
+        rnode = os.environ.get(_core.A2A_NODE_VAR) or None if agent.remote else None
         return policy.evaluate(agent.name, str(getattr(o, "dir", "") or ""), getattr(o, "mode", "ask"),
                                allow_fetch=bool(getattr(o, "allow_fetch", False)),
-                               prompt_bytes=len(text.encode("utf-8")))
+                               prompt_bytes=len(text.encode("utf-8")),
+                               remote_node=rnode)
 
     head = agent.preamble(o) + role_prefix
     full_prompt = head + library_block + memory_block + prompt + protocol(conv, agent.remote)
@@ -971,6 +986,9 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         failed = agent.parse(out_txt) if out_txt.strip() else None   # what the peer said before it died, if anything
         if failed:
             agent.read_usage(failed, log)
+        quota = quota_hit(err_txt, out_txt[-4000:])
+        if not quota:                       # before the task closes: a dispatch poll then never resumes the dead session
+            forget_dispatched(conv, session, board, agent.name)
         board.finish(status, failed)
         if status == 143:
             print(f"ask-agent: killed after {o.timeout}s. From an agent shell run this in the background "
@@ -978,7 +996,6 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
                   file=sys.stderr)
         else:
             print(f"ask-agent: {agent.binary} exited {status}. stderr:", file=sys.stderr)
-        quota = quota_hit(err_txt, out_txt[-4000:])
         if quota:
             quota_mark(agent.name, quota)
             named["error"] = f"{agent.name} out of quota — {quota}"
@@ -1001,8 +1018,10 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
               f"({parsed.metrics.get('permission_denials', 0)} permission denials); "
               f"rc=0 alone does not prove the task was verified — inspect {log}", file=sys.stderr)
     if parsed.is_error:
-        board.finish(0, parsed)                  # exit 0, but the peer reported an error: the task fails on the text
         quota = quota_hit(parsed.result, log.with_suffix(".err").read_text(errors="replace"))
+        if not quota:
+            forget_dispatched(conv, session, board, agent.name)
+        board.finish(0, parsed)                  # exit 0, but the peer reported an error: the task fails on the text
         if quota:
             quota_mark(agent.name, quota)
             named["error"] = f"{agent.name} out of quota — {quota}"

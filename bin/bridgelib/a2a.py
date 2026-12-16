@@ -153,7 +153,8 @@ def strip_headers(body: str) -> str:
 
 
 def agent_card(name: str, url: str, families: list[str], description: str | None = None,
-               auth: bool = True, *, streaming: bool = False, acp_mode: bool = False) -> dict:
+               auth: bool = True, *, streaming: bool = False, acp_mode: bool = False,
+               allow_write: bool = False, has_add_dirs: bool = False) -> dict:
     """The A2A agent card: what this bridge is, where it listens, and the one skill it offers."""
     default_desc = (
         "agent-bridge (ACP runtime): warm persistent ACP sessions "
@@ -172,6 +173,14 @@ def agent_card(name: str, url: str, families: list[str], description: str | None
         "protocolVersion": A2A_VERSION,
         "preferredTransport": "JSONRPC",
         "capabilities": {"streaming": bool(streaming), "pushNotifications": False, "stateTransitionHistory": False},
+        # Non-sensitive server capabilities for fail-fast client routing (never exposes local paths)
+        "bridge": {
+            "families": list(families),
+            "allow_write": bool(allow_write),
+            "runtime": "acp" if acp_mode else "board",
+            "streaming": bool(streaming),
+            "extra_read_roots": bool(has_add_dirs),
+        },
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
         "skills": [{
@@ -687,14 +696,15 @@ class Config:
     def __init__(self, name: str, url: str, families: list[str], workdir: str, clients: dict[str, str],
                  allow_write: bool = False, max_block: int = 60, *,
                  acp_engine: AcpEngine | None = None, card_key: str | None = None,
-                 add_dirs: list[str] | None = None):
+                 add_dirs: list[str] | None = None, streaming: bool = True):
         self.name, self.url, self.families, self.workdir = name, url, list(families), str(workdir)
         self.clients, self.allow_write, self.max_block = dict(clients), allow_write, max_block   # clients: at start;
         # the handler authenticates against the table per request, so `client add|remove` need no restart
         self.tls = False                                 # set by make_server: this server speaks TLS itself
         self.acp_engine = acp_engine
         self.card_key = card_key
-        self.add_dirs = list(add_dirs or [])
+        self.add_dirs = [str(Path(d).expanduser().resolve()) for d in (add_dirs or [])]
+        self.streaming = bool(streaming or acp_engine is not None)
 
 
 class TaskStream:
@@ -940,7 +950,8 @@ class AcpEngine:
 
     def start_turn(self, *, client: str, topic: str, tid: int, seq: int, task_id_int: int,
                    task_origin: str, requested_by: str, family: str, mode: str, model: str | None,
-                   shape: str, accept: str, text: str, context_id: str, client_origin_type: str) -> TaskStream:
+                   shape: str, accept: str, text: str, context_id: str, client_origin_type: str,
+                   add_dirs: list[str] | None = None) -> TaskStream:
         tid_str = task_id(topic, seq)
         stream = TaskStream(tid_str, context_id)
         stream.emit_status("submitted", final=False)
@@ -973,6 +984,7 @@ class AcpEngine:
                 "text": text,
                 "context_id": context_id,
                 "client_origin_type": client_origin_type,
+                "add_dirs": list(self.add_dirs) if add_dirs is None else list(add_dirs),
                 "stream": stream,
             },
             daemon=True,
@@ -1039,7 +1051,7 @@ class AcpEngine:
     def _run_task(self, *, client: str, topic: str, tid: int, seq: int, tid_str: str,
                   task_id_int: int, task_origin: str, requested_by: str, family: str, mode: str,
                   model: str | None, shape: str, accept: str, text: str, context_id: str,
-                  client_origin_type: str, stream: TaskStream) -> None:
+                  client_origin_type: str, add_dirs: list[str] | None = None, stream: TaskStream) -> None:
         import argparse as _argparse
         from . import judge, runner
 
@@ -1109,7 +1121,7 @@ class AcpEngine:
             opts = _argparse.Namespace(
                 mode=mode,
                 model=model or "",
-                add_dir=list(self.add_dirs),
+                add_dir=list(self.add_dirs if add_dirs is None else add_dirs),
                 deny=[],
                 board=False,
                 worktree=None,
@@ -1395,21 +1407,25 @@ def repo_identity(workdir: str | Path) -> dict | None:
 
 
 def resolve_context_id(cfg: Config, client: str, raw_context: Any) -> str:
-    """Resolve `contextId` for `client`. Non-ACP allows only `a2a:<client>`; ACP scopes sub-threads under `a2a:<client>:<thread>`."""
+    """Resolve `contextId` for `client`: `a2a:<client>`, `a2a:<client>:<thread>` or a short `<thread>` scoped under
+    it. None sent: under --acp the client's topic (its warm slot); otherwise a new thread, so a turn with no context
+    starts a fresh peer session and the id it gets back continues it (docs/PROTOCOL.md §10.4)."""
     topic = topic_for(client)
-    if cfg.acp_engine is None:
-        if raw_context and raw_context != topic:
-            raise RpcError(INVALID_PARAMS, f"contextId must be {topic!r}: one context per client")
-        return topic
-    if not raw_context or raw_context == topic:
+    if not raw_context:
+        return topic if cfg.acp_engine is not None else f"{topic}:{secrets.token_hex(6)}"
+    if raw_context == topic:
         return topic
     if not isinstance(raw_context, str) or not CONTEXT_SUB_RE.fullmatch(raw_context):
         raise RpcError(INVALID_PARAMS, "invalid contextId")
     if raw_context.startswith("a2a:"):
         if not raw_context.startswith(f"{topic}:"):
             raise RpcError(INVALID_PARAMS, f"contextId belongs to another client; expected {topic} or {topic}:<thread>")
-        return raw_context
-    return f"{topic}:{raw_context}"
+        thread = raw_context[len(topic) + 1:]
+    else:
+        thread = raw_context
+    if "" in thread.split(":"):                          # `a2a:c:` or `a2a:c::x` — no empty thread segment
+        raise RpcError(INVALID_PARAMS, "invalid contextId")
+    return f"{topic}:{thread}"
 
 
 def admit(conn, cfg: Config, to: str, repo: Any) -> None:
@@ -1449,6 +1465,36 @@ def ensure_topic(conn, client: str) -> int:
     return tid
 
 
+def _within_root(path: str, root: str) -> bool:
+    p = os.path.realpath(os.path.expanduser(path)).casefold()
+    r = os.path.realpath(os.path.expanduser(root)).casefold().rstrip(os.sep)
+    return p == r or p.startswith(r + os.sep)
+
+
+def _resolve_add_dirs(cfg: Config, raw_add_dirs: Any) -> list[str]:
+    """Validate client `metadata.add_dirs` against the operator's `cfg.add_dirs` allowlist (fail-closed).
+    When the client omits `add_dirs`, inherits the server's configured `cfg.add_dirs`."""
+    allowed = [os.path.realpath(os.path.expanduser(d)) for d in cfg.add_dirs]
+    work = os.path.realpath(os.path.expanduser(cfg.workdir))
+    if raw_add_dirs is None:
+        return list(allowed)
+    if not isinstance(raw_add_dirs, list) or not all(isinstance(x, str) and x.strip() for x in raw_add_dirs):
+        raise RpcError(INVALID_PARAMS, "metadata.add_dirs must be a list of directory paths")
+    out: list[str] = []
+    for raw in raw_add_dirs:
+        rp = os.path.realpath(os.path.expanduser(raw.strip()))
+        if _within_root(rp, work):
+            continue  # already inside server -d workdir
+        if not any(_within_root(rp, root) for root in allowed):
+            raise RpcError(
+                INVALID_PARAMS,
+                f"metadata.add_dirs path is outside this server's --add-dir allowlist: {raw}",
+            )
+        if rp not in out:
+            out.append(rp)
+    return out
+
+
 def _submit_request(conn, cfg: Config, client: str, params: Any) -> tuple[str, int, TaskStream | None]:
     params = params if isinstance(params, dict) else {}
     msg = params.get("message")
@@ -1472,6 +1518,7 @@ def _submit_request(conn, cfg: Config, client: str, params: Any) -> tuple[str, i
                                        "(bridge-a2a invite / pair)")
     shape = " ".join(str(meta.get("shape") or "text").split()) or "text"
     model = str(meta.get("model") or "").strip() or None
+    granted_dirs = _resolve_add_dirs(cfg, meta.get("add_dirs"))
     topic = topic_for(client)
     context_id = resolve_context_id(cfg, client, msg.get("contextId") or params.get("contextId"))
     conf = params.get("configuration")
@@ -1490,6 +1537,10 @@ def _submit_request(conn, cfg: Config, client: str, params: Any) -> tuple[str, i
         head += f"accept: {accept}\n"
     if msg.get("messageId"):
         head += f"message-id: {' '.join(str(msg['messageId']).split())}\n"
+    if cfg.acp_engine is None:          # dispatch resumes the family's session of this thread (bridge-board a2a_conv)
+        head += f"context: {context_id}\n"
+        if granted_dirs:
+            head += f"add-dirs: {json.dumps(granted_dirs, ensure_ascii=False)}\n"
     tid = ensure_topic(conn, client)
     origin_type = client_origin(client)
     try:
@@ -1519,6 +1570,7 @@ def _submit_request(conn, cfg: Config, client: str, params: Any) -> tuple[str, i
             text=text,
             context_id=context_id,
             client_origin_type=origin_type,
+            add_dirs=granted_dirs,
         )
     return topic, seq, stream
 
@@ -1536,9 +1588,59 @@ def submit(conn, cfg: Config, client: str, params: Any) -> dict:
         else:
             deadline = time.time() + cfg.max_block
             while view["status"]["state"] not in TERMINAL and time.time() < deadline:
-                time.sleep(0.5)
+                boardlib.wait_for_wakeup(min(1.0, max(0.05, deadline - time.time())))
                 view = task_view(conn, client, topic, seq)
     return view
+
+
+def _view_to_sse_event(view: dict) -> dict:
+    """Convert a board `task_view()` dict into an A2A `status-update` SSE payload."""
+    st = dict(view["status"])
+    state = st.get("state")
+    ev: dict[str, Any] = {
+        "kind": "status-update",
+        "taskId": view["id"],
+        "contextId": view["contextId"],
+        "status": st,
+        "final": state in STOP_STATES,
+    }
+    if view.get("metadata"):
+        ev["metadata"] = view["metadata"]
+    if view.get("artifacts"):
+        ev["artifact"] = view["artifacts"][0]
+    return ev
+
+
+def _board_sse_events(client: str, topic: str, seq: int, deadline: float, keepalive: float = 15.0):
+    """Yield A2A SSE `status-update` events for a board+dispatch task using `boardlib.wait_for_wakeup`
+    (zero polling spin on macOS kqueue; fast wakeup on Linux)."""
+    conn = boardlib.connect()
+    try:
+        view = task_view(conn, client, topic, seq)
+        last_state = (view.get("status") or {}).get("state")
+        yield _view_to_sse_event(view)
+        if last_state in STOP_STATES:
+            return
+        last_sent = time.monotonic()
+        while time.time() < deadline:
+            left = deadline - time.time()
+            if left <= 0:
+                return
+            wait_s = min(1.0, max(0.05, left))
+            boardlib.wait_for_wakeup(wait_s)
+            view = task_view(conn, client, topic, seq)
+            state = (view.get("status") or {}).get("state")
+            if state != last_state:
+                last_state = state
+                yield _view_to_sse_event(view)
+                last_sent = time.monotonic()
+                if state in STOP_STATES:
+                    return
+            elif keepalive > 0 and (time.monotonic() - last_sent) >= keepalive:
+                yield None
+                last_sent = time.monotonic()
+    finally:
+        conn.close()
 
 
 def submit_stream(cfg: Config, client: str, params: Any) -> tuple[dict, TaskStream]:
@@ -1595,7 +1697,7 @@ def task_view(conn, client: str, topic: str, seq: int, *, acp_engine: AcpEngine 
     if state == "failed":
         note, result_text = public_note(result_text) or "the peer could not answer", ""
     tid_str = task_id(topic, seq)
-    ctx_id = (acp_engine.context_for(tid_str) if acp_engine is not None else None) or topic
+    ctx_id = (acp_engine.context_for(tid_str) if acp_engine is not None else None) or head.get("context") or topic
     status: dict = {"state": state, "timestamp": iso(ts)}
     if note:
         status["message"] = message("agent", note, task=tid_str, context=ctx_id)
@@ -1721,7 +1823,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path.split("?", 1)[0] in WELL_KNOWN:          # the card is public; everything else needs a token
             acp_on = self.cfg.acp_engine is not None
-            card = agent_card(self.cfg.name, self.cfg.url, self.cfg.families, streaming=acp_on, acp_mode=acp_on)
+            card = agent_card(
+                self.cfg.name, self.cfg.url, self.cfg.families,
+                streaming=self.cfg.streaming, acp_mode=acp_on,
+                allow_write=self.cfg.allow_write, has_add_dirs=bool(self.cfg.add_dirs),
+            )
             if self.cfg.card_key:
                 card = sign_card(card, self.cfg.card_key.encode("utf-8"))
             self._send(200, card)   # bearer is always the rule
@@ -1800,7 +1906,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         quiet = getattr(self.server, "quiet", False)
         if isinstance(req, dict) and req.get("method") in ("message/stream", "tasks/resubscribe") \
-                and self.cfg.acp_engine is not None:
+                and self.cfg.streaming:
             self._handle_sse(client, req, quiet)
             return
         if isinstance(req, list):
@@ -1820,36 +1926,41 @@ class Handler(BaseHTTPRequestHandler):
             return
         method, params = req["method"], req.get("params")
         engine = self.cfg.acp_engine
-        assert engine is not None
         single_ev: dict | None = None
         stream: TaskStream | None = None
+        board_target: tuple[str, int] | None = None
         try:
-            if method == "message/stream":
-                _view, stream = submit_stream(self.cfg, client, params)
+            if engine is not None:
+                if method == "message/stream":
+                    _view, stream = submit_stream(self.cfg, client, params)
+                else:
+                    topic, seq = split_task_id((params or {}).get("id") if isinstance(params, dict) else None)
+                    if topic != topic_for(client):
+                        raise RpcError(TASK_NOT_FOUND, f"no such task: {task_id(topic, seq)}")
+                    tid_str = task_id(topic, seq)
+                    stream = engine.get_stream(tid_str)
+                    if stream is None:
+                        conn = boardlib.connect()
+                        try:
+                            view = task_view(conn, client, topic, seq, acp_engine=engine)
+                        finally:
+                            conn.close()
+                        single_ev = _view_to_sse_event(view)
             else:
-                topic, seq = split_task_id((params or {}).get("id") if isinstance(params, dict) else None)
-                if topic != topic_for(client):
-                    raise RpcError(TASK_NOT_FOUND, f"no such task: {task_id(topic, seq)}")
-                tid_str = task_id(topic, seq)
-                stream = engine.get_stream(tid_str)
-                if stream is None:
-                    conn = boardlib.connect()
-                    try:
-                        view = task_view(conn, client, topic, seq, acp_engine=engine)
-                    finally:
-                        conn.close()
-                    st = dict(view["status"])
-                    state = st.get("state")
-                    single_ev = {
-                        "kind": "status-update",
-                        "taskId": view["id"],
-                        "contextId": view["contextId"],
-                        "status": st,
-                        "final": state in STOP_STATES,
-                        "metadata": view.get("metadata"),
-                    }
-                    if view.get("artifacts"):
-                        single_ev["artifact"] = view["artifacts"][0]
+                conn = boardlib.connect()
+                try:
+                    if method == "message/stream":
+                        topic, seq, _ = _submit_request(conn, self.cfg, client, params)
+                        board_target = (topic, seq)
+                    else:
+                        topic, seq = split_task_id((params or {}).get("id") if isinstance(params, dict) else None)
+                        if topic != topic_for(client):
+                            raise RpcError(TASK_NOT_FOUND, f"no such task: {task_id(topic, seq)}")
+                        # Verify task exists before emitting 200 text/event-stream headers
+                        task_view(conn, client, topic, seq)
+                        board_target = (topic, seq)
+                finally:
+                    conn.close()
         except RpcError as exc:
             self._send(200, {"jsonrpc": "2.0", "id": rid, "error": exc.as_dict()})
             return
@@ -1866,7 +1977,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.close_connection = True
         self.end_headers()
-        events_iter = [single_ev] if single_ev is not None else stream.subscribe(time.time() + engine.turn_timeout + 30)
+        if single_ev is not None:
+            events_iter = [single_ev]
+        elif stream is not None and engine is not None:
+            events_iter = stream.subscribe(time.time() + engine.turn_timeout + 30)
+        else:
+            assert board_target is not None
+            stream_budget = max(float(self.cfg.max_block), 900.0)
+            events_iter = _board_sse_events(client, board_target[0], board_target[1], time.time() + stream_budget)
         try:
             for ev in events_iter:
                 if ev is None:

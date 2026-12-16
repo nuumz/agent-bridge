@@ -376,7 +376,9 @@ def main() -> int:
             o.conv = f"{slug}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"
             print(f"[bridge] conv=auto → starting new thread '{o.conv}'", file=sys.stderr)
 
-    conv = Conv(o.conv, boardlib.connect() if o.board else None) if o.conv else None
+    # a dispatched run's thread is its board task (an A2A client's turn): no conv:<name> mirror posted as the user, and
+    # the peer keeps the task prompt's board protocol rather than the mirror's
+    conv = Conv(o.conv, boardlib.connect() if o.board and not os.environ.get(TASK_VAR) else None) if o.conv else None
     session = o.session or (conv.session_for(agent.name) if conv else None)
     if not session and (hit := FOLLOW_UP_RE.search(prompt)):
         print(f"[bridge] the prompt reads like a follow-up (\"{hit.group(0)}\") but starts a new {agent.name} "
