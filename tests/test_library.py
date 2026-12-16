@@ -42,6 +42,9 @@ if fail and any(fail in a for a in sys.argv[1:]):
 if sys.argv[1:2] == ["context"]:
     print(os.environ.get("JOTJAM_STUB_OUT", ""), end="")
     sys.exit(int(os.environ.get("JOTJAM_STUB_RC", "0")))
+if sys.argv[1:2] == ["impact"]:
+    print(os.environ.get("JOTJAM_STUB_IMPACT", ""), end="")
+    sys.exit(int(os.environ.get("JOTJAM_STUB_IMPACT_RC", "2")))
 """
 
 
@@ -375,6 +378,24 @@ class LibraryContextTests(LibraryCase):
         self.assertEqual(self.jotjam_calls(), [])
         self.assertNotIn("NOTE-XYZ", sent)
         self.assertIn("[bridge] library:", err)
+
+    def test_dirty_repo_files_attach_jotjam_impact_even_when_context_is_empty(self):
+        self.allow({"defaults": {"allow_library": ["personal"]}})
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True)
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "folio.ts").write_text("export const x = 1;\n")
+        with mock.patch.dict(os.environ, {
+            "JOTJAM_STUB_RC": "2",
+            "JOTJAM_STUB_IMPACT": "impact of file:src/folio.ts (1 notes): governing decision D1",
+            "JOTJAM_STUB_IMPACT_RC": "0",
+        }):
+            rc, [sent], err = self.run_peer("personal:projects/x", prompt="review this diff")
+        self.assertEqual(rc, 0, err)
+        calls = self.jotjam_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["argv"][:3], ["impact", "--in", "personal:projects/x"])
+        self.assertIn("--file", calls[1]["argv"])
+        self.assertIn("governing decision D1", sent)
 
 
 if __name__ == "__main__":
