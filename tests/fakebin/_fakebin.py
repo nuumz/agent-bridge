@@ -95,6 +95,7 @@ def acp(binary: str = "copilot") -> int:
 
     turn = None                                        # the prompt id waiting on a permission answer or a cancel
     stop = "end_turn"                                  # how the turn ends once the permission is answered
+    prompt_n = 0
     rpc_log = os.environ.get("FAKEBIN_ACP_LOG")
     for line in sys.stdin:
         d = json.loads(line)
@@ -126,11 +127,22 @@ def acp(binary: str = "copilot") -> int:
         elif method == "session/set_config_option":
             out({"id": rid, "result": {}})
         elif method == "session/prompt":
+            prompt_n += 1
+            prompt_blocks = (d.get("params") or {}).get("prompt") or []
+            prompt_txt = " ".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
             if mode == "permission":
                 turn, stop = rid, "end_turn"
                 ask()
-            elif mode in ("slow", "deaf", "cancel-asks"):
+            elif mode in ("slow", "deaf", "cancel-asks") or (mode == "slow-then-answer" and prompt_n == 1):
                 turn = rid
+            elif mode == "slow-then-answer":
+                chunk(f"STEERED_TURN_{prompt_n}: {prompt_txt[:220]}")
+                done(rid, "end_turn")
+            elif mode == "delay-then-answer":
+                if prompt_n == 1:
+                    time.sleep(0.45)
+                chunk(f"TURN_{prompt_n}: {prompt_txt[:220]}")
+                done(rid, "end_turn")
             elif mode == "garbled":
                 out({"method": "session/update", "params": ["not", "an", "object"]})
             elif mode == "mode-drift":

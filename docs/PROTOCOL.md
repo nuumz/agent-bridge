@@ -119,7 +119,7 @@ Any other key is carried as a string and means nothing to the transport.
 | `done` | anyone | work finished, with evidence; also the summary a topic needs before it closes (§7.3) | yes |
 | `blocked` | anyone | cannot proceed: `missing:` says what, and the default taken if nobody answers | yes |
 | `handoff` | anyone | passes a piece of work to `to` (required); stays open as a handoff obligation until answered by `to` or withdrawn (§6.6) | closes a handoff (via reply kinds below), not a request |
-| `decision` | `user:*` only | the human's ruling. Closes a card; on an agent's request it steers without closing | a card only |
+| `decision` | `user:*` only | the human's ruling. Closes a card; on an agent's request or live room it steers gracefully (runs next, ahead of queued peer traffic) or preemptively when tagged `[[INTERRUPT]]` (cancels/restarts the in-flight turn on the preserved session) | a card only |
 | `task` | `board` only | the transport's task-log row (queued, claimed, done, lease expired…); never mail | no |
 | `system` | bridge commands only | bookkeeping: `reopened by <who>` (as the reopener), a live peer's start / restart / leave (by its broker, as that peer) | no |
 

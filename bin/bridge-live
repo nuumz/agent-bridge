@@ -95,9 +95,31 @@ def topic(room: str) -> str:
 
 
 LIVE_AGENTS = ("claude", "copilot", "agy", "a2a")    # Claude over stream-json; Copilot & Antigravity over ACP; A2A advisor-only remote peer
-CONTROL_BRACKET_RE = re.compile(r"\[\[\s*(ALLOW|DENY|STOP|EXTEND(?:\s+turns=\d+)?)\s*\]\]", re.I)
+CONTROL_BRACKET_RE = re.compile(r"\[\[\s*(ALLOW|DENY|STOP|EXTEND(?:\s+turns=\d+)?|STEER|INTERRUPT)\s*\]\]", re.I)
+STEER_TAG_RE = re.compile(r"\[\[\s*(STEER|INTERRUPT)\s*\]\]\s*", re.I)
+INTERRUPT_TAG_RE = re.compile(r"\[\[\s*INTERRUPT\s*\]\]", re.I)
 MESH_TAG_RE = re.compile(r"^\s*\[mesh\s+origin=([^\s\]]+)\s+id=([^\s\]]+)\]")
 NODE_ID = socket.gethostname()
+
+
+def _strip_steer_tags(text: str) -> str:
+    return STEER_TAG_RE.sub("", text).strip()
+
+
+def _enqueue_pending(pending: list[dict], item: dict) -> None:
+    """Priority-insert steered items ahead of normal messages while preserving FIFO within each tier."""
+    if item.get("_interrupt"):
+        pos = 0
+        while pos < len(pending) and pending[pos].get("_interrupt"):
+            pos += 1
+        pending.insert(pos, item)
+    elif item.get("_steer"):
+        pos = 0
+        while pos < len(pending) and (pending[pos].get("_interrupt") or pending[pos].get("_steer")):
+            pos += 1
+        pending.insert(pos, item)
+    else:
+        pending.append(item)
 
 
 def identity(peer: str, agent: str | None = None) -> str:
@@ -574,9 +596,50 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
     last_roster = ""
     last_answer_sig: tuple[int | None, str] = (None, "")
     loop_count = 0
+    interrupted_prev = False
     vendor_blind = bool(getattr(o, "vendor_blind", False))
+
+    def interrupt_turn(by: str) -> None:
+        """Preempt the in-flight turn on an explicit user interrupt, preserving session continuity."""
+        nonlocal proc, results, turn, first, agreed, work_done, idle_since, last_answer_sig, loop_count, interrupted_prev
+        if turn is None:
+            return
+        close_perm(f"interrupted by {by}")
+        n = st["turns"] + 1
+        cancelled = (acp or remote) and cancel_turn()
+        if not cancelled and proc is not None:
+            end_group(proc, 5)
+        st["turns"] = n
+        st["session"] = session["id"] or st.get("session")
+        record_abandoned(room, st, turn, peer_log, rc=130)
+        if turn.get("inbox_id"):
+            with contextlib.suppress(boardlib.BoardError):
+                boardlib.inbox_complete(conn, me, int(turn["inbox_id"]), status="cancelled")
+        agreed, work_done, last_answer_sig, loop_count = False, False, (None, ""), 0
+        write_hint = (" (interrupted mid-write — peer will check workspace diff before editing)"
+                      if o.mode == "write" else "")
+        boardlib.post(conn, tid, me,
+                      f"turn {n} interrupted by {by} to steer — "
+                      + ("kept session" if cancelled else "restarted on session") + write_hint,
+                      "system", reply_to=turn["last"] or None)
+        if not cancelled:
+            if proc is not None:
+                boardlib.worker_unregister(conn, proc.pid)
+            proc, results = spawn()
+            if (acp or remote) and session["id"] != st["session"]:
+                first = True
+            else:
+                first = not session["id"]
+        st.update(status="ready", peer_pid=proc.pid if proc is not None else None)
+        save_state(peer, st)
+        turn, idle_since, interrupted_prev = None, time.time(), True
+        print(f"[live] {peer}: turn {n} interrupted by {by} ("
+              + ("cancelled" if cancelled else (f"peer respawned pid={proc.pid}" if proc is not None else "remote respawned"))
+              + ")")
+
     try:
         while not reason:
+            need_interrupt_by: str | None = None
             # only what reaches this peer — addressed to it, its role, everyone, or a reply to it — is fed; the rest
             # of the room's traffic moves the high-water mark without a turn
             top = conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages WHERE topic_id=?", (tid,)).fetchone()[0]
@@ -648,11 +711,52 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                             digest = hashlib.sha256(r["body"].strip().encode("utf-8")).hexdigest()[:16]
                             if not r["author"].startswith("user:") and digest in recent_remote_digests:
                                 continue
-                        pending.append(r)
+                        is_intr = bool(user and r["seq"] > stop_floor and INTERRUPT_TAG_RE.search(r["body"]))
+                        has_steer = bool(user and r["seq"] > stop_floor and STEER_TAG_RE.search(r["body"]))
+                        is_steer = is_intr or bool(user and r["seq"] > stop_floor and (r["kind"] == "decision" or has_steer))
+                        clean_body = _strip_steer_tags(r["body"]) if (is_intr or has_steer) else r["body"]
+                        if is_intr:
+                            need_interrupt_by = r["author"]
+                            if not clean_body:
+                                # pure [[INTERRUPT]] with no follow-up text: interrupt active turn and wait
+                                continue
+                        item = dict(r)
+                        item["body"] = clean_body
+                        if is_steer:
+                            item["_steer"] = True
+                        if is_intr:
+                            item["_interrupt"] = True
+                        _enqueue_pending(pending, item)
                 after = top
             if reason:
                 break
-            if turn is None and pending:
+            inbox_paused = boardlib.actor_paused(conn, me)
+            if turn is not None and need_interrupt_by is not None:
+                interrupt_turn(need_interrupt_by)
+            elif turn is not None and not inbox_paused:
+                urg_inbox = boardlib.inbox_has_interrupt(conn, me)
+                if urg_inbox is not None:
+                    interrupt_turn(urg_inbox["sender"])
+            if turn is None and card is None:
+                if inbox_paused:
+                    if st.get("status") != "paused":
+                        st["status"], idle_since = "paused", time.time()
+                elif st.get("status") == "paused":
+                    st["status"], idle_since = "ready", time.time()
+            if turn is None and not inbox_paused:
+                if not (pending and pending[0].get("_interrupt")):
+                    inbox_item = boardlib.inbox_claim_next(conn, me)
+                    if inbox_item is not None:
+                        _enqueue_pending(pending, {
+                            "seq": inbox_item.get("msg_seq") or 0,
+                            "author": inbox_item["sender"],
+                            "kind": "decision" if inbox_item["delivery"] == "steer" else "note",
+                            "body": inbox_item["body"],
+                            "inbox_id": inbox_item["id"],
+                            "_steer": inbox_item["delivery"] == "steer",
+                            "_interrupt": bool(inbox_item.get("interrupt")),
+                        })
+            if turn is None and pending and not inbox_paused:
                 if agreed and all(m["kind"] == "answer" and AGREE_RE.search(m["body"]) for m in pending):
                     pending.clear()                   # agreement echoed back: nothing new to answer
                 elif o.budget is not None and total - base >= o.budget:
@@ -665,12 +769,23 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                         st["status"], idle_since = "paused", time.time()
                         print(f"[live] {peer}: paused at the {o.max_turns}-turn cap — card seq {card}")
                 else:
-                    batch, pending = pending, []
+                    if pending[0].get("_interrupt") or pending[0].get("inbox_id"):
+                        batch = [pending.pop(0)]
+                    else:
+                        batch, pending = pending, []
                     plain = len(batch) == 1 and batch[0]["kind"] in ("note", "question") and \
-                        batch[0]["author"].startswith("user:")
+                        batch[0]["author"].startswith("user:") and not batch[0].get("_steer")
                     text = batch[0]["body"] if plain else "\n\n".join(
                         label(m, vendor_blind=vendor_blind) for m in batch
                     )
+                    if batch[0].get("_steer") and (interrupted_prev or batch[0].get("_interrupt")):
+                        steer_hdr = f"[STEERING from {batch[0]['author']} — previous turn was interrupted so you can pivot immediately]\n"
+                        if o.mode == "write":
+                            steer_hdr += "[workspace note: previous turn was interrupted mid-write — check git status/diff before modifying files]\n"
+                        text = steer_hdr + text
+                        interrupted_prev = False
+                    elif batch[0].get("_steer") and batch[0].get("inbox_id"):
+                        text = f"[STEERING from {batch[0]['author']} — priority direction for your next turn]\n" + text
                     roster_now = room_roster_summary(conn, tid, room, me)
                     if remote:
                         mesh_hdr = f"[mesh origin={NODE_ID} id={room}:{batch[-1]['seq']}]\n"
@@ -693,13 +808,17 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                         last_roster = roster_now
                     pol_ok, pol_why, _ = policy.evaluate(family, o.dir, o.mode, prompt_bytes=len(text.encode("utf-8")))
                     if not pol_ok:
+                        if batch[0].get("inbox_id"):
+                            with contextlib.suppress(boardlib.BoardError):
+                                boardlib.inbox_complete(conn, me, int(batch[0]["inbox_id"]), status="cancelled")
                         reason = f"policy denied: {pol_why}"
                         break
                     feed(text)
                     retry = batch[0].get("retry_of") if len(batch) == 1 else None
+                    last_seq = batch[-1]["seq"] if batch[-1]["seq"] > 0 else st["after"]
                     turn = ({**retry, "t0": time.time(), "body": text, "retried": True} if retry else
-                            {"seq": reply_target(batch), "t0": time.time(), "body": text, "to": answer_to(batch),
-                             "last": batch[-1]["seq"]})
+                            {"seq": reply_target(batch) or None, "t0": time.time(), "body": text, "to": answer_to(batch),
+                             "last": last_seq, "inbox_id": batch[0].get("inbox_id")})
                     st["status"], st["done"] = "busy", False
                     print(f"[live] {peer}: turn {st['turns'] + 1} ← seq {', '.join(str(m['seq']) for m in batch)}")
             if (len(pending), st["status"]) != saved:              # `send --until-quiet` reads status + pending
@@ -712,7 +831,7 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 sync_peer(st["status"])
                 last_peer_hb = time.time()
             try:
-                ev = results.get(timeout=1)
+                ev = results.get(timeout=0.25)
             except queue.Empty:
                 ev = False
             if ev is None or ev and ev.get("type") == "protocol_error":
@@ -831,6 +950,10 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                                               to=turn.get("to"))
                 print(f"[live] {peer}: turn {st['turns']} done in {time.time() - turn['t0']:.1f}s, "
                       f"${total - base:.3f} this start{' [[AGREE]]' if agreed else ''}")
+                if turn.get("inbox_id"):
+                    with contextlib.suppress(boardlib.BoardError):
+                        boardlib.inbox_complete(conn, me, int(turn["inbox_id"]),
+                                                status="cancelled" if (failed or empty_result) else "done")
                 st["done"] = work_done                # what room_done() reads in every broker of this room
                 save_state(peer, st)
                 quota = quota_hit(failed, answer) if ev.get("is_error") else None
@@ -854,6 +977,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
                 st["turns"] = n                       # an abandoned turn still counts against --max-turns
                 st["session"] = session["id"] or st.get("session")
                 record_abandoned(room, st, turn, peer_log)
+                if turn.get("inbox_id"):
+                    with contextlib.suppress(boardlib.BoardError):
+                        boardlib.inbox_complete(conn, me, int(turn["inbox_id"]), status="cancelled")
                 if again:                             # ACP/A2A: cancelled, counted and recorded before it stops
                     reason = f"turn {n} ran past --turn-timeout {o.turn_timeout}s twice in a row"
                     break
@@ -887,6 +1013,9 @@ def broker(o, after: int, stop_floor: int, resume: str | None, base: float) -> i
             close_perm(f"{peer} left")            # while the peer can still be told no
         except Exception:  # noqa: BLE001 — leaving must finish even if the board refuses
             pass
+        if turn and turn.get("inbox_id"):
+            with contextlib.suppress(Exception):
+                boardlib.inbox_complete(conn, me, int(turn["inbox_id"]), status="cancelled")
         if proc is not None:
             try:
                 proc.stdin.close()
@@ -990,12 +1119,12 @@ def record_turn(peer: str, room: str, st: dict, ev: dict, turn: dict, total: flo
     return now_total
 
 
-def record_abandoned(room: str, st: dict, turn: dict, peer_log: Path) -> None:
-    """A turn killed at --turn-timeout: no result, so its cost is unknown (null) — the row keeps the count honest."""
+def record_abandoned(room: str, st: dict, turn: dict, peer_log: Path, *, rc: int = 143) -> None:
+    """A turn killed at --turn-timeout (rc=143) or interrupted to steer (rc=130): no result, so cost is unknown."""
     try:
         ledger.record({"type": "run", "peer": st.get("agent") or "claude", "mode": "live", "kind": "other",
                        "panel": None,
-                       "conv": topic(room), "role": st.get("role"), "rc": 143,
+                       "conv": topic(room), "role": st.get("role"), "rc": rc,
                        "duration_s": round(time.time() - turn["t0"]), "session": st.get("session"), "cost_session": None,
                        "cost": None, "tokens_out": None, "turns": None, "cache_write": None, "log": str(peer_log)})
     except Exception:  # noqa: BLE001
@@ -1012,9 +1141,18 @@ def send(o) -> int:
               file=sys.stderr)
         return 2
     body, room_dir = o.message, None
+    kind = o.kind
+    if getattr(o, "interrupt", False):
+        kind = "decision"
+        if not INTERRUPT_TAG_RE.search(body):
+            body = f"[[INTERRUPT]] {body}".strip()
+    elif getattr(o, "steer", False):
+        kind = "decision"
+        if not STEER_TAG_RE.search(body):
+            body = f"[[STEER]] {body}".strip()
     # a dispatched turn works in the room's repo, not in dispatch's cwd — but an a2a turn's body leaves the machine,
     # so a local path is never added there, and only a request becomes a turn
-    if (o.kind == "request" and o.to in boardlib.FAMILIES and o.to != "a2a"
+    if (kind == "request" and o.to in boardlib.FAMILIES and o.to != "a2a"
             and "dir" not in boardlib.header(body)):
         room_dir = next((st["dir"] for st in peers.values() if st.get("dir")), None)
         if room_dir:
@@ -1022,11 +1160,11 @@ def send(o) -> int:
     conn = boardlib.connect()
     tid = boardlib.topic_id(conn, topic(o.room), USER_AUTHOR)
     try:
-        seq = boardlib.post(conn, tid, USER_AUTHOR, body, o.kind, to=o.to)
+        seq = boardlib.post(conn, tid, USER_AUTHOR, body, kind, to=o.to)
     except boardlib.BoardError as exc:
         print(f"bridge-live: {exc}", file=sys.stderr)
         return 2
-    if o.no_wait:
+    if o.no_wait or (getattr(o, "interrupt", False) and not _strip_steer_tags(body)):
         print(f"[live] posted seq={seq} on {topic(o.room)} ({', '.join(peers)})")
         return 0
     if o.to in boardlib.FAMILIES:          # a turn: queued as that family's task, answered by a dispatched run
@@ -1052,7 +1190,7 @@ def send(o) -> int:
                 head = f"--- {r['author']} ({r['kind']}, seq {r['seq']})" if len(want) > 1 or o.until_quiet else ""
                 print(f"{head}\n{r['body']}\n" if head else r["body"])
         # a peer paused at its turn cap answers nothing until the user extends it: waiting on it is waiting forever
-        ruling = o.kind == "decision" and (extension(body, 1) is not None or "[[STOP]]" in body)
+        ruling = kind == "decision" and (extension(body, 1) is not None or "[[STOP]]" in body)
         paused = set() if ruling else \
             {identity(p) for p, st in live.items() if st.get("status") == "paused"}   # a ruling: await its reply
         if o.until_quiet:
@@ -1139,6 +1277,10 @@ def main() -> int:
     m.add_argument("--to", help="one peer (<agent>@live:<peer>), @<role>, or * (default: everyone in the room)")
     m.add_argument("-k", "--kind", default="note", choices=["note", "question", "request", "decision"],
                    help="request needs `shape:` as its first line; decision steers (user only)")
+    m.add_argument("--steer", action="store_true",
+                   help="graceful priority steer (decision): finishes any active turn cleanly, then runs first")
+    m.add_argument("--interrupt", action="store_true",
+                   help="preemptive steer (decision + [[INTERRUPT]]): cancels/restarts active turn on preserved session and pivots now")
     m.add_argument("--wait", type=int, default=600, help="seconds to wait (exit 124 when the room is still talking)")
     m.add_argument("--until-quiet", action="store_true", help="print the whole exchange until every peer is idle")
     m.add_argument("--no-wait", action="store_true")

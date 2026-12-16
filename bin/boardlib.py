@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS tasks   (id INTEGER PRIMARY KEY, topic_id INTEGER NOT
                                     status TEXT NOT NULL DEFAULT 'queued', claimed_by TEXT, claimed_at INTEGER,
                                     lease_until INTEGER, result TEXT, created_at INTEGER, updated_at INTEGER,
                                     request_seq INTEGER, route TEXT, node TEXT,
-                                    expiries INTEGER NOT NULL DEFAULT 0, busy_refusals INTEGER NOT NULL DEFAULT 0);
+                                    expiries INTEGER NOT NULL DEFAULT 0, busy_refusals INTEGER NOT NULL DEFAULT 0,
+                                    inbox_id INTEGER);
 CREATE TABLE IF NOT EXISTS workers (pid INTEGER PRIMARY KEY, driver_pid INTEGER, identity TEXT, family TEXT,
                                     task_id INTEGER, peer INTEGER DEFAULT 1, started_at INTEGER, log TEXT,
                                     deadline INTEGER);
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS inbox_queue (
                                     sender TEXT NOT NULL,
                                     msg_seq INTEGER,
                                     delivery TEXT NOT NULL DEFAULT 'queue' CHECK(delivery IN ('queue','steer')),
+                                    interrupt INTEGER NOT NULL DEFAULT 0,
                                     status TEXT NOT NULL DEFAULT 'queued'
                                         CHECK(status IN ('queued','running','paused','cancelled','done','escalated')),
                                     hop_count INTEGER NOT NULL DEFAULT 0,
@@ -161,6 +163,11 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     for col in ("expiries", "busy_refusals"):                                                 # boards before 2026-12-08
         if col not in cols:
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+    if "inbox_id" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN inbox_id INTEGER")
+    inbox_cols = {r[1] for r in conn.execute("PRAGMA table_info(inbox_queue)")}
+    if "interrupt" not in inbox_cols:
+        conn.execute("ALTER TABLE inbox_queue ADD COLUMN interrupt INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -470,9 +477,10 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
             return
         status = "failed" if kind == "blocked" else proves      # closing_status, read before the lock (post)
         row = conn.execute("UPDATE tasks SET status=?, result=?, updated_at=?, lease_until=NULL WHERE id=? AND "
-                           "status IN ('queued','claimed') RETURNING id",
+                           "status IN ('queued','claimed') RETURNING id, inbox_id",
                            (status, body[:400], now(), task["id"])).fetchone()
         if row:
+            _finish_task_inbox_in_tx(conn, row["inbox_id"], status)
             _log(conn, tid, f"task #{row['id']} {status} by {author}: answered request seq {request['seq']}")
             _closed(conn, row["id"], body, author)
         return
@@ -480,8 +488,9 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
                               (tid, request["seq"])).fetchone() is not None
     if not still_open:
         row = conn.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE topic_id=? AND request_seq=? AND "
-                           "status IN ('queued','claimed') RETURNING id", (now(), tid, request["seq"])).fetchone()
+                           "status IN ('queued','claimed') RETURNING id, inbox_id", (now(), tid, request["seq"])).fetchone()
         if row:
+            _finish_task_inbox_in_tx(conn, row["inbox_id"], "cancelled")
             _log(conn, tid, f"task #{row['id']} cancelled: request seq {request['seq']} was closed by {author}")
 
 
@@ -931,12 +940,27 @@ def task_claim(conn: sqlite3.Connection, me: str, family: str, task_id: int | No
     return dict(row)
 
 
+def _finish_task_inbox_in_tx(conn: sqlite3.Connection, inbox_id: int | None, status: str) -> None:
+    """Release any `inbox_queue` item linked to a dispatched task inside the caller's transaction."""
+    if not inbox_id:
+        return
+    st = "done" if status in ("done", "unverified") else "cancelled"
+    ts = now()
+    irow = conn.execute("SELECT recipient FROM inbox_queue WHERE id=? AND status='running'", (int(inbox_id),)).fetchone()
+    if irow is None:
+        return
+    conn.execute("UPDATE inbox_queue SET status=?, updated_at=? WHERE id=?", (st, ts, int(inbox_id)))
+    conn.execute("UPDATE actor_state SET active_inbox_id=NULL, updated_at=? WHERE actor=? AND active_inbox_id=?",
+                 (ts, irow["recipient"], int(inbox_id)))
+
+
 def _finish(conn, task_id: int, me: str, result: str, status: str, force: bool = False) -> sqlite3.Row:
     cond = "" if force else " AND claimed_by=?"
     row = conn.execute(f"UPDATE tasks SET status=?, result=?, updated_at=?, lease_until=NULL "
-                       f"WHERE id=? AND status='claimed'{cond} RETURNING id, topic_id, title, status",
+                       f"WHERE id=? AND status='claimed'{cond} RETURNING id, topic_id, title, status, inbox_id",
                        (status, result, now(), task_id, *(() if force else (me,)))).fetchone()
     if row:
+        _finish_task_inbox_in_tx(conn, row["inbox_id"], status)
         _log(conn, row["topic_id"], f"task #{task_id} {status} by {me}: {result[:400]}")
         _closed(conn, task_id, result)
     return row
@@ -967,7 +991,7 @@ def task_fail(conn: sqlite3.Connection, task_id: int, author: str, why: str) -> 
     """End an open task `failed` now, for what will never run: dispatch could not spawn it, its lease kept expiring,
     it waited past REMOTE_WAIT_S for a remote. A turn gets its `blocked` reply as `author` (its run), so the request
     closes with it and the requester is told; the row is closed either way. → whether this call closed it."""
-    row = conn.execute("SELECT topic_id, request_seq, requested_by FROM tasks WHERE id=? AND "
+    row = conn.execute("SELECT topic_id, request_seq, requested_by, inbox_id FROM tasks WHERE id=? AND "
                        "status IN ('queued','claimed')", (task_id,)).fetchone()
     if row is None:
         return False
@@ -983,6 +1007,7 @@ def task_fail(conn: sqlite3.Connection, task_id: int, author: str, why: str) -> 
             cur = conn.execute("UPDATE tasks SET status='failed', result=?, updated_at=?, lease_until=NULL WHERE id=? "
                                "AND status IN ('queued','claimed')", (why[:4000], now(), task_id))
             if cur.rowcount:
+                _finish_task_inbox_in_tx(conn, row["inbox_id"], "failed")
                 _log(conn, row["topic_id"], f"task #{task_id} failed: {why[:400]}")
     finally:
         _NO_RUN.discard(task_id)
@@ -1015,9 +1040,10 @@ def task_done(conn: sqlite3.Connection, me: str, task_id: int, result: str, stat
 def task_cancel(conn: sqlite3.Connection, task_id: int, who: str) -> None:
     with tx(conn):
         row = conn.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE id=? AND status IN ('queued','claimed') "
-                           "RETURNING topic_id", (now(), task_id)).fetchone()
+                           "RETURNING topic_id, inbox_id", (now(), task_id)).fetchone()
         if row is None:
             raise BoardError(f"task #{task_id} is not open")
+        _finish_task_inbox_in_tx(conn, row["inbox_id"], "cancelled")
         _log(conn, row["topic_id"], f"task #{task_id} cancelled by {who}")
 
 
@@ -2038,11 +2064,43 @@ def _server_hop_count(conn: sqlite3.Connection, tid: int, sender: str, msg_seq: 
     return max(hops, recent_auto + 1)
 
 
+def actor_paused(conn: sqlite3.Connection, actor: str) -> bool:
+    """True when `actor` has been paused via `inbox_control(..., 'pause')`."""
+    try:
+        act = identity(actor, "actor")
+    except BoardError:
+        return False
+    row = conn.execute("SELECT paused FROM actor_state WHERE actor=?", (act,)).fetchone()
+    return bool(row and row["paused"])
+
+
+def inbox_has_interrupt(conn: sqlite3.Connection, actor: str, *, topic_id: int | None = None) -> dict | None:
+    """Return the earliest queued user-originated interrupting steer item for `actor` (or None)."""
+    try:
+        act = identity(actor, "actor")
+    except BoardError:
+        return None
+    if actor_paused(conn, act):
+        return None
+    cond = " AND topic_id=?" if topic_id is not None else ""
+    args: tuple = (act, int(topic_id)) if topic_id is not None else (act,)
+    row = conn.execute(
+        f"SELECT * FROM inbox_queue WHERE recipient=? AND status='queued' AND delivery='steer' "
+        f"AND interrupt=1 AND sender LIKE 'user:%'{cond} ORDER BY id ASC LIMIT 1",
+        args,
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def inbox_enqueue(conn: sqlite3.Connection, tid: int, recipient: str, sender: str, body: str, *,
-                  msg_seq: int | None = None, delivery: str = "queue",
+                  msg_seq: int | None = None, delivery: str = "queue", interrupt: bool = False,
                   hop_count: int = 0, max_hops: int = DEFAULT_MAX_HOPS) -> dict:
-    """Enqueue a message into `recipient`'s crash-safe FIFO inbox (`queue` vs `steer`) with server-computed hop guard."""
+    """Enqueue a message into `recipient`'s crash-safe FIFO inbox (`queue` vs `steer`, optional `interrupt` for user:*)."""
     recip = identity(recipient, "recipient")
+    if interrupt:
+        if not sender.startswith("user:"):
+            raise BoardError("only user:* may send an interrupting steer")
+        delivery = "steer"
     if delivery not in ("queue", "steer"):
         raise BoardError(f"delivery must be 'queue' or 'steer' (got {delivery!r})")
     # the caller may lower the loop guard, never raise it: a peer passing max_hops=10**6 would switch it off
@@ -2050,6 +2108,7 @@ def inbox_enqueue(conn: sqlite3.Connection, tid: int, recipient: str, sender: st
     server_hops = _server_hop_count(conn, tid, sender, msg_seq, cap)
     hops = 0 if sender.startswith("user:") else max(0, int(hop_count), server_hops)
     ts = now()
+    intr = 1 if interrupt else 0
 
     # OpenBot multi-bot @mention loop guard: escalate to Needs You if autonomous hops exceed max_hops
     if hops > cap and not sender.startswith("user:"):
@@ -2066,16 +2125,16 @@ def inbox_enqueue(conn: sqlite3.Connection, tid: int, recipient: str, sender: st
                         "request", to=user_identity())
         with tx(conn):
             cur = conn.execute(
-                "INSERT INTO inbox_queue(topic_id, recipient, sender, msg_seq, delivery, status, hop_count, max_hops, "
-                "body, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (tid, recip, sender, msg_seq, delivery, "escalated", hops, cap, body, ts, ts),
+                "INSERT INTO inbox_queue(topic_id, recipient, sender, msg_seq, delivery, interrupt, status, hop_count, max_hops, "
+                "body, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, recip, sender, msg_seq, delivery, intr, "escalated", hops, cap, body, ts, ts),
             )
             iid = int(cur.lastrowid or 0)
             _record_event_in_tx(conn, tid, "hop_limit_escalated", sender, ref_seq=card_seq,
                                 payload={"inbox_id": iid, "recipient": recip, "hop_count": hops, "max_hops": cap})
         touch_wakeup()
         return {
-            "id": iid, "recipient": recip, "sender": sender, "delivery": delivery,
+            "id": iid, "recipient": recip, "sender": sender, "delivery": delivery, "interrupt": bool(intr),
             "status": "escalated", "hop_count": hops, "max_hops": cap, "card_seq": card_seq,
         }
 
@@ -2083,28 +2142,32 @@ def inbox_enqueue(conn: sqlite3.Connection, tid: int, recipient: str, sender: st
         st = conn.execute("SELECT paused FROM actor_state WHERE actor=?", (recip,)).fetchone()
         init_status = "paused" if (st and st["paused"] and delivery != "steer") else "queued"
         cur = conn.execute(
-            "INSERT INTO inbox_queue(topic_id, recipient, sender, msg_seq, delivery, status, hop_count, max_hops, "
-            "body, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (tid, recip, sender, msg_seq, delivery, init_status, hops, cap, body, ts, ts),
+            "INSERT INTO inbox_queue(topic_id, recipient, sender, msg_seq, delivery, interrupt, status, hop_count, max_hops, "
+            "body, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (tid, recip, sender, msg_seq, delivery, intr, init_status, hops, cap, body, ts, ts),
         )
         iid = int(cur.lastrowid or 0)
-        _record_event_in_tx(conn, tid, f"inbox_{delivery}", sender, ref_seq=msg_seq,
-                            payload={"inbox_id": iid, "recipient": recip, "status": init_status, "hop_count": hops})
+        ev_type = "inbox_steer_interrupt" if intr else f"inbox_{delivery}"
+        _record_event_in_tx(conn, tid, ev_type, sender, ref_seq=msg_seq,
+                            payload={"inbox_id": iid, "recipient": recip, "status": init_status,
+                                     "interrupt": bool(intr), "hop_count": hops})
     touch_wakeup()
     return {
-        "id": iid, "recipient": recip, "sender": sender, "delivery": delivery,
+        "id": iid, "recipient": recip, "sender": sender, "delivery": delivery, "interrupt": bool(intr),
         "status": init_status, "hop_count": hops, "max_hops": cap,
     }
 
 
-def inbox_claim_next(conn: sqlite3.Connection, actor: str) -> dict | None:
+def inbox_claim_next(conn: sqlite3.Connection, actor: str, *, topic_id: int | None = None) -> dict | None:
     """Atomically claim the next item for `actor` under a strict single-turn execution lock.
-    `steer` items preempt `queue` items; returns None if actor is paused or already has a `running` turn."""
+    Interrupting `steer` preempts graceful `steer`, which preempts `queue`; returns None if actor is paused or busy."""
     act = identity(actor, "actor")
+    cond = " AND topic_id=?" if topic_id is not None else ""
+    args: tuple = (act, int(topic_id)) if topic_id is not None else (act,)
     with tx(conn):
         st = conn.execute("SELECT paused, active_inbox_id FROM actor_state WHERE actor=?", (act,)).fetchone()
         if st and st["paused"]:
-            # Allow urgent `steer` items even when queue is paused? No — paused means human paused the actor.
+            # Paused means human paused the actor: never start a new turn until resumed.
             return None
         busy = conn.execute(
             "SELECT id FROM inbox_queue WHERE recipient=? AND status='running' LIMIT 1", (act,)
@@ -2112,9 +2175,10 @@ def inbox_claim_next(conn: sqlite3.Connection, actor: str) -> dict | None:
         if busy is not None:
             return None
         nxt = conn.execute(
-            "SELECT * FROM inbox_queue WHERE recipient=? AND status='queued' "
-            "ORDER BY CASE WHEN delivery='steer' THEN 0 ELSE 1 END, id ASC LIMIT 1",
-            (act,),
+            f"SELECT * FROM inbox_queue WHERE recipient=? AND status='queued'{cond} "
+            "ORDER BY CASE WHEN delivery='steer' AND interrupt=1 THEN 0 WHEN delivery='steer' THEN 1 ELSE 2 END, "
+            "id ASC LIMIT 1",
+            args,
         ).fetchone()
         if nxt is None:
             return None

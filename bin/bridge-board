@@ -35,6 +35,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -198,6 +199,7 @@ TOOLS = [
          "recipient": {"type": "string", "description": "target agent identity"},
          "body": {"type": "string", "default": ""},
          "delivery": {"type": "string", "enum": ["queue", "steer"], "default": "queue"},
+         "interrupt": {"type": "boolean", "default": False, "description": "user:* only — preempt active turn/task and pivot immediately (implies steer)"},
          "msg_seq": {"type": "integer"},
          "hop_count": {"type": "integer", "default": 0},
          "max_hops": {"type": "integer", "default": 4},
@@ -430,15 +432,16 @@ class Server:
         raise B.BoardError(f"unknown artifact action: {action!r}")
 
     def board_inbox(self, action: str, topic: str = "", recipient: str = "", body: str = "",
-                    delivery: str = "queue", msg_seq: int | None = None, hop_count: int = 0,
-                    max_hops: int = B.DEFAULT_MAX_HOPS, item_id: int | None = None,
+                    delivery: str = "queue", interrupt: bool = False, msg_seq: int | None = None,
+                    hop_count: int = 0, max_hops: int = B.DEFAULT_MAX_HOPS, item_id: int | None = None,
                     status: str = "done") -> dict:
         if action == "enqueue":
             if not topic or not recipient:
                 raise B.BoardError("inbox enqueue requires 'topic' and 'recipient'")
             tid = B.topic_id(self.conn, topic, self.creator())
             return B.inbox_enqueue(self.conn, tid, recipient, self.me, body, msg_seq=msg_seq,
-                                   delivery=delivery, hop_count=hop_count, max_hops=max_hops)
+                                   delivery=delivery, interrupt=bool(interrupt),
+                                   hop_count=hop_count, max_hops=max_hops)
         if action == "claim":
             actor = recipient or self.me
             if self.peer and actor != self.me:
@@ -829,6 +832,145 @@ def _task_add_dirs(t: dict, dispatch_add_dirs: list[str], write_dirs: list[str],
     return out
 
 
+def _stop_worker_pid(pid: int) -> None:
+    """Send SIGTERM to a dispatched worker's process group (best-effort)."""
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _promote_inbox_item(conn, item: dict, fam: str, write_dirs: list[str],
+                        interrupted_task: dict | None = None) -> int:
+    """Materialize a claimed `inbox_queue` item into a linked high-priority board task (`tasks.inbox_id`) so the
+    normal dispatch path runs it with full logging, leases, `--add-dir`, and automatic `inbox_complete` on exit."""
+    workdir = ""
+    if interrupted_task and interrupted_task.get("dir"):
+        workdir = str(interrupted_task["dir"])
+    else:
+        prev = conn.execute("SELECT dir FROM tasks WHERE topic_id=? AND dir IS NOT NULL AND dir!='' "
+                            "ORDER BY id DESC LIMIT 1", (item["topic_id"],)).fetchone()
+        workdir = str(prev["dir"]) if prev else os.getcwd()
+    mode = "ask"
+    if (interrupted_task and interrupted_task.get("mode") == "write"
+            and item["sender"].startswith("user:") and workdir
+            and str(Path(workdir).expanduser().resolve()) in write_dirs):
+        mode = "write"
+    body_parts: list[str] = []
+    hdr_lines: list[str] = []
+    if interrupted_task and mode != "write":
+        prev_ctx = B.header(interrupted_task.get("body") or "").get("context", "")
+        if prev_ctx:
+            hdr_lines.append(f"context: {prev_ctx}")
+    if hdr_lines:
+        body_parts.append("\n".join(hdr_lines))
+    if interrupted_task:
+        hdr = f"[STEERING from {item['sender']} — task #{interrupted_task['id']} was interrupted so you can pivot immediately]"
+        if interrupted_task.get("mode") == "write":
+            hdr += "\n[workspace note: previous task was interrupted mid-write — check git status/diff before editing]"
+        body_parts.append(hdr + "\n\n" + item["body"])
+    elif item["delivery"] == "steer":
+        body_parts.append(f"[STEERING from {item['sender']} — priority inbox direction]\n\n{item['body']}")
+    else:
+        body_parts.append(item["body"])
+    task_body = "\n\n".join(body_parts)
+    max_prio = int(conn.execute("SELECT COALESCE(MAX(priority), 0) FROM tasks WHERE status='queued'").fetchone()[0])
+    if item.get("interrupt"):
+        prio = max(100, max_prio + 10)
+    elif item["delivery"] == "steer":
+        prio = max(50, max_prio + 1)
+    else:
+        prio = 0
+    origin = "user" if item["sender"].startswith("user:") else "peer"
+    title = f"[steer] {item['body'][:72]}" if item["delivery"] == "steer" else f"[inbox] {item['body'][:72]}"
+    ts = B.now()
+    with B.tx(conn):
+        cur = conn.execute(
+            "INSERT INTO tasks(topic_id, title, body, dir, mode, origin, requested_by, assignee, priority, "
+            "status, created_at, updated_at, inbox_id) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?)",
+            (item["topic_id"], title, task_body, workdir, mode, origin, item["sender"], fam, prio, ts, ts, item["id"]),
+        )
+        tid = int(cur.lastrowid or 0)
+        B._log(conn, item["topic_id"],
+               f"inbox #{item['id']} ({'steer+interrupt' if item.get('interrupt') else item['delivery']}) "
+               f"promoted to task #{tid} for {fam}")
+    B.touch_wakeup()
+    return tid
+
+
+def _handle_dispatch_inbox(conn, o, live: list[dict], busy_families: set[str], families: list[str],
+                           write_dirs: list[str], waiting: list[str]) -> list[dict]:
+    """Process actor inbox steering for `dispatch_once`:
+    1. User-originated `--interrupt` items preempt a running local worker cleanly (preserving workspace safety)
+       and promote immediately into a top-priority task.
+    2. Idle, unpaused local families claim their highest-priority `inbox_queue` item (interrupt > steer > queue)
+       without bypassing `--include-peer-tasks`."""
+    local_fams = [f for f in families if f not in ADAPTERS or not ADAPTERS[f].remote]
+    # 1. Preemptive interrupts for currently running local workers
+    remaining_live: list[dict] = []
+    for w in live:
+        fam = w.get("family") or ""
+        tid_run = w.get("task_id")
+        if fam not in local_fams or tid_run is None:
+            remaining_live.append(w)
+            continue
+        urg = B.inbox_has_interrupt(conn, w["identity"]) or B.inbox_has_interrupt(conn, fam)
+        if urg is None:
+            remaining_live.append(w)
+            continue
+        old_row = conn.execute("SELECT t.*, p.name AS topic FROM tasks t JOIN topics p ON p.id=t.topic_id WHERE t.id=?",
+                               (tid_run,)).fetchone()
+        old_task = dict(old_row) if old_row is not None else None
+        _stop_worker_pid(int(w["pid"]))
+        B.worker_unregister(conn, int(w["pid"]))
+        try:
+            B.task_cancel(conn, int(tid_run), urg["sender"])
+        except B.BoardError:
+            pass
+        if old_task is not None:
+            write_note = " (interrupted mid-write — verify workspace diff)" if old_task.get("mode") == "write" else ""
+            try:
+                B.post(conn, old_task["topic_id"], "dispatch",
+                       f"task #{tid_run} interrupted by {urg['sender']} (inbox #{urg['id']}) to steer{write_note}",
+                       "system", reply_to=old_task.get("request_seq"))
+            except B.BoardError:
+                pass
+        claimed = B.inbox_claim_next(conn, urg["recipient"])
+        if claimed is not None:
+            _promote_inbox_item(conn, claimed, fam, write_dirs, interrupted_task=old_task)
+        busy_families.discard(fam)
+    # 2. Idle local families claim queued/graceful-steer inbox items
+    for fam in local_fams:
+        if fam in busy_families or B.actor_paused(conn, fam):
+            continue
+        if len(remaining_live) >= o.max_agents:
+            break
+        # Peek first so a peer-authored inbox item does not bypass --include-peer-tasks,
+        # and a normal `queue` item does not jump ahead of already-queued high-priority board tasks
+        peek = conn.execute(
+            "SELECT id, sender, delivery FROM inbox_queue WHERE recipient=? AND status='queued' "
+            "ORDER BY CASE WHEN delivery='steer' AND interrupt=1 THEN 0 WHEN delivery='steer' THEN 1 ELSE 2 END, "
+            "id ASC LIMIT 1",
+            (fam,),
+        ).fetchone()
+        if peek is None:
+            continue
+        if not str(peek["sender"]).startswith("user:") and not getattr(o, "include_peer_tasks", False):
+            waiting.append(f"inbox #{peek['id']} ({fam}): queued by peer {peek['sender']} — pass --include-peer-tasks")
+            continue
+        if peek["delivery"] == "queue" and conn.execute(
+            "SELECT 1 FROM tasks WHERE status='queued' AND (assignee=? OR assignee='any') LIMIT 1", (fam,)
+        ).fetchone() is not None:
+            continue
+        claimed = B.inbox_claim_next(conn, fam)
+        if claimed is not None:
+            _promote_inbox_item(conn, claimed, fam, write_dirs)
+    return remaining_live
+
+
 def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent: str) -> list[str]:
     B.sweep(conn)
     live = B.live_workers(conn)
@@ -836,6 +978,8 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
     dispatch_add_dirs = [str(Path(d).expanduser().resolve())
                          for d in (getattr(o, "add_dir", None) or []) if d and Path(d).expanduser().is_dir()]
     started, waiting, claimed_nodes = [], [], set()
+    live = _handle_dispatch_inbox(conn, o, live, busy_families, families, write_dirs, waiting)
+    paused_fams = {f for f in families if B.actor_paused(conn, f)}
     for t in conn.execute("SELECT t.*, p.name AS topic FROM tasks t JOIN topics p ON p.id=t.topic_id "
                           "WHERE t.status='queued' ORDER BY t.priority DESC, t.id").fetchall():
         if len(live) + len(started) >= o.max_agents:
@@ -844,6 +988,9 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
             break
         if t["origin"] == "peer" and not o.include_peer_tasks:
             waiting.append(f"task #{t['id']}: queued by a peer — pass --include-peer-tasks to run it")
+            continue
+        if (t["topic"] or "").startswith("a2a:") and B.actor_paused(conn, t["topic"]):
+            waiting.append(f"task #{t['id']}: actor {t['topic']} is paused (`bridge-board inbox resume {t['topic']}`)")
             continue
         if t["mode"] == "write" and not (t["dir"] and str(Path(t["dir"]).resolve()) in write_dirs):
             waiting.append(f"task #{t['id']}: mode=write in {t['dir'] or '(no dir)'} — pass --allow-write with that dir")
@@ -862,11 +1009,18 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
         nodes = free_nodes(conn, live) if any(f in ADAPTERS and ADAPTERS[f].remote for f in families) else []
         nodes = [n for n in nodes if n not in claimed_nodes]
         fam, route_why = pick_specialist_family(
-            t_dict, [f for f in families if not (f in ADAPTERS and ADAPTERS[f].remote and (home or not nodes))],
+            t_dict,
+            [f for f in families if f not in paused_fams
+             and not (f in ADAPTERS and ADAPTERS[f].remote and (home or not nodes))],
             busy_families - {"a2a"})
+        if fam in paused_fams:
+            waiting.append(f"task #{t['id']} ({t['assignee']}): family {fam} is paused (`bridge-board inbox resume {fam}`)")
+            continue
         if fam is None or fam not in families or (fam in busy_families and fam != "a2a"):
+            all_paused = all(f in paused_fams for f in families)
             waiting.append(f"task #{t['id']} ({t['assignee']}): " + (
-                "every family in --agents has a live run" if fam is None else
+                "every family in --agents is paused" if fam is None and all_paused else
+                "every unpaused family in --agents has a live run" if fam is None else
                 f"{fam} is not in --agents {','.join(families)}" if fam not in families else
                 f"a {fam} run is already live (one per family)"))
             continue
@@ -1030,7 +1184,9 @@ def main() -> int:
     ib = sub.add_parser("inbox", help="manage crash-safe per-agent FIFO inboxes").add_subparsers(dest="icmd", required=True)
     p = ib.add_parser("list"); p.add_argument("actor", nargs="?", default=""); p.add_argument("--json", action="store_true")
     p = ib.add_parser("enqueue"); p.add_argument("topic"); p.add_argument("recipient"); p.add_argument("body")
-    p.add_argument("--steer", action="store_true", help="steer delivery (preempts normal FIFO queue)")
+    p.add_argument("--steer", action="store_true", help="graceful priority steer (preempts normal FIFO queue)")
+    p.add_argument("--interrupt", action="store_true",
+                   help="preemptive steer (user only; implies --steer — cancels/interrupts active turn/task and pivots immediately)")
     p.add_argument("--hop-count", type=int, default=0); p.add_argument("--max-hops", type=int, default=B.DEFAULT_MAX_HOPS)
     p = ib.add_parser("pause"); p.add_argument("actor")
     p = ib.add_parser("resume"); p.add_argument("actor")
@@ -1191,7 +1347,8 @@ def main() -> int:
             if o.icmd == "enqueue":
                 tid = B.topic_id(conn, o.topic, None if peer else me)
                 res = B.inbox_enqueue(conn, tid, o.recipient, me, o.body,
-                                      delivery="steer" if o.steer else "queue",
+                                      delivery="steer" if (o.steer or o.interrupt) else "queue",
+                                      interrupt=bool(o.interrupt),
                                       hop_count=o.hop_count, max_hops=o.max_hops)
                 print(json.dumps(res, ensure_ascii=False))
             elif o.icmd == "list":
@@ -1200,7 +1357,8 @@ def main() -> int:
                     print(json.dumps(res, ensure_ascii=False, indent=1))
                 else:
                     for it in res["items"]:
-                        print(f"#{it['id']:<4} {it['status']:<9} {it['delivery']:<6} hops={it['hop_count']}/{it['max_hops']} "
+                        dlv = "steer!" if it.get("interrupt") else it["delivery"]
+                        print(f"#{it['id']:<4} {it['status']:<9} {dlv:<6} hops={it['hop_count']}/{it['max_hops']} "
                               f"{it['sender']} -> {it['recipient']}  {it['body'][:80]}")
                     if not res["items"]:
                         print("(inbox empty)")
