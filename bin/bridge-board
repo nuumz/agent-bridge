@@ -973,7 +973,7 @@ def _handle_dispatch_inbox(conn, o, live: list[dict], busy_families: set[str], f
 
 def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent: str) -> list[str]:
     B.sweep(conn)
-    live = B.live_workers(conn)
+    live = [dict(r) for r in B.live_workers(conn)]
     busy_families = {r["family"] for r in live}
     dispatch_add_dirs = [str(Path(d).expanduser().resolve())
                          for d in (getattr(o, "add_dir", None) or []) if d and Path(d).expanduser().is_dir()]
@@ -1094,7 +1094,8 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
             prompt += f"\n\n{B.RECENT_HEAD}\n" + fmt_msgs(recent)
         log = B.BOARD_DIR / "dispatch" / f"task{t['id']}-{fam}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "AGENT_BRIDGE_TASK": str(t["id"]), "AGENT_BRIDGE_IDENTITY": identity}
+        env = {**os.environ, "AGENT_BRIDGE_TASK": str(t["id"]), "AGENT_BRIDGE_IDENTITY": identity,
+               "AGENT_BRIDGE_DISPATCH_AGENTS": ",".join(families)}
         if node:                                             # the adapter sends `--remote <node> [--to <family>]`
             env[NODE_VAR] = node
             to = remote_family(t_dict, remote_nodes().get(node))

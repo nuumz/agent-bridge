@@ -114,25 +114,45 @@ def _quota_until() -> int | None:
         return None
 
 
-def run(text: str, checkpoint: str, ids_for_record: dict) -> Decision:
+def run(text: str, checkpoint: str, ids_for_record: dict, *,
+        fallback_peers: tuple[str, ...] = (), retry_malformed: bool = True) -> Decision:
     """Judge `text` at `checkpoint` ("dispatch" | "route" | "plan") and record a `type: judge` ledger row that holds the ids in
-    `ids_for_record` ({"task": N} or {"plan": name, "item": id}), never the judged text."""
+    `ids_for_record` ({"task": N} or {"plan": name, "item": id}), never the judged text.
+    Retries once with a strict JSON reminder when the model returns a malformed reply, and falls back to caller-allowed
+    `fallback_peers` when claude is unavailable (disabled / out of quota / missing)."""
+    retried = False
     # text_call has no hop guard; §5.2 names the judge among the callers that check it ("Its callers (`wake`, the
     # judge) check the hop guard first"), so the judge holds its own check rather than lean on ask-agent's and wake's
     if core.hop_active():
         rc, reply, log = 3, "", None
     else:
+        base_prompt = prompt(text)
         try:
-            rc, reply, log, _cost = runner.text_call(prompt(text), "judge", TIMEOUT)
+            rc, reply, log, _cost = runner.text_call(base_prompt, "judge", TIMEOUT, fallback_peers=fallback_peers)
         except OSError as exc:               # an unwritable RUNS, a full disk, Popen: a failed call, so a deny (§6)
             print(f"[bridge] warning: the judge call failed: {exc}", file=sys.stderr)
             rc, reply, log = 1, "", None
+        if rc == 0 and parse(reply) is None and retry_malformed:
+            retried = True
+            strict = (base_prompt
+                      + '\n\nIMPORTANT: Your previous response was malformed. Output ONLY one raw JSON object: '
+                        '{"answers": {"W2": "yes|no|unknown", "W3": "yes|no|unknown", "W4": "yes|no|unknown"}} '
+                        'with no prose or extra keys.')
+            try:
+                rc2, reply2, log2, _cost2 = runner.text_call(strict, "judge", TIMEOUT, fallback_peers=fallback_peers)
+                if rc2 == 0:
+                    rc, reply, log = rc2, reply2, log2
+            except OSError:
+                pass
     answers = parse(reply) if rc == 0 else None
     d = decide(answers, rc, _quota_until() if rc == 7 else None)._replace(log=str(log) if log else None)
     try:
-        ledger.record({"type": "judge", "checkpoint": checkpoint, "rev": REV, **ids_for_record, "judge_rc": rc,
-                       "answers": answers, "decision": "allow" if d.allow else "deny", "reason": d.reason,
-                       "log": d.log})
+        row = {"type": "judge", "checkpoint": checkpoint, "rev": REV, **ids_for_record, "judge_rc": rc,
+               "answers": answers, "decision": "allow" if d.allow else "deny", "reason": d.reason,
+               "log": d.log}
+        if retried:
+            row["retried"] = True
+        ledger.record(row)
     except OSError:                          # the ledger never breaks a run; the decision stands without its row
         pass
     return d

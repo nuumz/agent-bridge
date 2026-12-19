@@ -1102,20 +1102,14 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
 _TEXT_SEQ = count(1)        # one process may make several text calls in one second (a wake's judge, per `next`)
 
 
-def text_argv(prompt: str, tag: str) -> list[str]:
-    """The claude argv of a text call: what text_call runs, and what a dry run shows for the judge."""
+def text_argv(prompt: str, tag: str, peer: str = "claude") -> list[str]:
+    """The CLI argv of a text-only call: what `text_call` runs, and what a dry run shows for the judge."""
     o = argparse.Namespace(text=True, board=False, mode="ask", model="", add_dir=[], deny=[], worktree=None,
-                           session="", cont=False, conv=tag)
-    return ADAPTERS["claude"].argv(o, prompt)
+                           session="", cont=False, conv=tag, allow_fetch=False, dir="")
+    return ADAPTERS[peer].argv(o, prompt)
 
 
-def text_call(prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | None, float | None]:
-    """One text-only claude call for a prompt that carries all its data (the planner, the judge): returns
-    (rc, text, log, cost). Unlike execute() it appends no PROTOCOL (nobody resumes it), writes no `type: run` ledger
-    row, and runs in an empty temp dir, so no project settings load. 4 = claude disabled, 9 = policy denied and 7 = out of
-    quota, both without an invocation (text = the reason). The log is RUNS/<stamp>-claude.<tag>.json, a name the ledger
-    backfill does not read as a run. The caller checks the hop guard first."""
-    agent = ADAPTERS["claude"]
+def _single_text_call(agent: Adapter, prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | None, float | None]:
     if agent.name in DISABLED:
         return 4, f"{agent.name} is disabled on this machine — {DISABLED[agent.name]}", None, None
     pol_ok, pol_why, _ = policy.evaluate(agent.name, os.getcwd(), "ask", prompt_bytes=len(prompt.encode("utf-8")))
@@ -1131,7 +1125,7 @@ def text_call(prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | Non
     log = RUNS / f"{stamp}-{agent.name}.{tag}.json"
     log.with_suffix(".prompt.txt").write_text(prompt + "\n")
     with tempfile.TemporaryDirectory(prefix="bridge-text-") as cwd:
-        rc = run(binary, text_argv(prompt, tag), cwd, timeout, log, keep=agent.env_keep)
+        rc = run(binary, text_argv(prompt, tag, agent.name), cwd, timeout, log, keep=agent.env_keep)
     out = log.read_text(encoding="utf-8", errors="replace")
     parsed = agent.parse(out) if out.strip() else None
     err = log.with_suffix(".err").read_text(errors="replace")
@@ -1145,6 +1139,27 @@ def text_call(prompt: str, tag: str, timeout: int) -> tuple[int, str, Path | Non
     cost = re.search(r"cost=([\d.]+)", parsed.extra if parsed else "")
     text = parsed.result if parsed else err_summary(log.with_suffix(".err"), f"exit {rc}, no output")
     return rc, text, log, float(cost.group(1)) if cost else None
+
+
+def text_call(prompt: str, tag: str, timeout: int, *, peer: str = "claude",
+              fallback_peers: tuple[str, ...] = ()) -> tuple[int, str, Path | None, float | None]:
+    """One text-only call for a prompt that carries all its data (the planner, the judge): returns
+    (rc, text, log, cost). Unlike execute() it appends no PROTOCOL (nobody resumes it), writes no `type: run` ledger
+    row, and runs in an empty temp dir, so no project settings load. 4 = disabled, 9 = policy denied and 7 = out of
+    quota, both without an invocation (text = the reason). When `peer` is unavailable (rc in 4, 7, 127) and the caller
+    explicitly supplies allowed local `fallback_peers`, retries in order until one succeeds."""
+    first = _single_text_call(ADAPTERS[peer], prompt, tag, timeout)
+    if first[0] not in (4, 7, 127) or not fallback_peers:
+        return first
+    for fb in fallback_peers:
+        if fb == peer or fb not in ADAPTERS or ADAPTERS[fb].remote:
+            continue
+        alt = _single_text_call(ADAPTERS[fb], prompt, tag, timeout)
+        if alt[0] == 0:
+            print(f"[bridge] text_call({tag}): {peer} unavailable (rc={first[0]}) — fell back to {fb}",
+                  file=sys.stderr)
+            return alt
+    return first
 
 
 def print_parsed(agent: Adapter, p: Parsed, log: Path | None, conv: Conv | None) -> int:
@@ -1169,4 +1184,9 @@ def print_parsed(agent: Adapter, p: Parsed, log: Path | None, conv: Conv | None)
         print(f"[bridge] the peer asks back: {m.group(1)}\n[bridge] answer with: {how} \"<answer>\" (to grant an "
               f"access it names, add it to that run: --add-dir, -m write)", file=sys.stderr)
         return 5
+    if conv or p.session:
+        cont = (f"ask-agent {agent.name} --conv {conv.name}" if conv
+                else f"ask-agent {agent.name} --session {p.session}")
+        print(f"[bridge] continue: {cont} \"<follow-up>\"  (one-shot turn ended; call again to keep collaborating, "
+              f"or use `bridge-live start` for a persistent multi-turn room)", file=sys.stderr)
     return 0

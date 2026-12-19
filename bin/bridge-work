@@ -79,16 +79,21 @@ def close_threads(name: str) -> None:
 
 def ask_with_fallback(peer: str, mode: str, cwd: str, prompt: str, timeout: int, conv: str, kind: str,
                       peers: list[str]) -> tuple[int, str, str, str]:
-    """Like ask(); when the peer is unavailable the role falls back to claude once — only if -p allows claude
-    (-p is the egress gate). Returns the peer used."""
+    """Like ask(); when the peer is unavailable (`FALLBACK_RC`), falls back once to another local peer explicitly
+    allowed by `-p` (preferring `claude` when `peer != 'claude'`, else the next allowed local peer such as `agy`).
+    Returns the peer used."""
     rc, answer, notes = ask(peer, mode, cwd, prompt, timeout, conv, kind)
-    if rc in FALLBACK_RC and peer != "claude":
-        if "claude" not in peers:
-            print(f"[work] {peer} unavailable (rc={rc}) — no fallback: claude is not in -p", file=sys.stderr)
+    if rc in FALLBACK_RC:
+        cands = [p for p in peers if p != peer and p != "a2a"]
+        if "claude" in cands:
+            cands = ["claude", *[p for p in cands if p != "claude"]]
+        if not cands:
+            print(f"[work] {peer} unavailable (rc={rc}) — no fallback peer in -p ({','.join(peers)})", file=sys.stderr)
             return rc, answer, notes, peer
-        print(f"[work] {peer} unavailable (rc={rc}) — falling back to claude for this step", file=sys.stderr)
-        rc, answer, notes = ask("claude", mode, cwd, prompt, timeout, conv + "-fallback", kind)
-        return rc, answer, notes, "claude"
+        fb = cands[0]
+        print(f"[work] {peer} unavailable (rc={rc}) — falling back to {fb} for this step", file=sys.stderr)
+        rc, answer, notes = ask(fb, mode, cwd, prompt, timeout, conv + "-fallback", kind)
+        return rc, answer, notes, fb
     return rc, answer, notes, peer
 
 

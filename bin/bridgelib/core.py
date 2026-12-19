@@ -298,7 +298,7 @@ POLICY_DENIED_RC = 9
 QUOTA_DIR = STATE / "quota"
 QUOTA_TTL = 30 * 60
 QUOTA_RE = re.compile(r"out of usage|exceeded your (?:monthly )?quota|Increase limits for faster responses|"
-                      r"usage limit reached|hit your usage limit|rate.?limit(?:ed| exceeded)|insufficient[_ ]quota|"
+                      r"usage limit reached|hit your (?:[\w-]+ )?limit|rate.?limit(?:ed| exceeded)|insufficient[_ ]quota|"
                       r"resource[_ ]exhausted|quota exceeded|out of quota", re.I)
 # Read-only bridged Claude: headless `-p` cannot ask for permission, so anything outside the settings allow-list is denied
 # and the peer burns turns looking for another way in (measured 2026-09-26: 449 denials in 194 runs, median 33 turns vs 1).

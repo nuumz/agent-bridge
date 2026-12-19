@@ -318,6 +318,15 @@ class SteeringDispatchTests(Board):
         self.assertEqual(self.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (u_intr["id"],)).fetchone()["status"],
                          "running")
 
+        # 5. Regression: real `sqlite3.Row` returned by `B.live_workers(conn)` must never crash `_handle_dispatch_inbox`
+        boardlib.worker_register(self.conn, os.getpid(), "claude:task777", "claude", promoted_id, "/tmp/w.log")
+        try:
+            with mock.patch.object(boardlib, "proc_alive", return_value=True), \
+                    mock.patch.object(board.subprocess, "Popen"):
+                board.dispatch_once(self.conn, o, ["claude", "agy"], [work], "/bin/ask-agent")
+        finally:
+            boardlib.worker_unregister(self.conn, os.getpid())
+
 
 if __name__ == "__main__":
     unittest.main()

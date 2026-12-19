@@ -47,7 +47,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib import judge  # noqa: E402
+from bridgelib import judge, policy  # noqa: E402
 from bridgelib.adapters import ADAPTERS, EFFORTS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
                             LIBRARY_VAR, TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
@@ -330,6 +330,10 @@ def main() -> int:
             o.model = rmeta["model"]
         if role_scoped(rmeta) and o.mode != "write" and not o.text:
             o.scoped = True
+        if (not o.allow_fetch and str(rmeta.get("allow_fetch", "")).lower() == "true"
+                and o.mode != "write" and not o.text
+                and policy.evaluate(agent.name, o.dir, o.mode, allow_fetch=True)[0]):
+            o.allow_fetch = True
         if not o.effort and "effort" in agent.run_options:    # the role's need, on any peer that has a flag for it
             o.effort = rmeta.get("effort", "")
             if o.effort and o.effort not in EFFORTS:
@@ -407,7 +411,10 @@ def main() -> int:
         held = BoardRun(agent, True, Path(os.devnull))
         boardlib.worker_register(held.board, os.getpid(), held.identity, agent.name, judged[0], str(held.log))
         try:
-            decision = judge.run(judged[1], "route" if agent.remote else "dispatch", {"task": judged[0]})
+            fb_env = [p.strip() for p in os.environ.get("AGENT_BRIDGE_DISPATCH_AGENTS", "").split(",")
+                      if p.strip() and p.strip() != "claude"]
+            decision = judge.run(judged[1], "route" if agent.remote else "dispatch", {"task": judged[0]},
+                                 fallback_peers=tuple(fb_env))
             if not decision.allow and agent.remote:
                 # the route checkpoint never fails the work: whatever the judge said (unsafe, unknown, unavailable),
                 # the task goes home — re-queued `local` with its worker row in one transaction, run by a local

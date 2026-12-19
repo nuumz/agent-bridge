@@ -2538,8 +2538,12 @@ def wake_once(o, conn, tid: int, name: str, rows: list[dict], meta: dict) -> tup
     ruled = rulings(conn, tid, wk, snap)
     record_rulings(lrows, name, born, meta, wk, ruled)
     offered = {p["id"]: p for p in precedents(lrows, name, born, meta)}
+    q_blocked = [p for p in (meta.get("peers") or []) if runner.quota_block(p)]
     while True:      # a policy's max_prompt_bytes sheds the oldest precedent first: an offer never denies the wake
         prompt = wake_prompt(name, n, meta, rows, derived, diff, cards, ruled, settle, list(offered.values()))
+        if q_blocked:
+            prompt += (f"\n\nNote: these peers are currently out of quota and fail fast with rc=7 — "
+                       f"prefer other peers in -p for `next`: {', '.join(q_blocked)}.")
         pol_ok, pol_why, _ = policy.evaluate(
             "claude", str(meta.get("dir") or ""), "ask", prompt_bytes=len(prompt.encode("utf-8"))
         )
@@ -2549,7 +2553,8 @@ def wake_once(o, conn, tid: int, name: str, rows: list[dict], meta: dict) -> tup
     if not pol_ok:
         print(f"bridge-plan: the planner failed (policy denied: {pol_why}) — nothing applied", file=sys.stderr)
         return 1, False
-    rc, text, _log, cost = runner.text_call(prompt, "plan", o.timeout)
+    fallback_peers = tuple(p for p in (meta.get("peers") or []) if p != "claude")
+    rc, text, _log, cost = runner.text_call(prompt, "plan", o.timeout, fallback_peers=fallback_peers)
     if rc != 0:
         print(f"bridge-plan: the planner failed (rc {rc}): {(text or '').strip()[:240]} — nothing applied",
               file=sys.stderr)
@@ -2590,7 +2595,8 @@ def wake_once(o, conn, tid: int, name: str, rows: list[dict], meta: dict) -> tup
     for op in (a for a in applied if a["op"] == "next"):
         row = rows_now[op["id"]]
         # judge checkpoint (b): every `next` before it is printed or run — the brief is planner text, so a read run too
-        decision = judge.run(f"{row['title']}\n\n{op['brief']}", "plan", {"plan": name, "item": op["id"]})
+        decision = judge.run(f"{row['title']}\n\n{op['brief']}", "plan", {"plan": name, "item": op["id"]},
+                             fallback_peers=fallback_peers)
         op["judge"] = decision.reason                       # "allow", or why not: the wake's record of the outcome
         if not decision.allow:
             denied[op["id"]] = decision.reason

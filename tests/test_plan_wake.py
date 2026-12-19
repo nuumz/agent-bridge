@@ -124,12 +124,12 @@ class PlanCase(unittest.TestCase):
         self.judge_env = {"FAKEBIN_RESULT": ALLOW}
         real_text_call = runner.text_call
 
-        def text_call(prompt, tag, timeout):
+        def text_call(prompt, tag, timeout, **kw):
             if tag != "judge":
-                return real_text_call(prompt, tag, timeout)
+                return real_text_call(prompt, tag, timeout, **kw)
             env = self.judge_env(prompt) if callable(self.judge_env) else self.judge_env
             with mock.patch.dict(os.environ, env):
-                return real_text_call(prompt, tag, timeout)
+                return real_text_call(prompt, tag, timeout, **kw)
 
         p = mock.patch.object(runner, "text_call", text_call)
         p.start()
@@ -1861,8 +1861,8 @@ class Loop(RunCase):
                 self.judge_env = {"FAKEBIN_RESULT": deny if want == 8 else ALLOW}
                 real, before = runner.text_call, self.planner_calls()
 
-                def bump(prompt, tag, timeout, name=name, want=want):
-                    res = real(prompt, tag, timeout)
+                def bump(prompt, tag, timeout, name=name, want=want, **kw):
+                    res = real(prompt, tag, timeout, **kw)
                     if want == 1 and tag == "plan":
                         self.conn().execute(
                             "UPDATE checklist SET rev=rev+1 WHERE id=2 AND topic_id=?",

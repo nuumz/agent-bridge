@@ -1100,7 +1100,8 @@ class AcpEngine:
                     self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
                                     f"policy judge unavailable: policy denied claude ({pol_j_why})")
                     return
-                dec = judge.run(text, "dispatch", {"task": task_id_int})
+                fb = tuple(f for f in getattr(self, "families", ()) if f != "claude")
+                dec = judge.run(text, "dispatch", {"task": task_id_int}, fallback_peers=fb)
                 if not dec.allow:
                     self._fail_task(conn, tid, seq, tid_str, task_id_int, run_id, topic, client, stream,
                                     f"policy judge denied write ({dec.reason})")

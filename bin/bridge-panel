@@ -47,7 +47,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridgelib import grill as grill_plan, ledger  # noqa: E402
+from bridgelib import grill as grill_plan, ledger, policy  # noqa: E402
 from bridgelib.adapters import ADAPTERS, EFFORTS  # noqa: E402
 from bridgelib.runner import ASK_RE, load_role, role_scoped  # noqa: E402
 from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
@@ -111,6 +111,9 @@ def ask(peer: str, conv: str, prompt: str, o, model: str | None = None, mode: st
         argv += ["--max-budget", f"{o.max_budget:g}"]
     if (role_scoped(role) or getattr(o, "scoped", False)) and mode != "write":
         argv.append("--scoped")
+    role_fetch = str((role or {}).get("allow_fetch", "")).lower() == "true" or getattr(o, "allow_fetch", False)
+    if role_fetch and mode != "write" and policy.evaluate(peer, o.dir, mode, allow_fetch=True)[0]:
+        argv.append("--allow-fetch")
     if schema:
         argv += ["--schema", json.dumps(schema, ensure_ascii=False)]
     argv.append(prompt)
@@ -162,10 +165,16 @@ def ask_with_fallback(role: dict, panel: str, prompt: str, o, peers: list[str], 
     rc, text = ask(primary, role_conv(panel, role, primary), prompt, o, model or None, role.get("mode") or "ask",
                    role_timeout(role), role=role)
     fb = role.get("fallback_peer")
-    if rc in (0, 5) or not fb or fb == primary or fb not in peers:
+    if rc in (0, 5) or not fb or fb == primary:
         if rc in (0, 5):
             used[role["name"]] = primary
         return rc, text
+    if fb not in peers:
+        # Role allows fallback, but its default fallback_peer isn't in -p: try another local allowed peer in -p
+        alt = next((p for p in peers if p != primary and p != "a2a" and p not in DISABLED), None)
+        if not alt:
+            return rc, text
+        fb = alt
     reason = text[:160]
     print(f"[panel] {role['name']}: {primary} failed ({reason}) — retrying on fallback peer {fb}", file=sys.stderr)
     rc, text = ask(fb, role_conv(panel, role, fb), prompt, o, None, role.get("mode") or "ask", role_timeout(role),
@@ -586,6 +595,20 @@ def run(o) -> int:
         again = [f"{r}={roles[r]['fallback_peer']}" for r in skipped if roles[r].get("fallback_peer") in peers]
         if again:
             print(f"[panel] to run them on their fallback peer, name it: -r {','.join(again)}", file=sys.stderr)
+        alt_peers = [p for p in peers if p != leader_peer and p != "a2a"]
+        if alt_peers:
+            alt = alt_peers[0]
+            alt_map = [f"{r}={alt}" for r in skipped]
+            print(f"[panel] to keep cross-vendor diversity on {alt}: -r {','.join(alt_map)}", file=sys.stderr)
+    planned_vendors = sorted({assigned.get(r) or roles[r].get("peer") for r in chosen if (assigned.get(r) or roles[r].get("peer"))})
+    if len(chosen) >= 2 and len(planned_vendors) <= 1:
+        print(f"[panel] WARNING: all {len(chosen)} roles resolve to one vendor ({planned_vendors[0]}) — "
+              "no cross-vendor independence (add another installed peer in -p or -r role=peer)", file=sys.stderr)
+    for p in peers:
+        ad = ADAPTERS.get(p)
+        if ad and not ad.remote and not ad.resolve():
+            print(f"[panel] WARNING: peer '{p}' ({ad.binary}) is not installed on PATH — roles assigned to it will fail or fall back",
+                  file=sys.stderr)
     parallel_default = o.parallel is None
     if parallel_default:
         o.parallel = max(1, min(6, len(chosen)))
@@ -681,8 +704,15 @@ def run(o) -> int:
     for r in failed:
         print(f"[panel] {r} FAILED — excluded from the shared record: {failed[r][:160]}", file=sys.stderr)
     # status.json first: findings.json without the status beside it would let synth re-run in the wrong dir and roots
+    answering_vendors = sorted(set(used.values()))
+    single_vendor = len(used) >= 2 and len(answering_vendors) <= 1
+    if single_vendor and fallbacks:
+        print(f"[panel] WARNING: fallbacks collapsed all {len(used)} answering roles onto a single vendor "
+              f"({answering_vendors[0]}) — findings lack cross-vendor independence", file=sys.stderr)
     (out / "status.json").write_text(json.dumps({"answered": used, "fallbacks": fallbacks, "failed": failed,
                                                  "stalled": stalled,
+                                                 "vendors": answering_vendors,
+                                                 "single_vendor": single_vendor,
                                                  "stances": {r: stances.get(r, "neutral") for r in ran},
                                                  "vendor_blind": vendor_blind,
                                                  "asked_back": list(needs_input), "passed": passed,
@@ -1151,6 +1181,8 @@ def main() -> int:
                    help="disable vendor-blind voice headers in cross-examination")
     r.add_argument("--scoped", action="store_true",
                    help="opt-in strict read-only profile (--scoped) for every peer run in the panel")
+    r.add_argument("--allow-fetch", action="store_true",
+                   help="grant live web fetch/search (--allow-fetch) to read-only panel roles when repo policy permits")
     sub.add_parser("roles")
     g = sub.add_parser("gc", help="delete panel output, conversation threads and run logs older than N days")
     g.add_argument("--days", type=int, default=14)
