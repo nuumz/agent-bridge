@@ -53,8 +53,8 @@ from bridgelib.runner import ASK_RE, load_role, role_scoped  # noqa: E402
 from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table, conflict_list,  # noqa: E402
                                 low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
                                 verify_citations)
-from bridgelib.core import (BOARD_PROTOCOL, PEER_TALK_RULE, ROOT, STATE, add_dirs_from_env, detach,  # noqa: E402
-                            guarded_rc, hop_active, lang_rule, run_tool, share_add_dirs)
+from bridgelib.core import (BOARD_PROTOCOL, DISABLED, PEER_TALK_RULE, ROOT, STATE, add_dirs_from_env,  # noqa: E402
+                            detach, guarded_rc, hop_active, lang_rule, quota_block, run_tool, share_add_dirs)
 
 ROLES = ROOT / "roles"
 PANELS = STATE / "panel"
@@ -156,10 +156,12 @@ def parse_roles(spec: str) -> tuple[list[str], dict[str, str]]:
 
 
 def ask_with_fallback(role: dict, panel: str, prompt: str, o, peers: list[str], assigned: dict[str, str],
-                      used: dict[str, str], fallbacks: dict[str, str]) -> tuple[int, str]:
+                      used: dict[str, str], fallbacks: dict[str, str], *,
+                      leader_peer: str = "claude") -> tuple[int, str]:
     """Run on the peer `-r role=peer` assigned, else the role's own; when that run fails (quota, crash) and the role
-    names a `fallback_peer` the user allowed, run once more there — on the fallback's default model, since `model` ids
-    are peer-specific. `used` records who answered, never who was asked."""
+    names a `fallback_peer` the user allowed, run once more there — preferring another installed local peer in `-p`
+    outside `leader_peer` when one is available so cross-vendor diversity survives — on the fallback's default model,
+    since `model` ids are peer-specific. `used` records who answered, never who was asked."""
     primary = assigned.get(role["name"]) or role["peer"]
     model = role.get("model") if primary == role["peer"] else None
     rc, text = ask(primary, role_conv(panel, role, primary), prompt, o, model or None, role.get("mode") or "ask",
@@ -169,12 +171,25 @@ def ask_with_fallback(role: dict, panel: str, prompt: str, o, peers: list[str], 
         if rc in (0, 5):
             used[role["name"]] = primary
         return rc, text
+    def _ready_local(p: str) -> bool:
+        ad = ADAPTERS.get(p)
+        return (p in peers and p != primary and p != "a2a" and p not in DISABLED and ad is not None
+                and not quota_block(p) and bool(ad.remote or ad.resolve()))
+
+    cross_alt = next((p for p in peers if p != leader_peer and _ready_local(p)), None)
+    fb_ad = ADAPTERS.get(fb)
     if fb not in peers:
         # Role allows fallback, but its default fallback_peer isn't in -p: try another local allowed peer in -p
-        alt = next((p for p in peers if p != primary and p != "a2a" and p not in DISABLED), None)
+        alt = cross_alt or next((p for p in peers if p != primary and p != "a2a" and p not in DISABLED), None)
         if not alt:
             return rc, text
         fb = alt
+    elif fb == leader_peer and cross_alt:
+        fb = cross_alt
+    elif fb in DISABLED or quota_block(fb) or (fb_ad is not None and not fb_ad.remote and not fb_ad.resolve()):
+        alt = cross_alt or next((p for p in peers if _ready_local(p)), None)
+        if alt:
+            fb = alt
     reason = text[:160]
     print(f"[panel] {role['name']}: {primary} failed ({reason}) — retrying on fallback peer {fb}", file=sys.stderr)
     rc, text = ask(fb, role_conv(panel, role, fb), prompt, o, None, role.get("mode") or "ask", role_timeout(role),
@@ -681,7 +696,7 @@ def run(o) -> int:
         rc, text = ask_with_fallback(role, o.name,
                                      worker_prompt(o.name, role, q, o.problem, hypothesis if o.hypothesis else "",
                                                    case, stance=stances.get(q["role"], "neutral")),
-                                     o, peers, assigned, used, fallbacks)
+                                     o, peers, assigned, used, fallbacks, leader_peer=leader_peer)
         delta = tree_delta(before, tree_state(o.dir))
         if delta:
             edited[q["role"]] = delta

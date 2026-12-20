@@ -179,6 +179,41 @@ class Citations(unittest.TestCase):
         rows = [{"cite": "x.py:1", "roles": ["a"], "status": "NO SUCH FILE", "text": ""}]
         self.assertEqual(evidence.low_evidence(rows, ["a"]), {})
 
+    def test_escaped_whitespace_before_paths_and_backslash_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "app").mkdir()
+            (ws / "app" / "cutoff.py").write_text("one\ntwo\n")
+            raw = (
+                f"line\\n{ws}/app/cutoff.py:2\\t~/nope.py:1\\napp/cutoff.py:1 "
+                r"and C:\app\cutoff.py:2"
+            )
+            matches = [m.group(1) for m in evidence.CITE_RE.finditer(raw)]
+            self.assertEqual(matches, [f"{ws}/app/cutoff.py", "~/nope.py", "app/cutoff.py"])
+            self.assertNotIn("utoff.py", matches)
+
+    def test_relative_suffix_disambiguates_duplicate_basenames(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            for rel, content in (
+                ("src/routes/api/properties.tsx", "route\n"),
+                ("src/views/properties.tsx", "view\n"),
+                ("a/sub/dup.tsx", "a\n"),
+                ("b/sub/dup.tsx", "b\n"),
+            ):
+                p = ws / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            text = (
+                f"api/properties.tsx:1 and {ws.name}/src/routes/api/properties.tsx:1 "
+                "and properties.tsx:1 and sub/dup.tsx:1"
+            )
+            by = {r["cite"].split("  ")[0]: r for r in evidence.verify_citations(str(ws), {"a": text})}
+            self.assertEqual(by["src/routes/api/properties.tsx:1"]["status"], "ok")
+            self.assertEqual(by["src/routes/api/properties.tsx:1"]["text"], "route")
+            self.assertEqual(by["properties.tsx:1"]["status"], "AMBIGUOUS (several files named properties.tsx)")
+            self.assertEqual(by["sub/dup.tsx:1"]["status"], "AMBIGUOUS (several files named dup.tsx)")
+
 
 def block(*obs: dict) -> str:
     """A peer's optional observation block, fenced, as the panel prompts ask for it."""

@@ -184,9 +184,12 @@ class AgyArgv(unittest.TestCase):
         self.assertIn("execute_url(*)", s_ask["permissions"]["deny"])
         self.assertIn("command(curl)", s_ask["permissions"]["deny"])
         self.assertIn("command(rg *--pre*)", s_ask["permissions"]["deny"])
+        self.assertIn("command(rtk rg *--pre*)", s_ask["permissions"]["deny"])
         self.assertIn("command(find *-exec*)", s_ask["permissions"]["deny"])
         self.assertIn("command(git *--output*)", s_ask["permissions"]["deny"])
+        self.assertIn("command(rtk git *--output*)", s_ask["permissions"]["deny"])
         self.assertIn("command(rg)", s_ask["permissions"]["allow"])
+        self.assertIn("command(rtk rg)", s_ask["permissions"]["allow"])
         self.assertIn("command(git grep)", s_ask["permissions"]["allow"])
         self.assertNotIn("read_url(*)", s_ask["permissions"]["allow"])
 
@@ -222,12 +225,16 @@ class AgyArgv(unittest.TestCase):
         self.assertNotIn("write_file(*)", s_write["permissions"]["deny"])
         for cmd in core.GIT_DENY + core.GIT_DISCARD + core.BRIDGE_CMDS:
             self.assertIn(f"command({cmd})", s_write["permissions"]["deny"])
+        self.assertIn("command(rtk git commit)", s_write["permissions"]["deny"])
+        self.assertIn("command(rtk git restore)", s_write["permissions"]["deny"])
 
         owned = agy.argv(opts(mode="write", discard_ok=True), "q")
         s_owned = parse_settings(owned)
         for cmd in core.GIT_DENY + core.GIT_OPTION_FORMS + core.BRIDGE_CMDS:
             self.assertIn(f"command({cmd})", s_owned["permissions"]["deny"])
+        self.assertIn("command(rtk git commit)", s_owned["permissions"]["deny"])
         self.assertNotIn("command(git restore)", s_owned["permissions"]["deny"])
+        self.assertNotIn("command(rtk git restore)", s_owned["permissions"]["deny"])
 
     def test_add_dir_in_read_only_dropped_in_write(self):
         agy = ADAPTERS["agy"]

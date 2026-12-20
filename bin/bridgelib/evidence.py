@@ -18,7 +18,12 @@ SOURCE_EXT = ("py|js|mjs|cjs|ts|tsx|jsx|java|kt|kts|groovy|go|rs|rb|php|c|h|cc|c
               "makefile|cmake|lock")
 # an absolute `/…/x.py:3` or `~/…` keeps its root: stripped to `Users/…` it resolved nowhere (2026-11-16: 120 of the
 # misses in a month of ledger rows were files that existed)
-CITE_RE = re.compile(rf"`?((?:~?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{SOURCE_EXT})):(\d+)(?:-(\d+))?`?", re.I)
+_REL_CITE_START = r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\\A-Za-z0-9_.-]))"
+CITE_RE = re.compile(
+    rf"`?(~?/(?:[\w.-]+/)*[\w.-]+\.(?:{SOURCE_EXT})"
+    rf"|{_REL_CITE_START}(?:[\w.-]+/)*[\w.-]+\.(?:{SOURCE_EXT})):(\d+)(?:-(\d+))?`?",
+    re.I,
+)
 # `~` only as `~/`: `~10/20/30 ms` or `~build/x` is no one's home directory, and expanduser() raises on it
 NAMED_PATH_RE = re.compile(r"(?:^|[\s`'\"(=<\[])((?:~(?=/)|/)[\w.@+-]*(?:/[\w.@+-]+)+)")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "build", "dist", ".idea", ".gradle",
@@ -28,8 +33,9 @@ LOW_EVIDENCE_RATE = 0.5     # below this share of resolving citations the role i
 # Bumped with any change here that can move a citation's status. A ledger row records the revision that scored it and
 # the scorecard counts only rows of the current one — an older resolver's misses were not the peer's (rev 2, 2026-11-16:
 # absolute and ~/ paths, nested checkouts only after the workspace, --add-dir and problem-named roots, and no file read
-# outside the roots the run was granted).
-RESOLVER_REV = 2
+# outside the roots the run was granted; rev 3, 2026-12-20: escaped \n/\r/\t before paths and multi-segment relative
+# suffix disambiguation).
+RESOLVER_REV = 3
 
 
 def find_named(root: Path, name: str, limit: int = 2) -> list[Path]:
@@ -122,17 +128,34 @@ def resolve_cited(root: Path, rel: str, extra: Sequence[Path] = ()) -> tuple[Pat
     if outside:
         return None, OUTSIDE
     name, home = Path(rel).name, core.HOME.resolve()
+    has_subpath = "/" in rel and not climbs
+    rel_parts = Path(rel).parts
+    walk_limit = 64 if has_subpath else 2
     for group in ((root,), tuple(extra)):
-        hits: list[Path] = []
+        pairs: list[tuple[Path, Path]] = []
+        seen_paths: set[Path] = set()
         for b in group:
             if b.is_file():
-                hits += [b] if b.name == name else []
+                found = [b] if b.name == name else []
             elif b.is_dir() and not home.is_relative_to(b.resolve()):
-                hits += find_named(b, name)
-        hits = list(dict.fromkeys(hits))
-        if len(hits) == 1:
-            return hits[0], _shown(hits[0], root)
-        if len(hits) > 1:
+                found = find_named(b, name, limit=walk_limit)
+            else:
+                found = []
+            for h in found:
+                if h not in seen_paths:
+                    seen_paths.add(h)
+                    pairs.append((b, h))
+        if len(pairs) == 1:
+            return pairs[0][1], _shown(pairs[0][1], root)
+        if len(pairs) > 1:
+            if has_subpath:
+                suffix_hits = [
+                    h for b, h in pairs
+                    if (h.parts[-len(rel_parts):] == rel_parts if b.is_file()
+                        else (b.name, *h.relative_to(b).parts)[-len(rel_parts):] == rel_parts)
+                ]
+                if len(suffix_hits) == 1:
+                    return suffix_hits[0], _shown(suffix_hits[0], root)
             return None, f"AMBIGUOUS (several files named {name})"
     return None, "NO SUCH FILE"
 

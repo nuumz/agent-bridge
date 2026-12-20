@@ -1108,9 +1108,9 @@ PROTOCOL_HEAD = "\n\n(Bridge protocol:"        # how both runner.protocol() vari
 
 def bare_prompt(saved: str) -> str:
     """The task a run was given, which it took its roots from (runner.execute): the saved `.prompt.txt` adds the
-    adapter's preamble and any `--library` notes before it and the bridge protocol after it."""
+    adapter's preamble and any `--role` / `--library` / `--memory` blocks before it and the bridge protocol after it."""
     from bridgelib.adapters import Adapter
-    task = ledger.strip_library(Adapter.PREAMBLE_RE.sub("", saved, count=1))
+    task = ledger.strip_wrappers(Adapter.PREAMBLE_RE.sub("", saved, count=1))
     return task.rpartition(PROTOCOL_HEAD)[0] or task
 
 

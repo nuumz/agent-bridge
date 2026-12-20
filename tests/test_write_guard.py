@@ -39,8 +39,13 @@ class Allowlists(unittest.TestCase):
     def test_write_allowlist_no_longer_pre_approves_discard_verbs(self):
         for verb in core.GIT_DISCARD:
             self.assertFalse(any(c == verb or c.startswith(verb + " ") for c in core.CLAUDE_WRITE_BASH), verb)
+            self.assertFalse(any(c == f"rtk {verb}" or c.startswith(f"rtk {verb} ") for c in core.CLAUDE_WRITE_BASH),
+                             f"rtk {verb}")
         self.assertIn("git stash list", core.CLAUDE_WORKTREE_BASH)         # reads, but `git stash` is denied: moved
+        self.assertIn("rtk git restore", core.CLAUDE_WORKTREE_BASH)
         self.assertIn("git add", core.CLAUDE_WRITE_BASH)
+        for cmd in ("bunx", "rtk bun", "rtk bunx", "rtk mvn", "rtk git add", "rtk rg", "rtk git status"):
+            self.assertIn(cmd, core.CLAUDE_WRITE_BASH)
 
     def test_bridge_owned_is_the_bridge_work_branch_only(self):
         with tempfile.TemporaryDirectory() as owned, tempfile.TemporaryDirectory() as mine, \
@@ -70,7 +75,11 @@ class ClaudeArgv(unittest.TestCase):
         for verb in core.GIT_DISCARD:
             self.assertIn(f"Bash({verb}:*)", deny)
         self.assertIn("Bash(git -C:*)", deny)                             # the verb after an option is the same verb
+        self.assertIn("Bash(rtk git -C:*)", deny)
+        self.assertIn("Bash(rtk git commit:*)", deny)
+        self.assertIn("Bash(rtk git restore:*)", deny)
         self.assertNotIn("Bash(git restore:*)", allow)
+        self.assertNotIn("Bash(rtk git restore:*)", allow)
         self.assertNotIn("Bash(git stash list:*)", allow)
         self.assertNotIn("Bash(git checkout --:*)", allow)
         self.assertIn("git restore/checkout/switch/stash/reset/clean are denied", ADAPTERS["claude"].preamble(opts()))
@@ -79,11 +88,16 @@ class ClaudeArgv(unittest.TestCase):
         a = ADAPTERS["claude"].argv(opts(discard_ok=True), "q")
         deny, allow = a[a.index("--disallowed-tools") + 1], a[a.index("--allowed-tools") + 1]
         self.assertNotIn("Bash(git restore:*)", deny)
+        self.assertNotIn("Bash(rtk git restore:*)", deny)
         self.assertNotIn("Bash(git checkout:*)", deny)
         self.assertIn("Bash(git restore:*)", allow)
+        self.assertIn("Bash(rtk git restore:*)", allow)
         self.assertIn("Bash(git checkout --:*)", allow)
         self.assertIn("Bash(git stash list:*)", allow)
         self.assertIn("Bash(git commit:*)", deny)                       # history stays the user's everywhere
+        self.assertIn("Bash(rtk git commit:*)", deny)
+        self.assertIn("Bash(git -C:*)", deny)
+        self.assertIn("Bash(rtk git -C:*)", deny)
 
     def test_read_only_runs_are_unchanged(self):
         a = ADAPTERS["claude"].argv(opts(mode="ask"), "q")
@@ -202,7 +216,7 @@ class CopilotArgv(unittest.TestCase):
         shipped = ledger.load_playbooks()
         self.assertEqual({k for k, b in shipped.items() if b.get("depth") == "deep"},
                          {"review-change", "defect-root-cause", "design-decision", "spec-vs-code",
-                          "analyze-decide-fix"})
+                          "analyze-decide-fix", "web-research"})
 
 
 class DeepRuns(unittest.TestCase):

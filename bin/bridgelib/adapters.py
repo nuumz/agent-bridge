@@ -95,7 +95,8 @@ class Adapter:
     @classmethod
     def session_name(cls, o: argparse.Namespace, prompt: str) -> str:
         """`bridge · <conv>: <the task's first line>`, at most 80 chars — the name a new session is given."""
-        task = cls.PREAMBLE_RE.sub("", prompt, count=1)
+        from . import ledger
+        task = ledger.strip_wrappers(cls.PREAMBLE_RE.sub("", prompt, count=1))
         first = next((line.strip() for line in task.splitlines() if line.strip()), "")
         label = ": ".join(p for p in (getattr(o, "conv", ""), first) if p) or "task"
         return f"bridge · {label}"[:80]
@@ -112,11 +113,16 @@ class Claude(Adapter):
     rules_mirror = "~/.claude/CLAUDE.md (source of truth)"
 
     def _base(self, o: argparse.Namespace) -> list[str]:
-        deny = [f"Bash({c}:*)" for c in GIT_DENY] + [f"Bash({c}:*)" for c in BRIDGE_CMDS] + list(o.deny)
+        base_git_deny = GIT_DENY + GIT_OPTION_FORMS
+        deny = ([f"Bash({c}:*)" for c in base_git_deny]
+                + [f"Bash(rtk {c}:*)" for c in base_git_deny]
+                + [f"Bash({c}:*)" for c in BRIDGE_CMDS]
+                + list(o.deny))
         # the caller's checkout: their uncommitted work stays (discard_ok is set by ask-agent for -w / bridge/<name>)
         protect = o.mode == "write" and not getattr(o, "discard_ok", False)
         if protect:
-            deny += [f"Bash({c}:*)" for c in GIT_DISCARD]
+            extra_discard = [c for c in GIT_DISCARD if c not in base_git_deny]
+            deny += [f"Bash({c}:*)" for c in extra_discard] + [f"Bash(rtk {c}:*)" for c in extra_discard]
         if o.board:
             # plan mode blocks every MCP tool (verified 2026-09-12): read-only runs use default mode + explicit edit denies
             mode = {"ask": "default", "plan": "default", "write": "acceptEdits"}[o.mode]
@@ -197,7 +203,7 @@ class Claude(Adapter):
             return ("(Headless write run: file edits are auto-approved; git commit/push/tag are denied and a denied command "
                     "cannot be approved, so use ONE simple command per Bash call — no `for` loops, no `VAR=…;` prefixes, "
                     "no `&&` chains. Pre-approved: the read-only set (rg, git log/show/diff, cat/sed -n, find, ls) plus build/"
-                    "test runners (mvn, gradle, bun, npm test/run, npx, tsc, pytest, python -m pytest, ruff, go, cargo, make) "
+                    "test runners (mvn, gradle, bun, bunx, npm test/run, npx, tsc, pytest, python -m pytest, ruff, go, cargo, make) "
                     "and git add. Touch only the files the task names; leave everything uncommitted — the caller "
                     "commits: end with the changed files and a one-line commit message."
                     + ("" if getattr(o, "discard_ok", False) else
@@ -212,21 +218,57 @@ class Claude(Adapter):
                 "a board turn that needs it reply `blocked`.)\n\n")
 
     def parse(self, raw):
-        obj = last_json(raw)
-        if obj is None:
+        events: list[dict[str, Any]] = []
+        stripped = raw.strip()
+        if stripped:
+            try:
+                whole = json.loads(stripped)
+            except json.JSONDecodeError:
+                whole = None
+            if isinstance(whole, dict):
+                events = [whole]
+            else:
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(ev, dict):
+                        events.append(ev)
+        if not events:
             return Parsed(raw)
-        u = obj.get("usage") or {}
-        result = obj.get("result", raw)
-        if isinstance(obj.get("structured_output"), dict):       # --json-schema: the object the CLI validated
-            result = json.dumps(obj["structured_output"], ensure_ascii=False)
-        elif "result" not in obj and isinstance(obj.get("errors"), list) and obj["errors"]:
-            result = "; ".join(str(e) for e in obj["errors"])    # a run stopped by its budget cap: the CLI's reason
+        res = next((e for e in reversed(events) if e.get("type") == "result"), None)
+        if res is None:
+            res = next((e for e in reversed(events)
+                        if any(k in e for k in ("result", "structured_output", "errors", "is_error"))), None)
+        sid = ((res.get("session_id") if res else None)
+               or next((e.get("session_id") for e in reversed(events) if e.get("session_id")), None))
+        n_tools = tool_calls(raw)
+        if res is None:
+            chunks = [b.get("text", "") for e in events if e.get("type") == "assistant"
+                      for b in (e.get("message") or {}).get("content") or []
+                      if isinstance(b, dict) and b.get("type") == "text"]
+            partial = "\n\n".join(c.strip() for c in chunks if isinstance(c, str) and c.strip())
+            msg = "Claude stream incomplete: no result event." + ("\n\n" + partial if partial else "")
+            return Parsed(msg, sid, "?", "?", True,
+                          f"cost=? turns=? cache_write=? tools={n_tools}",
+                          {"tool_calls": n_tools})
+        u = res.get("usage") or {}
+        result = res.get("result", raw)
+        if isinstance(res.get("structured_output"), dict):       # --json-schema: the object the CLI validated
+            result = json.dumps(res["structured_output"], ensure_ascii=False)
+        elif "result" not in res and isinstance(res.get("errors"), list) and res["errors"]:
+            result = "; ".join(str(e) for e in res["errors"])    # a run stopped by its budget cap: the CLI's reason
         # turns × the context each turn re-sends, and what the run newly pulled into context (cache_write), drive cost;
         # tool calls (the `tool_use` blocks of the assistant events) say how much the run actually did
-        return Parsed(str(result), obj.get("session_id"), u.get("input_tokens", "?"),
-                      u.get("output_tokens", "?"), bool(obj.get("is_error")),
-                      f"cost={obj.get('total_cost_usd', '?')} turns={obj.get('num_turns', '?')} "
-                      f"cache_write={u.get('cache_creation_input_tokens', '?')} tools={tool_calls(raw)}")
+        return Parsed(str(result), sid, u.get("input_tokens", "?"),
+                      u.get("output_tokens", "?"), bool(res.get("is_error")),
+                      f"cost={res.get('total_cost_usd', '?')} turns={res.get('num_turns', '?')} "
+                      f"cache_write={u.get('cache_creation_input_tokens', '?')} tools={n_tools}",
+                      {"tool_calls": n_tools})
 
 
 def tool_calls(raw: str) -> int:
@@ -1048,9 +1090,15 @@ class Antigravity(Adapter):
                 "Put the answer in the reply body with file:line evidence where code is cited.)\n\n")
 
     def _settings(self, o) -> dict[str, Any]:
-        deny_cmds = list(GIT_DENY) + list(GIT_OPTION_FORMS) + list(BRIDGE_CMDS)
+        base_git_deny = list(GIT_DENY) + list(GIT_OPTION_FORMS)
+        deny_cmds = base_git_deny + [f"rtk {c}" for c in base_git_deny] + list(BRIDGE_CMDS)
         if o.mode == "write" and not getattr(o, "discard_ok", False):
-            deny_cmds += [c for c in GIT_DISCARD if c not in deny_cmds]
+            for c in GIT_DISCARD:
+                if c not in deny_cmds:
+                    deny_cmds.append(c)
+                rc = f"rtk {c}"
+                if rc not in deny_cmds:
+                    deny_cmds.append(rc)
         if o.mode != "write":
             deny_cmds += [c for c in AGY_READ_ONLY_DENY_CMDS if c not in deny_cmds]
         deny = (["write_file(*)"] if o.mode != "write" else [])

@@ -155,6 +155,49 @@ class OrchestratorResilienceTests(unittest.TestCase):
         self.assertTrue(st["single_vendor"])
         self.assertIn("fallbacks collapsed all 2 answering roles onto a single vendor (claude)", err.getvalue())
 
+    def test_panel_prefers_cross_vendor_fallback_over_leader_when_allowed_and_installed(self):
+        bp = _load("bridge-panel", "bridge_panel_cross_fb")
+        roles_stub = {
+            "leader": {"name": "leader", "peer": "claude", "summary": "leader", "prompt": "frame"},
+            "as-built-realist": {"name": "as-built-realist", "peer": "claude", "summary": "as-built", "prompt": "a"},
+            "design-critic": {"name": "design-critic", "peer": "copilot", "fallback_peer": "claude", "summary": "design", "prompt": "d"},
+            "contract-checker": {"name": "contract-checker", "peer": "copilot", "fallback_peer": "claude", "summary": "contract", "prompt": "c"},
+        }
+
+        def fake_ask(peer, conv, prompt, o, *args, **kwargs):
+            if conv.endswith("-leader"):
+                return 0, json.dumps({"hypothesis": "h", "questions": [
+                    {"role": "as-built-realist", "question": "q0"},
+                    {"role": "design-critic", "question": "q1"},
+                    {"role": "contract-checker", "question": "q2"},
+                ]})
+            if peer == "copilot":
+                return 127, "copilot not on PATH"
+            return 0, "Finding at app.py:1 — ok."
+
+        err = io.StringIO()
+        with mock.patch.object(bp, "PANELS", self.panels), \
+                mock.patch.object(bp, "load_roles", return_value=roles_stub), \
+                mock.patch.object(bp, "ask", side_effect=fake_ask), \
+                mock.patch.object(bp, "post"), \
+                mock.patch.object(bp, "close_panel_topics"), \
+                mock.patch.object(sys, "argv", [
+                    "bridge-panel", "run", "p2", "-p", "claude,copilot,agy",
+                    "-r", "as-built-realist,design-critic,contract-checker",
+                    "-d", str(self.work), "--no-cross", "Check app.py",
+                ]), \
+                redirect_stderr(err):
+            rc = bp.main()
+        self.assertEqual(rc, 0, err.getvalue())
+        st = json.loads((self.panels / "p2" / "status.json").read_text())
+        self.assertEqual(st["answered"], {
+            "as-built-realist": "claude",
+            "design-critic": "agy",
+            "contract-checker": "agy",
+        })
+        self.assertEqual(st["vendors"], ["agy", "claude"])
+        self.assertFalse(st["single_vendor"])
+
     def test_bridge_work_falls_back_from_claude_quota_to_allowed_agy(self):
         bw = _load("bridge-work", "bridge_work_resilience")
         calls = []

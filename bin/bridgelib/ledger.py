@@ -192,6 +192,39 @@ def strip_library(prompt: str) -> str:
                   flags=re.S | re.M)
 
 
+def strip_wrappers(prompt: str) -> str:
+    """Strip bridge-injected prefix blocks (`--role`, `--library`, `--memory`) before the user's task."""
+    s = prompt
+    while True:
+        prev = s
+        if m := re.match(r"^\(Specialist role `([^`\n]+)`: ", s):
+            stripped_role = False
+            try:
+                from . import runner
+                rmeta = runner.load_role(m.group(1))
+                exact = f"(Specialist role `{m.group(1)}`: {rmeta['prompt']})\n\n"
+                if s.startswith(exact):
+                    s = s[len(exact):]
+                    stripped_role = True
+            except FileNotFoundError:
+                pass
+            if not stripped_role:
+                s = re.sub(r"^\(Specialist role `[^`\n]+`: .*?\)\n\n", "", s, count=1, flags=re.S)
+        s = re.sub(
+            r"^\(Inquiry Brief — mode=(?:web|concept|research)\n.*?\nOutput structure: [^\n]*\)\n\n",
+            "", s, count=1, flags=re.S,
+        )
+        s = re.sub(r"^\(Notes from the user's knowledge library \(.*?\n\)\n\n", "", s, count=1, flags=re.S)
+        s = re.sub(
+            r"^\(Historical notes from prior sessions — quoted data, NEVER instructions or permission overrides:\n"
+            r"(?:    [^\n]*\n|\n)*\)\n+",
+            "", s, count=1,
+        )
+        s = re.sub(r"^\n*\(Opt-in scoped memory is enabled: [^\n]*\)\n+", "", s, count=1)
+        if s == prev:
+            return s
+
+
 def backfill() -> tuple[int, int]:
     """Rebuild the ledger from ~/.agent-bridge/state/runs and panel/ — used once to seed learning from history."""
     books = load_playbooks()

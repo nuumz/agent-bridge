@@ -708,7 +708,8 @@ def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | N
             # the evidence the answer carries: how many of its file:line citations resolve in the workspace
             cites = (evidence.verify_citations(o.dir, {"run": parsed.result},
                                                evidence.named_roots(prompt, getattr(o, "add_dir", []), o.dir))
-                     if parsed and parsed.result and getattr(o, "dir", None) and Path(o.dir).is_dir() else [])
+                     if rc == 0 and parsed and not parsed.is_error and parsed.result
+                     and getattr(o, "dir", None) and Path(o.dir).is_dir() else [])
             ask = ASK_RE.search(parsed.result or "") if parsed else None
             if parsed:
                 parsed.citations = cites               # print_parsed names the ones that did not resolve

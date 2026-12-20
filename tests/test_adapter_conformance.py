@@ -459,6 +459,25 @@ class Conformance(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertEqual(self.resume_lines(p.stderr), [])
 
+    def test_an_incomplete_claude_stream_keeps_session_drops_tool_output_and_skips_citations(self):
+        (self.work / "src").mkdir(exist_ok=True)
+        (self.work / "src" / "retry.py").write_text("a = 1\nb = 2\n")
+        stream = (
+            '{"type":"system","subtype":"init","cwd":"/work","session_id":"fb-claude-mid"}\n'
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Checking retry."},'
+            '{"type":"tool_use","name":"Read","input":{"file_path":"src/retry.py"}}]}}\n'
+            '{"type":"user","message":{"content":[{"type":"tool_result","content":"RAW_TOOL_PAYLOAD src/retry.py:2"}]}}\n'
+        )
+        p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=stream)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("Claude stream incomplete: no result event.", p.stdout)
+        self.assertIn("Checking retry.", p.stdout)
+        self.assertNotIn("RAW_TOOL_PAYLOAD", p.stdout)
+        self.assertEqual(self.resume_lines(p.stderr), [self.resume("fb-claude-mid")])
+        row = self.last_row()
+        self.assertEqual(row["citations_total"], 0)
+        self.assertEqual(row["tool_calls"], 1)
+
     # -- runner.text_call: the one-shot claude call the planner and the judge use
     def text_call(self, tag: str = "plan", **extra: str):
         from bridgelib import ledger, runner
@@ -607,6 +626,18 @@ class Conformance(unittest.TestCase):
                 self.assertEqual(p.returncode, 1, p.stderr)
                 self.assertIn(f"[bridge] error: {said}", p.stderr)
                 self.assertEqual(self.last_row()["error"], said)
+
+    def test_claude_untrusted_settings_banner_is_never_the_error_reason(self):
+        banner = (
+            "Ignoring 4 permissions.allow entries from .claude/settings.local.json: "
+            "this workspace has not been trusted"
+        )
+        failed = "Error: --resume requires a valid session ID"
+        p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1",
+                     FAKEBIN_STDOUT="", FAKEBIN_STDERR=f"{banner}\n{failed}")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn(f"[bridge] error: {failed}", p.stderr)
+        self.assertEqual(self.last_row()["error"], failed)
 
     def test_a_warning_before_the_error_is_never_the_reason(self):
         # Copilot 1.0.119's stderr on a run that ended with a full disk (folder and session id changed)

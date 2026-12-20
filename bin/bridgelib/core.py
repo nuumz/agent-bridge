@@ -308,6 +308,8 @@ CLAUDE_READ_ONLY_BASH = (
     "git ls-files", "git merge-base", "git worktree list", "git remote", "cat", "head", "tail", "sed -n", "wc", "ls",
     "find", "file", "echo", "cd", "pwd", "diff", "tree", "unzip -l", "unzip -p", "jar tf", "javap", "codegraph",
     "rtk read", "rtk wc", "rtk ls", "rtk grep", "rtk find", "rtk cat", "rtk head", "rtk tail",
+    "rtk rg", "rtk git log", "rtk git show", "rtk git grep", "rtk git diff", "rtk git status",
+    "rtk git branch", "rtk git worktree list", "rtk diff", "rtk tree",
 )
 # Read-only bridged Antigravity (`agy` headless `request-review` auto-denies any command not in `permissions.allow`):
 # pre-approve safe search/inspection binaries while hard-denying exec/output flags that could mutate files in sandbox.
@@ -315,9 +317,12 @@ AGY_READ_ONLY_CMDS = (
     "rg", "git log", "git show", "git grep", "git diff", "git status", "git branch", "git rev-parse", "git blame",
     "git ls-files", "ls", "find", "cat", "head", "tail", "wc", "tree", "file",
     "rtk read", "rtk wc", "rtk ls", "rtk grep", "rtk find",
+    "rtk rg", "rtk git log", "rtk git show", "rtk git grep", "rtk git diff", "rtk git status",
+    "rtk git branch", "rtk tree",
 )
 AGY_READ_ONLY_DENY_CMDS = (
     "rg *--pre*", "find *-exec*", "find *-ok*", "find *-delete*", "git *--output*",
+    "rtk rg *--pre*", "rtk find *-exec*", "rtk find *-ok*", "rtk find *-delete*", "rtk git *--output*",
 )
 COMPANY_RESTRICTED_ROOTS = ("appl/Project", "appl/Docs")
 
@@ -383,16 +388,20 @@ LANG_RULE = lang_rule()      # default (user's native language) for callers that
 # write mode (bridge-work / ask-agent -m write): the read-only set plus build/test runners and the non-history git verbs.
 # Never commit/push/tag — those stay in GIT_DENY, the user owns history.
 CLAUDE_WRITE_BASH = CLAUDE_READ_ONLY_BASH + (
-    "mvn", "./mvnw", "gradle", "./gradlew", "bun", "npm test", "npm run", "npx", "pnpm test", "pnpm run", "tsc",
+    "mvn", "./mvnw", "gradle", "./gradlew", "bun", "bunx", "npm test", "npm run", "npx", "pnpm test", "pnpm run", "tsc",
     "pytest", "python -m pytest", "python3 -m pytest", "python3 -m unittest", "ruff", "go test", "go build", "cargo test",
     "cargo build", "make", "git add", "mkdir", "touch", "cp", "mv",
     # the rtk PreToolUse hook rewrites runners before the permission check (`python3 -m pytest` → `rtk pytest`), so the
     # rewritten forms must be allowed too or the peer sees "requires approval" (measured 2026-09-26)
-    "rtk pytest", "rtk tsc", "rtk gradlew", "rtk cargo", "rtk go", "rtk make", "rtk ruff", "rtk npm", "rtk npx", "rtk pnpm",
-    "rtk jest", "rtk vitest", "rtk mypy", "rtk test", "rtk lint", "rtk run",
+    "rtk pytest", "rtk tsc", "rtk mvn", "rtk mvnd", "rtk gradlew", "rtk bun", "rtk bunx", "rtk cargo", "rtk go",
+    "rtk make", "rtk ruff", "rtk npm", "rtk npx", "rtk pnpm", "rtk jest", "rtk vitest", "rtk mypy", "rtk test",
+    "rtk lint", "rtk run", "rtk git add",
 )
 # pre-approved on top of CLAUDE_WRITE_BASH only in a worktree the bridge owns (GIT_DISCARD is denied elsewhere)
-CLAUDE_WORKTREE_BASH = ("git restore", "git checkout --", "git stash list")
+CLAUDE_WORKTREE_BASH = (
+    "git restore", "git checkout --", "git stash list",
+    "rtk git restore", "rtk git checkout --", "rtk git stash list",
+)
 
 
 def bridge_owned(path: str) -> bool:
@@ -417,7 +426,9 @@ def err_summary(err: Path, fallback: str = "") -> str:
     except OSError:
         return fallback
     for ln in lines:
-        if ln and not ln.startswith(("[bridge]", "ask-agent:", "{", "(node:", "Warning:")):
+        if (ln and not ln.startswith(("[bridge]", "ask-agent:", "{", "(node:", "Warning:", "WARN:",
+                                        "DeprecationWarning:"))
+                and not re.match(r"Ignoring \d+ permissions\b", ln)):
             return ln[:240]
     return fallback
 
@@ -490,8 +501,11 @@ def find_bin(name: str, skip_substr: tuple[str, ...] = ()) -> str | None:
     """First executable `name` on PATH whose path does not contain any of `skip_substr`."""
     for d in os.environ.get("PATH", "").split(os.pathsep):
         p = Path(d) / name
-        if p.is_file() and os.access(p, os.X_OK) and not any(s in str(p) for s in skip_substr):
-            return str(p)
+        try:
+            if p.is_file() and os.access(p, os.X_OK) and not any(s in str(p) for s in skip_substr):
+                return str(p)
+        except OSError:
+            continue
     return None
 
 
