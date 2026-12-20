@@ -481,6 +481,7 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
                            (status, body[:400], now(), task["id"])).fetchone()
         if row:
             _finish_task_inbox_in_tx(conn, row["inbox_id"], status)
+            _release_task_build_lease_in_tx(conn, row["id"])
             _log(conn, tid, f"task #{row['id']} {status} by {author}: answered request seq {request['seq']}")
             _closed(conn, row["id"], body, author)
         return
@@ -491,6 +492,7 @@ def _settle_turn(conn: sqlite3.Connection, tid: int, request: sqlite3.Row, autho
                            "status IN ('queued','claimed') RETURNING id, inbox_id", (now(), tid, request["seq"])).fetchone()
         if row:
             _finish_task_inbox_in_tx(conn, row["inbox_id"], "cancelled")
+            _release_task_build_lease_in_tx(conn, row["id"])
             _log(conn, tid, f"task #{row['id']} cancelled: request seq {request['seq']} was closed by {author}")
 
 
@@ -847,14 +849,135 @@ def _log(conn: sqlite3.Connection, tid: int, text: str) -> None:
                  (tid, text, now(), tid))
 
 
-def task_add(conn: sqlite3.Connection, tid: int, title: str, body: str, requester: str, peer: bool,
-             assignee: str = "any", mode: str = "ask", workdir: str | None = None, priority: int = 0,
-             request_seq: int | None = None) -> int:
+BUILD_TASK_RE = re.compile(
+    r"\b(?:build|compile|cargo\s+(?:build|test|check|clippy|run|bench)|mvn\b|mvnw\b|gradle\b|gradlew\b|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test|typecheck|check|lint)|tsc\b|pytest\b|"
+    r"python3?\s+-m\s+unittest|go\s+(?:build|test)|make\b|cmake\b|docker\s+build|"
+    r"blaze\s+(?:build|test)|bazel\s+(?:build|test))\b|(?:รัน|สั่ง)\s*build",
+    re.I,
+)
+_EPHEMERAL_HDR_RE = re.compile(r"^(?:message-id|idempotency-key)\s*:.*$", re.I | re.M)
+
+
+def checkout_key(workdir: str | None) -> str:
+    """Fast pure-filesystem canonical checkout root for `workdir` (each git worktree has its own `.git` entry so
+    isolated worktrees stay distinct, while subdirectories inside one checkout collapse to the same root)."""
+    if not workdir:
+        return ""
+    p = Path(os.path.realpath(os.path.expanduser(str(workdir))))
+    root = next((c for c in (p, *p.parents) if (c / ".git").exists()), p)
+    s = str(root)
+    return s.lower() if sys.platform in ("darwin", "win32") else s
+
+
+def is_heavy_or_build_task(task: dict | sqlite3.Row) -> bool:
+    """True when `task` mutates files (`mode=write`), explicitly requests a repo/build lock, or runs a build/test tool."""
+    mode = (task["mode"] or "ask") if task["mode"] is not None else "ask"
+    if mode == "write":
+        return True
+    body = task["body"] or ""
+    hdr = header(body)
+    if str(hdr.get("build", "")).lower() in ("1", "true", "yes") or str(hdr.get("lock", "")).lower() in ("repo", "exclusive", "true", "1"):
+        return True
+    txt = f"{task['title'] or ''}\n{body}"
+    return bool(BUILD_TASK_RE.search(txt))
+
+
+def task_dedup_sig(topic_id: int, workdir: str | None, mode: str, title: str, body: str) -> str:
+    cleaned = _EPHEMERAL_HDR_RE.sub("", body or "")
+    raw = "\x1f".join((str(int(topic_id)), checkout_key(workdir), mode or "ask", norm(title or ""), norm(cleaned)))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def find_duplicate_open_task(conn: sqlite3.Connection, tid: int, workdir: str | None, mode: str,
+                             title: str, body: str) -> dict | None:
+    sig = task_dedup_sig(tid, workdir, mode, title, body)
+    for r in conn.execute("SELECT * FROM tasks WHERE topic_id=? AND status IN ('queued','claimed') ORDER BY id ASC", (tid,)):
+        if task_dedup_sig(tid, r["dir"], r["mode"], r["title"] or "", r["body"] or "") == sig:
+            return dict(r)
+    return None
+
+
+def _acquire_task_build_lease_in_tx(conn: sqlite3.Connection, task_id: int, workdir: str | None, holder: str,
+                                    mode: str, *, is_heavy: bool = False) -> None:
+    if not workdir or not (mode == "write" or is_heavy):
+        return
+    rk = checkout_key(workdir)
+    if not rk:
+        return
+    t = now()
+    conn.execute("DELETE FROM leases WHERE reason LIKE ?", (f"auto-task#{int(task_id)}:%",))
+    conn.execute(
+        "INSERT INTO leases(repo, path_glob, holder, room, exclusive, reason, created_at, expires_at) "
+        "VALUES(?, '**', ?, '', 1, ?, ?, ?)",
+        (rk, holder, f"auto-task#{int(task_id)}: active {'write' if mode == 'write' else 'build'} run", t, t + LEASE_S),
+    )
+
+
+def _release_task_build_lease_in_tx(conn: sqlite3.Connection, task_id: int | None) -> None:
+    if not task_id:
+        return
+    conn.execute("DELETE FROM leases WHERE reason LIKE ?", (f"auto-task#{int(task_id)}:%",))
+
+
+def task_repo_conflict(conn: sqlite3.Connection, cand: dict | sqlite3.Row, holder: str, *,
+                       active_tasks: list[dict] | None = None, max_per_repo: int = 0) -> str | None:
+    """Return a human-readable reason when `cand` should wait because another active task or lease in the same checkout
+    would cause a duplicate run, concurrent build contention, write race, or exceed `max_per_repo`."""
+    cdir = cand["dir"]
+    rk = checkout_key(cdir)
+    if not rk:
+        return None
+    cid = cand["id"]
+    claimed = (active_tasks if active_tasks is not None
+               else [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE status='claimed'")])
+    same_repo = [
+        a for a in claimed
+        if a.get("id") != cid
+        and not str(a.get("claimed_by") or "").startswith("a2a:")
+        and checkout_key(a.get("dir")) == rk
+    ]
+    cand_heavy = is_heavy_or_build_task(cand)
+    cand_sig = task_dedup_sig(cand["topic_id"], cdir, cand["mode"], cand["title"] or "", cand["body"] or "")
+    for a in same_repo:
+        a_holder = a.get("claimed_by") or "claimed"
+        a_sig = task_dedup_sig(a["topic_id"], a.get("dir"), a["mode"], a.get("title") or "", a.get("body") or "")
+        if a_sig == cand_sig and (cand["request_seq"] is None or cand_heavy):
+            return f"duplicate of running task #{a['id']} ({a_holder}) in {cdir}"
+        if cand["mode"] == "write" or a.get("mode") == "write" or (cand_heavy and is_heavy_or_build_task(a)):
+            return f"repo {cdir} already has an active build/write run (task #{a['id']} by {a_holder})"
+    if max_per_repo > 0 and len(same_repo) >= max_per_repo:
+        holders = ", ".join(f"#{a['id']}({a.get('claimed_by') or 'claimed'})" for a in same_repo)
+        return f"repo {cdir} reached --max-per-repo {max_per_repo} ({holders})"
+    if cand_heavy:
+        t = now()
+        conflicts = _lease_conflicts_locked(conn, rk, ["**"], holder, True, t)
+        if conflicts:
+            c0 = conflicts[0]
+            return f"repo {cdir} is locked by lease #{c0['id']} ({c0['path_glob']}) held by {c0['holder']}"
+    return None
+
+
+def task_add_dedup(conn: sqlite3.Connection, tid: int, title: str, body: str, requester: str, peer: bool,
+                   assignee: str = "any", mode: str = "ask", workdir: str | None = None, priority: int = 0,
+                   request_seq: int | None = None, *, dedup: bool = True) -> tuple[int, bool]:
+    """Like `task_add`, returning `(task_id, deduplicated)`. When `dedup=True`, returns an already queued/claimed
+    identical task on `tid` instead of queuing a duplicate build."""
     _task_checks(conn, tid, peer, mode, workdir, requester)
-    # stored resolved, as a turn's `dir:` is: what a closing answer proves is checked there from another process's cwd
     workdir = str(Path(workdir).expanduser().resolve()) if workdir else workdir
     with tx(conn):
-        return _task_insert(conn, tid, title, body, requester, peer, assignee, mode, workdir, priority, request_seq)
+        if dedup:
+            dup = find_duplicate_open_task(conn, tid, workdir, mode, title, body)
+            if dup is not None:
+                return int(dup["id"]), True
+        return _task_insert(conn, tid, title, body, requester, peer, assignee, mode, workdir, priority, request_seq), False
+
+
+def task_add(conn: sqlite3.Connection, tid: int, title: str, body: str, requester: str, peer: bool,
+             assignee: str = "any", mode: str = "ask", workdir: str | None = None, priority: int = 0,
+             request_seq: int | None = None, *, dedup: bool = False) -> int:
+    return task_add_dedup(conn, tid, title, body, requester, peer, assignee, mode, workdir, priority,
+                          request_seq, dedup=dedup)[0]
 
 
 def _task_checks(conn: sqlite3.Connection, tid: int, peer: bool, mode: str, workdir: str | None, requester: str) -> None:
@@ -904,6 +1027,7 @@ def requeue(conn: sqlite3.Connection, task_id: int, claimed_by: str, pid: int | 
                            "assignee='a2a' THEN 'any' ELSE assignee END WHERE id=? AND status='claimed' AND claimed_by=?",
                            (route, int(busy), now(), route, task_id, claimed_by))
         if cur.rowcount:
+            _release_task_build_lease_in_tx(conn, task_id)
             if pid is not None:
                 conn.execute("DELETE FROM workers WHERE pid=?", (pid,))
             row = conn.execute("SELECT topic_id FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -929,13 +1053,44 @@ def task_claim(conn: sqlite3.Connection, me: str, family: str, task_id: int | No
         held = conn.execute("SELECT id FROM tasks WHERE status='claimed' AND claimed_by=?", (me,)).fetchone()
         if held:
             raise BoardError(f"you already hold task #{held['id']} — finish it (board_task_done) before claiming another")
-        pick = ("SELECT id FROM tasks WHERE status='queued' AND assignee IN (?, 'any') AND id=?" if task_id else
-                "SELECT id FROM tasks WHERE status='queued' AND assignee IN (?, 'any') ORDER BY priority DESC, id ASC LIMIT 1")
-        args = (family, task_id) if task_id else (family,)
-        row = conn.execute(f"UPDATE tasks SET status='claimed', claimed_by=?, claimed_at=?, lease_until=?, updated_at=? "
-                           f"WHERE id=({pick}) RETURNING *", (me, now(), now() + LEASE_S, now(), *args)).fetchone()
+        claimed_rows = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE status='claimed'")]
+        if task_id:
+            cand = conn.execute(
+                "SELECT * FROM tasks WHERE status='queued' AND assignee IN (?, 'any') AND id=?", (family, task_id)
+            ).fetchone()
+            if cand is None:
+                raise BoardError(f"nothing to claim (task #{task_id} is not queued for you)")
+            conflict = task_repo_conflict(conn, cand, me, active_tasks=claimed_rows)
+            if conflict:
+                raise BoardError(f"task #{task_id} waits — {conflict}")
+            chosen_id = int(cand["id"])
+        else:
+            cands = conn.execute(
+                "SELECT * FROM tasks WHERE status='queued' AND assignee IN (?, 'any') ORDER BY priority DESC, id ASC",
+                (family,),
+            ).fetchall()
+            if not cands:
+                raise BoardError("nothing to claim")
+            chosen_id = None
+            first_conflict = None
+            for cand in cands:
+                conflict = task_repo_conflict(conn, cand, me, active_tasks=claimed_rows)
+                if conflict is None:
+                    chosen_id = int(cand["id"])
+                    break
+                if first_conflict is None:
+                    first_conflict = f"task #{cand['id']}: {conflict}"
+            if chosen_id is None:
+                raise BoardError(f"nothing claimable right now — {first_conflict}")
+        row = conn.execute(
+            "UPDATE tasks SET status='claimed', claimed_by=?, claimed_at=?, lease_until=?, updated_at=? "
+            "WHERE id=? AND status='queued' RETURNING *",
+            (me, now(), now() + LEASE_S, now(), chosen_id),
+        ).fetchone()
         if row is None:
             raise BoardError("nothing to claim" + (f" (task #{task_id} is not queued for you)" if task_id else ""))
+        _acquire_task_build_lease_in_tx(conn, int(row["id"]), row["dir"], me, row["mode"],
+                                        is_heavy=is_heavy_or_build_task(row))
         _log(conn, row["topic_id"], f"task #{row['id']} claimed by {me}")
     return dict(row)
 
@@ -961,6 +1116,7 @@ def _finish(conn, task_id: int, me: str, result: str, status: str, force: bool =
                        (status, result, now(), task_id, *(() if force else (me,)))).fetchone()
     if row:
         _finish_task_inbox_in_tx(conn, row["inbox_id"], status)
+        _release_task_build_lease_in_tx(conn, task_id)
         _log(conn, row["topic_id"], f"task #{task_id} {status} by {me}: {result[:400]}")
         _closed(conn, task_id, result)
     return row
@@ -1008,6 +1164,7 @@ def task_fail(conn: sqlite3.Connection, task_id: int, author: str, why: str) -> 
                                "AND status IN ('queued','claimed')", (why[:4000], now(), task_id))
             if cur.rowcount:
                 _finish_task_inbox_in_tx(conn, row["inbox_id"], "failed")
+                _release_task_build_lease_in_tx(conn, task_id)
                 _log(conn, row["topic_id"], f"task #{task_id} failed: {why[:400]}")
     finally:
         _NO_RUN.discard(task_id)
@@ -1044,6 +1201,7 @@ def task_cancel(conn: sqlite3.Connection, task_id: int, who: str) -> None:
         if row is None:
             raise BoardError(f"task #{task_id} is not open")
         _finish_task_inbox_in_tx(conn, row["inbox_id"], "cancelled")
+        _release_task_build_lease_in_tx(conn, task_id)
         _log(conn, row["topic_id"], f"task #{task_id} cancelled by {who}")
 
 

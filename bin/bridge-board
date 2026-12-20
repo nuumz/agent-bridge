@@ -149,7 +149,9 @@ TOOLS = [
          "assignee": {"type": "string", "description": "cursor | claude | copilot | codex | agy | a2a | any", "default": "any"},
          "mode": {"type": "string", "enum": ["ask", "plan", "write"], "default": "ask"},
          "dir": {"type": "string", "description": "workspace directory for the task"},
-         "priority": {"type": "integer", "default": 0}}}},
+         "priority": {"type": "integer", "default": 0},
+         "allow_duplicate": {"type": "boolean", "default": False,
+                             "description": "queue even if an identical task is already queued/running on this topic"}}}},
     {"name": "board_task_claim", "description": "Atomically claim the next queued task assigned to you or 'any' "
      "(or a specific task_id). One claimed task at a time; finish it with board_task_done.",
      "inputSchema": {"type": "object", "properties": {"task_id": {"type": "integer"}}}},
@@ -379,10 +381,14 @@ class Server:
                         "board_wait (mention) on the topic, and carry on with what does not depend on it"}
 
     def board_task_add(self, title: str, body: str, topic: str = "tasks", assignee: str = "any", mode: str = "ask",
-                       dir: str | None = None, priority: int = 0) -> dict:  # noqa: A002 — MCP argument name
+                       dir: str | None = None, priority: int = 0,  # noqa: A002 — MCP argument name
+                       allow_duplicate: bool = False) -> dict:
         tid = B.topic_id(self.conn, topic, self.creator())
-        return {"task_id": B.task_add(self.conn, tid, title, body, self.me, self.peer, assignee, mode, dir, priority),
-                "note": "queued; a human must run `bridge-board dispatch` for it to start"}
+        task_id, deduped = B.task_add_dedup(self.conn, tid, title, body, self.me, self.peer, assignee, mode, dir,
+                                            priority, dedup=not allow_duplicate)
+        note = ("deduplicated: identical task is already queued or running"
+                if deduped else "queued; a human must run `bridge-board dispatch` for it to start")
+        return {"task_id": task_id, "deduplicated": deduped, "note": note}
 
     def board_task_claim(self, task_id: int | None = None) -> dict:
         return B.task_claim(self.conn, self.me, self.family, task_id)
@@ -971,6 +977,13 @@ def _handle_dispatch_inbox(conn, o, live: list[dict], busy_families: set[str], f
     return remaining_live
 
 
+def _system_load1() -> float:
+    try:
+        return float(os.getloadavg()[0])
+    except (AttributeError, OSError):
+        return 0.0
+
+
 def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent: str) -> list[str]:
     B.sweep(conn)
     live = [dict(r) for r in B.live_workers(conn)]
@@ -980,6 +993,9 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
     started, waiting, claimed_nodes = [], [], set()
     live = _handle_dispatch_inbox(conn, o, live, busy_families, families, write_dirs, waiting)
     paused_fams = {f for f in families if B.actor_paused(conn, f)}
+    max_per_repo = int(getattr(o, "max_per_repo", 0) or 0)
+    max_load = float(getattr(o, "max_load", 0.0) or 0.0)
+    active_claimed = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE status='claimed'")]
     for t in conn.execute("SELECT t.*, p.name AS topic FROM tasks t JOIN topics p ON p.id=t.topic_id "
                           "WHERE t.status='queued' ORDER BY t.priority DESC, t.id").fetchall():
         if len(live) + len(started) >= o.max_agents:
@@ -1060,6 +1076,20 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
             # its session is in use — two runs resumed from one session would fork it and lose a turn
             waiting.append(f"task #{t['id']}: a {fam} turn of {t['topic']} is starting (one session per thread)")
             continue
+        if not remote:
+            local_running = (sum(1 for r in live if r.get("family") != "a2a")
+                             + sum(1 for s in started if "→a2a" not in s))
+            if max_load > 0 and local_running >= 1:
+                load1 = _system_load1()
+                if load1 >= max_load:
+                    waiting.append(f"task #{t['id']}: system load {load1:.1f} >= --max-load {max_load:.1f} "
+                                   f"with {local_running} active local run(s) — throttling parallel work")
+                    continue
+            repo_conflict = B.task_repo_conflict(conn, t_dict, identity, active_tasks=active_claimed,
+                                                 max_per_repo=max_per_repo)
+            if repo_conflict:
+                waiting.append(f"task #{t['id']}: {repo_conflict}")
+                continue
         node = nodes[0] if remote else None                  # the identity stays a2a:task<N>; the row names the node
         if remote and node:
             # G5 per-repo remote egress gate: if policy.json denies sending this repo to `node`, never claim it on `a2a`
@@ -1078,13 +1108,18 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
             conn.execute("UPDATE tasks SET status='claimed', claimed_by=?, claimed_at=?, lease_until=?, updated_at=?, "
                          "node=? WHERE id=? AND status='queued'",
                          (identity, B.now(), B.now() + B.LEASE_S, B.now(), node, t["id"]))
+            if not remote and t["dir"]:
+                B._acquire_task_build_lease_in_tx(conn, int(t["id"]), t["dir"], identity, t["mode"],
+                                                  is_heavy=B.is_heavy_or_build_task(t_dict))
             B._log(conn, t["topic_id"], f"task #{t['id']} dispatched to {identity}" + (f" on {node}" if node else "")
                    + f" ({route_why}) in {workdir}")
+        active_claimed.append({**t_dict, "status": "claimed", "claimed_by": identity})
         B.touch_wakeup()
         owner = remote and t["route"] == "owner"
         prompt = owner_prompt(t_dict, workdir) if owner else task_prompt(t_dict, identity, remote, conn=conn)
         if prompt is None:              # the named files cannot be sent (missing, a symlink, too large): it stays here
             B.requeue(conn, t["id"], identity, None, "local")
+            active_claimed = [a for a in active_claimed if a.get("id") != t["id"]]
             waiting.append(f"task #{t['id']}: its files: cannot be sent to a remote — it runs here (route=local)")
             continue
         # other messages never leave the machine; a resumed A2A thread has its own history, and the topic holds every
@@ -1117,6 +1152,7 @@ def dispatch_once(conn, o, families: list[str], write_dirs: list[str], ask_agent
             # left for the sweep to re-queue every lease, and the other queued tasks still get their turn
             why = f"dispatch could not start {fam}: {type(exc).__name__}: {exc}"
             B.task_fail(conn, t["id"], identity, why)
+            active_claimed = [a for a in active_claimed if a.get("id") != t["id"]]
             waiting.append(f"task #{t['id']}: {why} — closed failed")
             continue
         if node:
@@ -1160,9 +1196,14 @@ def main() -> int:
     p = t.add_parser("add"); p.add_argument("title"); p.add_argument("-b", "--body", default=""); p.add_argument("-t", "--topic", default="tasks")
     p.add_argument("-a", "--assignee", default="any"); p.add_argument("-m", "--mode", default="ask", choices=B.TASK_MODES)
     p.add_argument("-d", "--dir"); p.add_argument("-p", "--priority", type=int, default=0)
+    p.add_argument("--allow-duplicate", action="store_true", help="queue even if an identical open task already exists")
     t.add_parser("list")
     p = t.add_parser("cancel"); p.add_argument("id", type=int)
     p = sub.add_parser("dispatch"); p.add_argument("--max-agents", type=int, default=2)
+    p.add_argument("--max-per-repo", type=int, default=0,
+                   help="optional cap on concurrent local runs of any kind per checkout (0 = serialize builds/writes & duplicates only)")
+    p.add_argument("--max-load", type=float, default=round((os.cpu_count() or 4) * 1.25, 1),
+                   help="throttle starting a 2nd+ parallel local agent when 1m CPU load >= N (0 = disable load throttle)")
     p.add_argument("--agents", help="families to run, comma-separated (default: every enabled one; a2a when "
                                     "a remote is configured or AGENT_BRIDGE_A2A_URL is set; a task that already "
                                     "crossed never crosses again, one the user did not queue is judged first)")
@@ -1282,8 +1323,11 @@ def main() -> int:
                       f"{o.days} days")
         elif o.cmd == "task":
             if o.tcmd == "add":
-                print("task", B.task_add(conn, B.topic_id(conn, o.topic, None if peer else me), o.title, o.body, me, peer,
-                                         o.assignee, o.mode, o.dir, o.priority))
+                tid_out, deduped = B.task_add_dedup(
+                    conn, B.topic_id(conn, o.topic, None if peer else me), o.title, o.body, me, peer,
+                    o.assignee, o.mode, o.dir, o.priority, dedup=not o.allow_duplicate,
+                )
+                print("task", tid_out, "(deduplicated)" if deduped else "")
             elif o.tcmd == "list":
                 for r in conn.execute("SELECT t.id, p.name AS topic, t.status, t.assignee, t.mode, t.origin, t.claimed_by, t.title "
                                       "FROM tasks t JOIN topics p ON p.id=t.topic_id ORDER BY t.id"):

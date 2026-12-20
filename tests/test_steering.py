@@ -272,6 +272,8 @@ class SteeringDispatchTests(Board):
             started2 = board.dispatch_once(self.conn, o, ["claude"], [work], "/bin/ask-agent")
         self.assertIn("pass --include-peer-tasks", err_buf2.getvalue())
         self.assertEqual(started2, [f"#{t_explicit}→claude"])
+        boardlib.task_done(self.conn, f"agy:task{t_any}", t_any, "done", "done")
+        boardlib.task_done(self.conn, f"claude:task{t_explicit}", t_explicit, "done", "done")
         self.assertEqual(self.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (peer_item["id"],)).fetchone()["status"],
                          "queued")
         boardlib.inbox_control(self.conn, "cancel", actor="claude", item_id=peer_item["id"])
