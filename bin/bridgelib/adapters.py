@@ -607,8 +607,12 @@ class Copilot(Adapter):
         ]
         roots = [cwd, *((cwd / Path(d).expanduser()).resolve() for d in o.add_dir), *self._own_instructions(o)]
         outside = " (outside file access — rerun with -d <repo root> or --add-dir to let the CLI read it)"
+        # `copilot instruction list` shows the repo-root files already in the context; a re-read only re-pays them.
+        loaded = " (already in your context as repository instructions — do not re-read)"
+        auto = {root / n for n in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")} if root else set()
         inventory = "\n".join(
-            f"- {p}" + ("" if any(p.is_relative_to(r) for r in roots) else outside) for p in instructions
+            f"- {p}" + (outside if not any(p.is_relative_to(r) for r in roots) else loaded if p in auto else "")
+            for p in instructions
         ) or "- no repo-level instruction file found"
         access = ", ".join(str(r) for r in roots)
         mode = (
@@ -625,7 +629,7 @@ class Copilot(Adapter):
             f"(Bridge workspace bootstrap\nWorking directory: {cwd}\n"
             f"Repository root: {root or '(not a git checkout)'}\n"
             f"File access roots (not a grant beyond CLI permissions): {access}\n"
-            f"Existing instruction files to check before work:\n{inventory}\n"
+            f"Existing instruction files (read an unmarked one before work):\n{inventory}\n"
             "Copilot discovers personal instructions and skills itself; also follow applicable path-scoped repo rules. "
             "This inventory is not proof they loaded. Do not create or copy instructions, or build a knowledge graph "
             "just to prepare the workspace unless the task requests it; do not load the graphify skill (no graph is "

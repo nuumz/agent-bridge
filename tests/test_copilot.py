@@ -227,6 +227,23 @@ class CopilotRuntime(unittest.TestCase):
         self.assertNotIn("outside file access", local)
         self.assertNotIn("outside file access", granted)
 
+    def test_bootstrap_marks_root_rules_the_cli_already_loaded_so_they_are_not_re_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".git").mkdir()
+            (root / "CLAUDE.md").write_text("rules\n")
+            (root / "GEMINI.md").write_text("other cli\n")
+            (root / "pkg").mkdir()
+            (root / "pkg" / "AGENTS.md").write_text("nested\n")
+            prompt = Copilot().preamble(self.opts(dir=str(root)))
+            nested = Copilot().preamble(self.opts(dir=str(root / "pkg")))
+        def line(text, path):
+            return next(ln for ln in text.splitlines() if ln.startswith(f"- {path}"))
+        self.assertIn("do not re-read", line(prompt, root / "CLAUDE.md"))
+        self.assertNotIn("do not re-read", line(prompt, root / "GEMINI.md"))
+        self.assertNotIn("do not re-read", line(nested, root / "pkg" / "AGENTS.md"))
+        self.assertIn("outside file access", line(nested, root / "CLAUDE.md"))
+
     def test_non_repo_workspace_is_not_reported_as_a_git_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             prompt = Copilot().preamble(self.opts(dir=tmp))

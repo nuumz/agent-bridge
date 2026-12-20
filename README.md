@@ -148,7 +148,9 @@ prints nothing when nothing is waiting, and it quotes a peer's question as data,
 Start in the target repo (`-d`), not the bridge installation directory. A Copilot run gets a workspace bootstrap
 in its saved prompt: the actual working directory, nearest repo root, existing root-to-cwd instruction files,
 explicit access roots and the mode's tool limits. Copilot still discovers personal instructions and skills itself;
-the inventory does not prove instructions loaded. Check discovery locally with `copilot -C <repo> instruction list`
+repo-root `AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` inside an access root are marked as already
+loaded (the CLI lists them as repository instructions) so the peer does not re-read them; for the rest the inventory
+does not prove instructions loaded. Check discovery locally with `copilot -C <repo> instruction list`
 on CLI versions supporting that command. No generated context directory, automatic folder trust or global path
 permission is added. In read-only runs (`ask`/`plan`) the git repo of each absolute path the prompt cites under HOME
 is granted automatically and printed as `[bridge] add-dir (cited in prompt)`. For write runs, non-git directories and
