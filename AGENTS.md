@@ -1,8 +1,9 @@
 # agent-bridge — notes for coding agents working in this repository
 
 You are editing the bridge itself, not using it. Read [README.md](README.md) for what the commands do,
-[SHARED-RULES.md](SHARED-RULES.md) for the protocol they implement, and [CONTRIBUTING.md](CONTRIBUTING.md) for the
-change checklist. This file is the short version.
+query `bridge-plan guide` / MCP `board_guide` (`--section` / `--search`) for targeted slices of
+[SHARED-RULES.md](SHARED-RULES.md) instead of reading the whole file upfront, and check [CONTRIBUTING.md](CONTRIBUTING.md)
+for the change checklist. This file is the short version.
 
 ## Layout
 

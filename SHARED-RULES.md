@@ -8,6 +8,12 @@ Owner-facing docs are in English; user-facing replies follow each agent's own la
 (playbooks, session cards under `panel/<name>/agreement.md` or `work/<name>/agreement.md`, work/fix pipelines).
 `routine` / `confirm` / `negotiate` are **session depth**, not a third agreement tier.
 
+> **For coding agents — query, don't preload:** Do not read this entire file into context. Use MCP
+> `board_guide(topic=..., task=..., dir=..., section=..., search=...)` or CLI
+> `bridge-plan guide [topic] [--task "..."] [-d DIR] [--section S] [--search Q]` for compact (~150–600 token)
+> rules, live roles/playbooks, task routing, and exact `### N.M` slices of this document.
+> Dated probe logs and cost measurements live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## 1. Peers
 
 | Agent | Binary | Invoked as | Strengths to route to it |
@@ -16,7 +22,7 @@ Owner-facing docs are in English; user-facing replies follow each agent's own la
 | Cursor Agent | `cursor-agent` | `ask-cursor` | Second opinion from another model family (the bridge starts it on `auto`; `-M` picks a model), isolated worktree runs |
 | Copilot CLI | `copilot` (`@github/copilot`) | `ask-copilot` | Bounded analysis/review, targeted implementation and improvements via `bridge-work`, GitHub-native tasks |
 | Codex CLI | `codex` (`@openai/codex`) | `ask-codex` | A third model family for a second opinion; sandboxed read-only analysis (`codex exec --sandbox read-only`, no network); not yet verified on a real CLI (§2) |
-| Antigravity CLI | `agy` (Google Antigravity) | `ask-agy` | Google Gemini/Antigravity model family; `--sandbox` + per-run `--settings` (`toolPermission: request-review`, `allowNonWorkspaceAccess: false`, `permissions.deny` verified on `agy 1.5.22`; `-m write` refuses dirty checkout exit 6; `bridge-sync` registers `bridge` MCP via `agy mcp add`) |
+| Antigravity CLI | `agy` (Google Antigravity) | `ask-agy` | Google Gemini/Antigravity model family; live web research & primary-doc synthesis (`--research` → `-m plan --role web-researcher --depth deep`, `gemini-4-neon-high`, `read_url(*)` + safe read-only search commands `rg`/`find`/`git grep`); `--sandbox` + per-run `--settings` (`toolPermission: request-review`, `allowNonWorkspaceAccess: false`, `permissions.deny` verified on `agy 1.5.32`; `-m write` refuses dirty checkout exit 6; `bridge-sync` registers `bridge` MCP via `agy mcp add`) |
 | A2A remote | `bridge-a2a` (the bridge's own client, to any Agent2Agent server — another bridge, or anything that serves an agent card) | `ask-agent a2a` | An agent on another machine: a second bridge's peers, or a non-bridge A2A agent; its own rails apply there (`docs/PROTOCOL.md` §10.4, SECURITY.md) |
 
 `ask-agent --list` shows which peers are installed and logged in (version column: what `--version` says, or
@@ -26,10 +32,12 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 
 ## 2. Bridge command
 
+### 2.1 Synopsis & flags
+
 ```bash
 ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--role ROLE] [--allow-fetch] [--scoped] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
-          [--deny tool]... [-c | --session id] [--effort LEVEL] [--max-budget USD] [--schema JSON|FILE]
+          [--research] [--role ROLE] [--allow-fetch] [--scoped] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
+          [--deny tool]... [-c | --session id] [--depth deep|standard] [--effort LEVEL] [--max-budget USD] [--schema JSON|FILE]
           [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
 ```
@@ -45,8 +53,17 @@ CLI: no prose around it, so no `[[ASK]]` line either. A relative FILE is read fr
 
 `--role ROLE` injects the persona prompt and default model (`-M` overrides) from `~/.agent-bridge/roles/<ROLE>.md`
 and records `role` in the ledger and `Conv` state. `--allow-fetch` is explicit opt-in for read-only web research on
-`agy` (`read_url(*)` removed from `permissions.deny`; denied by default everywhere, and refused with `-m write`,
-`--text`, or untrusted dispatched runs). `--conv-auto` resumes a prior `conv/<name>` thread only on a
+`agy` (`read_url(*)` moved from `permissions.deny` to `permissions.allow`; denied by default everywhere, and refused
+with `-m write`, `--text`, or untrusted dispatched runs). `--research` selects the read-only research / search +
+structured summary profile (`-m plan --depth deep`; on `agy` also `--role web-researcher` and `--allow-fetch` when
+`policy.json` permits and `-d` is outside company-restricted roots `~/appl/Project` and `~/appl/Docs`; refused with
+`-m write` or `--text`). Plain `ask-agent agy` calls whose prompt requests external research or search + summary
+auto-upgrade to `-m plan --depth deep` (and `--role web-researcher --allow-fetch` for web research outside
+company-restricted roots; `--scoped` opts out into strict offline ask without shell command allows).
+**Choosing `agy` modes from Claude Code (`peer-ask` / `ask-agy`):** external/web/paper/doc research & synthesis →
+`ask-agy --research "<prompt>"`; local codebase search + structured summary → `ask-agy -m plan --depth deep "<prompt>"`;
+focused code/diff review → `ask-agy -m ask --depth deep "<prompt>"`; isolated worktree edits → `ask-agy -m write`.
+`--conv-auto` resumes a prior `conv/<name>` thread only on a
 high-confidence match: same directory, a saved session for this peer, touched within the last hour
 (`runner.CONV_RESUME_WINDOW`), and the same kind or a score >= 70 (printing `[bridge] conv=auto → resuming '<name>'
 (<reasons>)`; otherwise it starts a new named thread). `bridge-plan` adds `--conv` to a direct command only for such a
@@ -77,9 +94,11 @@ Long threads compact themselves once `transcript.md` passes `AGENT_BRIDGE_COMPAC
 settled turns move verbatim to `transcript.archive.md`, the first turn is kept in `origin_turn1.md`, and one
 `checkpoint.md` section (replaced each time, never stacked) plus the last 4 turns stay in the transcript.
 
+### 2.2 Text-only & scoped profiles
+
 `--text` (claude, `-m ask|plan`): a text-only one-shot for a prompt that carries all its data — no tools, no user
 settings / CLAUDE.md / hooks / plugins, no MCP server, no skill, no saved session, no preamble (implies `--no-board`;
-refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). About 3k tokens of system prompt instead of ~33k.
+refused with `-m write`, `-w`, `--conv`, `--session`, `-c`: exit 2). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for token savings.
 
 A dispatched read-only Claude task (`bridge-board dispatch`, `-m ask|plan`, board on — an A2A request included), or any
 read-only Claude run opted in with `--scoped` (`ask-agent --scoped`, `bridge-panel run --scoped`, or `scoped: true` in a
@@ -88,13 +107,14 @@ with the read tools only (`--tools Read,Grep,Glob,Bash`), the board as its only 
 `--mcp-config` under `--no-board`), no
 skill or slash command, and reads confined to the workspace and `--add-dir` (`--settings`
 `permissions.blockReadsOutsideWorkingDirectories`: the pre-approved `cat` / `head` / `rg` refuse a path outside them);
-the user's settings and hooks stay. About 18k tokens on its first turn instead of ~35k. A `--conv` thread that ran
+the user's settings and hooks stay. A `--conv` thread that ran
 `--scoped` keeps `--scoped` across follow-up turns and `resume` commands (and `--conv-auto` matches only threads with
 the same profile) so a continuation never switches tool catalog mid-thread.
 Each dispatched task opens a fresh peer session chosen for the task (family, model, role). It never resumes an
-earlier task's session: the board thread carries the continuity. A resume after the prompt cache expires costs more than
-a new start. `--conv` / `--session` are for one conversation continued within minutes, when a multi-turn job needs it
-(user, 2026-12-08).
+earlier task's session: the board thread carries the continuity. `--conv` / `--session` are for one conversation
+continued within minutes, when a multi-turn job needs it (user, 2026-12-08).
+
+### 2.3 Exit codes & resume handles
 
 Exit codes: 0 ok · 1 peer error · 2 usage · 3 hop guard · 4 disabled · 5 peer asked back · 6 cursor/codex/agy write refused ·
 **7 peer out of quota** · **8 the judge denied a dispatched write task (failed) or a crossing (re-queued local)** · **9 policy.json denied the run** · 75 / 76 (`a2a`, a dispatched run) the remote refused admission as busy / not
@@ -109,6 +129,8 @@ an error, a failed narration recovery) also prints `[bridge] resume: ask-agent <
 success. `<peer>` is the adapter that ran; `-d` is the dir it ran in (Claude and Cursor keep sessions per working dir),
 `-m` its mode when not `ask`. A run killed by a signal to `ask-agent` itself has no partial output to read, and a
 `--text` run saves no session: neither gets a line.
+
+### 2.4 Policy judge
 
 **Policy judge** (`bridgelib/judge.py`, [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md) §5.4) — on text the caller did
 not write, before it runs. A `claude --text` call (runner.text_call, an empty temp dir, 120 s) answers yes / no /
@@ -136,6 +158,8 @@ re-queue) is not judged again; a write to a remote is judged every time, by chec
 denies like an unsafe answer: the item stays `denied` until `item set`. The judge only takes permission away — the
 deny lists stay the boundary.
 
+### 2.5 Mode, quota & environment invariants
+
 - **Default mode is `ask` — read-only.** `plan` is read-only too. Only `-m write` may touch files.
   **A write run in your checkout cannot move or discard your uncommitted work**: `git restore` / `checkout` / `switch` /
   `stash` / `reset` / `clean` are denied there on every peer (Claude and Copilot by their deny lists, Cursor by a
@@ -151,16 +175,13 @@ deny lists stay the boundary.
   `~/.agent-bridge/state/runs/`. Resume with `--session <id>` (`--chat` is an alias) or `-c` for the peer's latest.
 - **Quota fail-fast.** A run whose peer reports an exhausted plan (Cursor "out of usage", Copilot "exceeded your monthly
   quota") exits 7 and marks the peer in `~/.agent-bridge/state/quota/<peer>.json`; for 30 min every run of that peer exits 7
-  at once without spawning anything (`--list` shows the mark, `--ignore-quota` overrides). Added 2026-09-26 after 24
-  runs in three days died on the same message while their panel leaders were paid in full.
+  at once without spawning anything (`--list` shows the mark, `--ignore-quota` overrides).
 - **Read-only Claude is pre-approved for read-only shell.** Headless `-p` cannot ask, so `-m ask|plan` passes
   `--allowed-tools` for `rg`, `git log/show/grep/diff/status/blame/…`, `cat/head/tail/sed -n`, `find/ls/wc`, `unzip -l|-p`,
-  `javap`, `rtk read/wc/ls/grep` (list `CLAUDE_READ_ONLY_BASH` in `ask-agent`), and the prompt gets a preamble asking for
-  one simple command per call — 363 of 446 denials measured on 2026-09-26 were `for` loops, `VAR=…;` prefixes and
-  heredocs the permission matcher cannot split. Builds (`mvn`) and `python3` stay denied in read-only runs. So does
-  `git -C` (an option form puts the verb after the prefix a deny rule reads), and the preamble says so: git runs from
-  the working directory only, another repo's status or diff is named as not inspected, and a board turn that needs it
-  is answered `blocked` — an A2A task in the operator's `--dir` burned 7 calls on `git -C` forms (2026-12-10).
+  `javap`, `rtk read/wc/ls/grep` (`CLAUDE_READ_ONLY_BASH` in `bridgelib/core.py`), and the prompt gets a preamble asking
+  for one simple command per call (no `for` loops, `VAR=…;` prefixes, or heredocs). Builds (`mvn`), `python3`, and
+  `git -C` stay denied in read-only runs: git runs from the working directory only; another repo's status or diff is named
+  as not inspected, and a board turn that needs it is answered `blocked` (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - Long prompts can be piped on stdin. `--dry-run` prints the resolved command line without running anything.
 - The peer runs with the caller's environment **minus the caller's session identity** (`CLAUDE_CODE_*`, `CLAUDECODE`,
   `CLAUDE_SESSION_*`, plus Antigravity's per-session `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_LS_ADDRESS`,
@@ -171,26 +192,30 @@ deny lists stay the boundary.
 - Default timeout 900 s; on expiry (or SIGTERM/SIGINT/SIGHUP to `ask-agent`) the peer's whole process group is killed —
   its tool/MCP children included — and the stderr tail is surfaced.
 
+### 2.6 Per-CLI option matrix
+
 How the common options map onto each CLI:
 
-| Option | claude | cursor | copilot | codex |
-|---|---|---|---|---|
-| `-m ask` / `plan` | `--permission-mode plan` | default agent mode + temporary global `Write(**)` + `Shell(git commit)`/`push`/`tag` deny (decision 2026-09-12; `-m write` refuses with exit 6 while held) / `--mode plan` | `--deny-tool=write` + `--deny-tool=shell(git commit)` … and no shell deny: the CLI's own read-only check runs `git log`/`show`/`diff`/`grep -n`/`status`/`blame`, `cat`, `sed -n`, and with `--no-ask-user` refuses what it would ask about — `git log --output=`, `git grep -O`, `rg --pre`, `find -exec`, `git -c`, `git -C`, a redirect (measured on 1.0.112, 2026-11-16). No allow rule: `shell(git log)` would let `--output=` write; `--excluded-tools=task`: its built-in sub-agents outlived the caller's `-t` (measured on 1.0.119, 2026-12-03) | `exec --sandbox read-only` (no file writes, no network; read-only shell works) |
-| `-m write` | `--permission-mode acceptEdits` (+ `--disallowed-tools Bash(git restore:*)…` outside a bridge-owned worktree) | `--force` + a temporary global deny `Shell(git commit)`/`push`/`tag` (+ `restore`/`checkout`/… outside a bridge-owned worktree) | `--allow-all-tools` + `--deny-tool=shell(git commit)` … (+ `shell(git restore)`… outside a bridge-owned worktree) + `--excluded-tools=task`, as in every mode | `exec --sandbox workspace-write` (no network; `restore`/`checkout`/… are prompt-only outside a bridge-owned worktree — no deny flag) |
-| git commit/push/tag denied by | `--disallowed-tools Bash(git commit:*)…` + PreToolUse hook | `permissions.deny` in `~/.cursor/cli-config.json` (an ask, plan or write run holds the three entries and their `git -C` / `-c` / `--git-dir` / `--work-tree` forms for its duration) | `--deny-tool=shell(git …)` in every mode; a write run also denies the `git -C` / `-c` / `--git-dir` / `--work-tree` forms, in a bridge-owned worktree too (a read-only run leaves `git -C` to the read-only check, which refuses it even for a read; the preamble says so) | the sandbox: Codex keeps `<root>/.git` of every writable root read-only in `workspace-write` (protected metadata paths `.git`, `.agents`, `.codex`, `.aws` in codex-rs `protocol/src/permissions.rs`), so a commit cannot land; `push` has no network |
-| `-M model` | `--model` | `--model` (always passed: `auto` unless `-M`, so the app's last pick in cli-config.json never leaks in) | `--model=` | `--model` |
-| `--depth deep` (default: the playbook's `depth:` for the run's kind — `review-change`, `defect-root-cause`, `design-decision`, `spec-vs-code`, `analyze-decide-fix`; a `--conv` thread that ran deep stays deep until a run with `--kind` sets its depth; `--session` / `-c` alone carry no depth, so pass `--depth` or `--kind`; `--depth standard` turns it off for one run) | peer default | peer default | `--model=<id> --reasoning-effort=<level>` from `AGENT_BRIDGE_COPILOT_DEEP` (`model:effort`, default `gpt-6.2-sol:high`); `-M` wins. Any other run passes no `--model`, so the CLI's own default applies (`auto` refuses an effort flag) | peer default |
-| `--effort` / `--max-budget` / `--schema` | `--effort` / `--max-budget-usd` / `--json-schema` (measured on 2.1.340, 2026-12-11) | refused, exit 2 | refused, exit 2 (a deep run sets its effort from `--depth`) | refused, exit 2 |
-| `--session id` / `-c` | `--resume id --fork-session` / `--continue --fork-session` (the peer never writes into the session it resumes — with `-c` in your own directory that is yours) | `--resume id` / `--continue` | `--resume=id` / `--continue` | `exec … resume <thread_id>` / `exec … resume --last` (the exec-level flags stay before `resume`: `--sandbox`, `--cd`, `-c` are not global there). Codex has no fork flag: `-c` appends to the newest Codex session on the machine, which may be your own interactive one — prefer `--session <thread_id>` |
-| `-w [name]` | `--worktree [name]` → `<repo>/.claude/worktrees/<name>` (locked) | `--worktree [name]` → `~/.cursor/worktrees/<repo>/<name>` | not supported (use `git worktree add` + `-d`) | not supported (use `git worktree add` + `-d`) |
-| `--add-dir` | `--add-dir` | `--add-dir` | `--add-dir=` | not passed: an extra root would be *writable* in `workspace-write`, and the read-only sandbox reads the disk without a grant |
-| board MCP | `--allowed-tools mcp__bridge` (registered user-scope by `bridge-sync`) | `--approve-mcps` (`~/.cursor/mcp.json` by `bridge-sync`) | `--additional-mcp-config` with `bridge` (env `AGENT_BRIDGE_AGENT=copilot`, `AGENT_BRIDGE_HOP=1`) + `--allow-tool=bridge` on the run itself — nothing is written to `~/.copilot`; every other MCP server (the built-in GitHub one, each in `~/.copilot/mcp-config.json`; a malformed or invalid config file emits `[bridge] warning:` on stderr) is disabled for the run | `-c mcp_servers.bridge.command=… -c …args=["serve"] -c …env={AGENT_BRIDGE_AGENT="codex", AGENT_BRIDGE_HOP="1"}` on the run itself — nothing is written to `~/.codex/config.toml`; the marker makes a server that cannot find the run's pid `codex@hop`, never `codex@primary` |
-| output parsed from | `--output-format stream-json --verbose` (last line = `result`: `result`, `session_id`, `usage`; earlier lines feed `bridge-watch`) | `--output-format stream-json` (`assistant` chunks, `result`) | `--output-format json` JSONL (`assistant.message` content, `result.sessionId` + `usage.premiumRequests`/`totalApiDurationMs`; `EDITED=` in the bridge line when `codeChanges.filesModified` is non-empty); `--usage-output-file <log>.usage.json` gives the session's `tokens_session_in`/`_out` and the `model` that ran (`currentModel`) | `exec --json` JSONL (`thread.started.thread_id` = the session; `item.completed` items: `agent_message.text` is the answer, `command_execution` / `mcp_tool_call` the tool calls, `file_change.changes` → `EDITED=`; `turn.completed.usage` the tokens; a `turn.failed` / `error` message is the error line; no `turn.completed` = incomplete, not a success) |
+| Option | claude | cursor | copilot | codex | agy |
+|---|---|---|---|---|---|
+| `-m ask` / `plan` | `--permission-mode plan` | default agent mode + temporary global `Write(**)` + `Shell(git commit)`/`push`/`tag` deny (`-m write` refuses exit 6 while held) / `--mode plan` | `--deny-tool=write` + `--deny-tool=shell(git commit)` …; CLI read-only check approves `git log`/`show`/`diff`/`grep -n`/`status`/`blame`, `cat`, `sed -n` and refuses `--output=`, `-O`, `rg --pre`, `find -exec`, `-c`, `-C`, redirects (`--excluded-tools=task`) | `exec --sandbox read-only` (no writes, no network) | `--sandbox` + per-run `--settings` (`toolPermission: request-review`, `allowNonWorkspaceAccess: false`, `write_file(*)` denied, safe `AGY_READ_ONLY_CMDS` in `allow`; `--mode plan` for `plan`/`--research`, `read_url(*)` in `allow` only with `--allow-fetch`) |
+| `-m write` | `--permission-mode acceptEdits` (+ `--disallowed-tools Bash(git restore:*)…` outside a bridge-owned worktree) | `--force` + temporary global deny `Shell(git commit)`/`push`/`tag` (+ `restore`/`checkout`/… outside a bridge-owned worktree) | `--allow-all-tools` + `--deny-tool=shell(git commit)` … (+ `shell(git restore)`… outside a bridge-owned worktree) + `--excluded-tools=task` | `exec --sandbox workspace-write` (no network; `restore`/`checkout`/… prompt-only outside a bridge-owned worktree) | `--mode accept-edits --sandbox` + `toolPermission: proceed-in-sandbox` (refuses dirty caller checkout exit 6; omits `--add-dir`) |
+| git commit/push/tag denied by | `--disallowed-tools Bash(git commit:*)…` + PreToolUse hook | `permissions.deny` in `~/.cursor/cli-config.json` (includes `git -C` / `-c` / `--git-dir` / `--work-tree`) | `--deny-tool=shell(git …)` in every mode (write adds `-C`/`-c`/`--git-dir`/`--work-tree`) | sandbox keeps `<root>/.git` read-only in `workspace-write`; no network for `push` | `permissions.deny` (`GIT_DENY`, `GIT_OPTION_FORMS`, `BRIDGE_CMDS`, plus `GIT_DISCARD` in caller checkout) |
+| `-M model` | `--model` | `--model` (`auto` unless `-M`) | `--model=` | `--model` | `--model` |
+| `--depth deep` (default: playbook `depth:`; `--conv` keeps deep until `--kind` resets it; `--depth standard` overrides one run) | peer default | peer default | `--model=<id> --reasoning-effort=<level>` from `AGENT_BRIDGE_COPILOT_DEEP` (default `gpt-6.2-sol:high`); `-M` wins | peer default | `--model` from `AGENT_BRIDGE_AGY_DEEP` (default `gemini-4-neon-high`); `-M` wins |
+| `--effort` / `--max-budget` / `--schema` | `--effort` / `--max-budget-usd` / `--json-schema` | refused, exit 2 | refused, exit 2 (deep sets effort) | refused, exit 2 | `--effort` (omitted if model ends in `-(none\|low\|medium\|high\|xhigh\|max)`) / `--max-budget` refused exit 2 / `--json-schema` |
+| `--session id` / `-c` | `--resume id --fork-session` / `--continue --fork-session` | `--resume id` / `--continue` | `--resume=id` / `--continue` | `exec … resume <thread_id>` / `exec … resume --last` (no fork flag) | `--resume id` / `--continue` |
+| `-w [name]` | `--worktree [name]` → `<repo>/.claude/worktrees/<name>` | `--worktree [name]` → `~/.cursor/worktrees/<repo>/<name>` | not supported (`git worktree add` + `-d`) | not supported (`git worktree add` + `-d`) | not supported (`git worktree add` + `-d`) |
+| `--add-dir` | `--add-dir` | `--add-dir` | `--add-dir=` | not passed (would be writable) | `--add-dir` in read-only modes only (omitted in `write`) |
+| board MCP | `--allowed-tools mcp__bridge` (user scope via `bridge-sync`) | `--approve-mcps` (`~/.cursor/mcp.json` via `bridge-sync`) | `--additional-mcp-config` + `--allow-tool=bridge` (per-run; other MCPs disabled) | `-c mcp_servers.bridge.*` (per-run; `AGENT_BRIDGE_HOP=1`) | `bridge-sync` registers via `agy mcp add`; per-run `permissions.allow: ["mcp(bridge/*)"]` |
+| output parsed from | `--output-format stream-json --verbose` | `--output-format stream-json` | `--output-format json` JSONL + `--usage-output-file` | `exec --json` JSONL | `--output-format stream-json` (`init` / `step_update` / `result`; `denied_actions` surfaced) |
 
 **Commits are the lead's** (user ruling 2026-11-16). No peer commits, pushes or tags, in any mode — the rows above
 deny it for every family (a Claude, Cursor or Copilot write run may still `git add`). A write run leaves its change uncommitted and ends with the changed files and a
 one-line commit message (each write preamble says so); the caller commits through its own gate: a review record and
 the user's written OK in that turn.
+
+### 2.7 Adapter & transport specifics (Codex, A2A, Copilot, Cursor, Conformance)
 
 **Codex.** Every Codex run is `codex exec --json --skip-git-repo-check --cd <dir> --sandbox <mode>` (the bridge decides
 the directory, so the git-repo check is off). There is no per-command deny flag: the read-only sandbox is the read-only
@@ -310,23 +335,16 @@ before its peer started (a usage error, quota, role mode, policy, no binary), `a
 (a turn: `blocked` with `missing:`), never left `claimed` for the sweep to re-queue every lease. A nested `ask-agent`
 that a peer starts inside its run (under the hop guard) leaves its parent's task alone.
 
-Verification status (2026-09-12, e2e in a throwaway repo): claude + cursor — read-only mode blocks file creation,
-write mode creates files, `-w` isolates writes, `--session` resumes (code-word recall), hop guard refuses inside a
-bridged Cursor run (exit 3), Claude denies `ask-cursor` in write mode, timeout kill / narration recovery / error
-exit verified with a stub CLI; parallel runs get distinct logs (pid in the stamp). Copilot: `@github/copilot` 1.0.88
-installed (the VS Code shim of the same name is still skipped); JSONL parsing verified on a real run 2026-09-26, so a
-Copilot run now has a session id — `--resume`/`--continue` themselves remain unverified. Failure paths (quota, crash,
-fallback, abort) are exercised with stub `cursor-agent`/`claude` scripts put first on PATH — cost-free and repeatable.
-Since 2026-10-24 the **adapter conformance kit** (`tests/test_adapter_conformance.py` over the stubs in
-`tests/fakebin/`) runs every adapter through one suite: the flags per mode in the CLI's own syntax, `--add-dir` /
-`-M` / `--session` / `-c` pass-through, parse of a fixture, and the whole `ask-agent` run — the `[bridge]` line, argv
-identical to `--dry-run`, the peer's environment (hop marker, identity, no caller session), crash → exit 1 with the
-peer's own first stderr line that is not a warning, quota → exit 7 + fail-fast + `--ignore-quota`, timeout → exit 143 with the whole process
-group gone, `[[ASK]]` → exit 5, and the `--list` version probe (a CLI whose `--version` says nothing shows
-`unknown version`). A renamed flag fails there, not in a run log. The kit's first run found that the Cursor read-only
-hold crashed on a machine with no `~/.cursor/` yet: the hold now creates the file and the last holder removes it again.
+Verification status & historical probe logs (real CLI e2e checks, Copilot JSONL, shell denial breakdowns, and conformance
+kit catches) are recorded in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The **adapter conformance kit**
+(`tests/test_adapter_conformance.py` over `tests/fakebin/`) runs every adapter through one suite: flags per mode,
+`--add-dir` / `-M` / `--session` / `-c` pass-through, fixture parse, `[bridge]` line, argv parity with `--dry-run`,
+peer env (hop marker, identity, no caller session), crash → exit 1, quota → exit 7 + fail-fast + `--ignore-quota`,
+timeout → exit 143 with process group gone, `[[ASK]]` → exit 5, and `--list` version probe.
 
 ## 3. When to delegate (and when not to)
+
+### 3.1 When to delegate
 
 Delegate when the peer adds something this session cannot cheaply produce:
 
@@ -338,6 +356,8 @@ Delegate when the peer adds something this session cannot cheaply produce:
 
 Do **not** delegate when: the answer needs ≤2 local tool calls; the peer would need the whole
 conversation restated to be useful; or the task is already in flight in another session.
+
+### 3.2 Handing work to a live session (`bridge-plan target`)
 
 **Handing work to a live session** (a `SendMessage` to another interactive Claude Code session, user ruling
 2026-11-17). A session's name comes from its working directory, so it says nothing about its topic. Run
@@ -363,6 +383,8 @@ It prints one target with its evidence and exits 0, or prints `spawn fresh` (sta
 several sessions claim, match or relate to the topic, or when no live session owns a claim and a claim names a session
 that is not live. A transcript that is missing or unreadable makes the session `OCCUPIED`. `--json` returns the same
 data.
+
+### 3.3 Audience, egress, hop guard & detached waits
 
 **Audience, contracts & closure** (`boardlib.py`, `bridge-board`, `bridge-live`):
 - `board_post` requires `to=` for both `request` (plus `shape:`) and `handoff`, rejects `@role` targets with no active holder in topics that have members, and returns `delivered_to` plus warnings when an explicit target is unreachable or `reply_to` answers another peer's open obligation.
@@ -480,6 +502,8 @@ write delegation review `git status` / `git diff` before building on the result.
 
 ## 6. Shared board — agent ↔ agent channel
 
+### 6.1 MCP server, A2A ingress & Claude channels
+
 MCP server `bridge` (`bin/bridge-board serve`, registered by `bridge-sync`: Claude user scope via `claude mcp add`,
 Cursor via `~/.cursor/mcp.json`; Copilot and Codex carry it on the run itself — `--additional-mcp-config` / `-c` — and no
 config is written). `bridge-sync` removes a bridge-owned Claude or Cursor entry under the former name `bridge_board`
@@ -516,19 +540,24 @@ or the one `AGENT_BRIDGE_A2A_URL` names.
   started with `--channels` or `--dangerously-load-development-channels server:bridge` (and, on a Team/Enterprise
   plan, the organisation allows channels); otherwise it drops them silently. To be registered the server answers a
   `2026-07-28` handshake with `2025-06-18`.
+### 6.2 Board tools & server-derived identity
+
 - Tools: `board_status`, `board_post`, `board_read`, `board_wait` (long-poll ≤120 s, 8 waits per session — a refused call
-  does not count), `board_open`, `board_join`, `board_leave`, `board_close`, `board_task_add`, `board_task_claim`,
-  `board_task_done`, `board_artifact` (put/get/list a versioned sha256 manifest: content goes to
+  does not count), `board_open`, `board_join`, `board_leave`, `board_close`, `board_task_add` (deduplicates identical
+  queued/claimed tasks), `board_task_claim`, `board_task_done`, `board_peers` (active/registered peer discovery),
+  `board_lease` (advisory path leases + auto build/write leases), `board_artifact` (put/get/list a versioned sha256
+  manifest: content goes to
   `state/artifacts/<topic>/<slug>.v<N>.md`; a `file_path` must resolve — symlinks followed — under `state/artifacts/`
   for every caller of the tool, the user's own session included, and a bridged peer may not pass one at all; `get`
   returns content only while the file still matches the manifest's sha256, else `[STALE]` and no content),
-  `board_inbox` (per-agent FIFO: enqueue/claim/complete; pause/resume/cancel/recover are the user's or primary's;
-  `recover` requeues a `running` item only when its recipient is no live worker, no live peer and no session online on
-  the board — a heartbeat within 120 s; an
-  agent-to-agent relay past `max_hops` — default 4, a caller may lower it, never raise it — is escalated to the user) and
-  `board_needs_you` (the one queue of what waits on the user: cards, asks, stalled items). CLI twins:
+  `board_inbox` (per-agent FIFO: `enqueue`/`claim`/`complete`; `delivery="steer"` injects gracefully at the next safe
+  boundary while `interrupt=true` — `user:*` only — preempts active turn/task immediately; `pause`/`resume`/`cancel`/
+  `recover` are the user's or primary's; `recover` requeues a `running` item only when its recipient is no live worker,
+  no live peer and no session online on the board — heartbeat within 120 s; relay past `max_hops=4` escalates to user),
+  `board_needs_you` (cards, blocked turns, paused/escalated inboxes), and `board_guide` (on-demand progressive-disclosure
+  protocol guide, live routing via `task`/`dir`, and `section`/`search` slices of this doc). CLI twins:
   `bridge-board artifact put|get|list` (from a top-level shell `--file` may name any path — the user's own command),
-  `bridge-board inbox …`, `bridge-board needs-you`. Identity is resolved by the server — `<agent>@primary`, `<agent>#<pid>` for an
+  `bridge-board inbox …`, `bridge-board needs-you`, `bridge-plan guide`. Identity is resolved by the server — `<agent>@primary`, `<agent>#<pid>` for an
   `ask-agent` run (pid = the peer CLI process, so every run — each dialog round included — is distinct),
   `<agent>:task<N>` for a dispatched task — by finding the run's CLI pid among its ancestors in the
   `workers` table (cursor-agent does not forward env to MCP children), so an agent cannot impersonate another; a
@@ -537,6 +566,8 @@ or the one `AGENT_BRIDGE_A2A_URL` names.
 `bridge-board` CLI resolves identity the same way: a shell inside a bridged run posts as that run, may not post
 `kind=decision`, open topics (a `dm:` it is one side of excepted), close a topic it does not lead, or dispatch —
 whatever its env says.
+### 6.3 Addressing, shape checks, user cards & topic membership
+
 - **Addressing** (since 2026-10-24): every post may carry `to` — an agent identity, `@leader|@member|@observer` of the
   topic, or `*`; omitted means everyone, as does every message from before the column existed. `board_wait mention=true`
   (the default for a bridged peer; the primary defaults to any post) wakes only on a post that reaches you: addressed to
@@ -590,9 +621,12 @@ whatever its env says.
   mirrors all of it: `bridge-board post --to`, `read --mine --open-requests`, `open`, `join`, `leave`, `close`.
   CLI only: `read --peek` is a watcher's view — it moves no cursor (like any CLI call it may still drop a dead
   worker).
+### 6.4 Dispatcher, family turns & task closure proofs
+
 - **Nothing on the board spawns an agent.** `bridge-board dispatch --max-agents N --agents a,b [--allow-write DIRS]
-  [--include-peer-tasks] [--watch S]` is the only spawner (flock-serialised, refuses inside a bridged run): one
-  live run per family, `mode=write` only inside `--allow-write` dirs, peer-queued tasks only on request. A remote
+  [--include-peer-tasks] [--watch S] [--max-load X]` is the only spawner (flock-serialised, refuses inside a bridged run): one
+  live run per family, per-checkout build/write mutex (`checkout_key` + auto build lease so concurrent builds never thrash),
+  `--max-load` CPU throttle, `mode=write` only inside `--allow-write` dirs, peer-queued tasks only on request. A remote
   family (`a2a`) is never started for a task whose `route` is `hop` or `local`: `_task_insert` sets `hop` when the
   requester is `a2a:*`, a hop identity, or a `<fam>:task<N>` run whose task crossed or is gone (unknown counts as
   crossed); the route checkpoint (a′) sets `local`. Such a task is routed among local families only, and one that
@@ -679,7 +713,7 @@ whatever its env says.
 ## 7. Files
 
 ```
-~/.agent-bridge/                 the checkout — source only
+<bridge-checkout>/               source checkout (e.g. ~/appl/agent-bridge); bridge-sync symlinks ~/.agent-bridge/SHARED-RULES.md here
   bin/ask-agent       the bridge (python3); one adapter per peer CLI
   bin/ask-claude      = ask-agent claude        bin/ask-cursor  = ask-agent cursor
   bin/ask-copilot     = ask-agent copilot       bin/ask-codex   = ask-agent codex       bin/ask-agy = ask-agent agy
@@ -694,7 +728,7 @@ whatever its env says.
                       <host>_<port>.client.pem / .client.key),
                       (the nodes dispatch may send to), `card`, `stop`, `status`
   bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)
-                      · a2a.py (the A2A ↔ board mapping, server handler and client)
+                      · a2a.py (the A2A ↔ board mapping, server handler and client) · guide.py (progressive-disclosure guide & router)
                       · runner.py (process group + timeout, board registration, threads, execute) · grill.py (grill-plan
                       recommend/card section for bridge-plan) · protocol.py (the message envelope of docs/PROTOCOL.md:
                       export + schema check); bridge-sync imports the peer table from here
@@ -747,6 +781,8 @@ Peer-side generated files: `~/.cursor/rules/00-agent-bridge.mdc` (bridge note + 
 
 ## 8. Multi-turn threads, ask-back, and script-moderated dialog
 
+### 8.1 Multi-turn modes
+
 Four ways for agents to talk beyond one question / one answer (all keep the one-hop guard — no peer ever spawns a peer).
 With the board on (default) every thread is also a board topic `conv:<name>`; with `--no-board` the thread lives only on disk.
 
@@ -762,21 +798,17 @@ With the board on (default) every thread is also a board topic `conv:<name>`; wi
 | One peer talks to one other agent (or the user) in private, while both run | `board_open dm:<me>+<them>` then post with `to=<them>` / `board_wait` (mention) | A 1:1 topic with exactly those two as members; a peer may open it only with the user or an agent it already shares a topic with (§6). A `request` there carries `shape:` and stays open until the other side replies `answer`/`done`/`blocked` to its seq |
 | Talk to **persistent** peers over time — with you, and with each other in a room (Claude; Copilot with `--agent copilot` and Antigravity with `--agent agy`: read-only over ACP, posts as `<agent>@live:<peer>`, every permission refused — except a read whose every path resolves inside its `-d` workspace (agy asks before reading `.git/HEAD`), allowed once without a card — unless `--ask-user` turns one shell command at a time into a card the user answers `[[ALLOW]]` / `[[DENY]]`; remote A2A peer with `--agent a2a --remote URL [--remote-to agy] [--pin]`: advisor-only, SSE + polling fallback, Agent Card HMAC/TOFU verification, local dir never sent, untrusted framing + `[[ALLOW]]`/`[[STOP]]` scrubbing + cross-node `[mesh origin=... id=...]` dedupe) | `bridge-live start <peer> [--agent claude\|copilot\|agy\|a2a] [--remote URL] [--pin] [--room R] [--role ROLE] [--vendor-blind] -d DIR` (`--vendor-blind` labels other peers `peer@live:<peer>` instead of `<vendor>@live:<peer>`; policy.json is checked at `start` — exit 9 — and before each turn, where a deny makes the peer leave with `policy denied: …`) · `bridge-live send <room> "…" [--to X] [-k note\|question\|request\|decision] [--until-quiet]` · `stop <peer\|room>` · `ls` | A detached broker per peer holds one `claude -p --input-format stream-json` process, so turn 2+ reads the rules from a warm cache. Room `live:<R>` (default R = peer name) has the caller as leader and each peer as a member under its `--role`, so `--to @design-critic` reaches it. A peer is fed what reaches it (§6 addressing: to it, its role, everyone, or a reply to its post) — your notes, `user:*` decisions as *Moderator*, the other peers' answers labelled `[author · kind · seq N → to]` — batched into one turn when several queued; replies go back as kind=answer `reply_to=<last seq fed>`, addressed to that post's author unless it is the user. An answer to posts from several authors (or from the user) goes to everyone, and a `request` in the batch is what the answer replies to. Two peers in one room therefore argue between themselves without waking a third; a `send --to` waits only for the peers it reaches (`@<role>` = the holders of that role); `--role leader` loads the persona but never the board role; a `[[STOP]]` decision ends the peers it reaches (`send -k decision "[[STOP]]"` to all, `--to X` for one); a peer that ended on `[[AGREE]]` is not woken by agreement echoes, which is how a room goes quiet. `--role` loads a `roles/*.md` persona. `start` again resumes the peer's session (`--fresh` opts out) and delivers what the room said while it was away; a backlog `[[STOP]]` is ignored. Guards per peer: `--max-turns 20` · `--idle 3600` · `--turn-timeout 600` (kills the stuck turn, resumes the session once, stops on a second timeout) · `--budget USD` only when given (API list price — an estimate on a subscription login, so never a default stop) · a `user:*` `[[STOP]]` decision ends the room. A peer at its turn cap with work still queued does not leave: it posts a decision card to the user (kind=request, `to=user:*`) and pauses (`status: paused`, still in the room); a `user:*` decision with `[[EXTEND]]` (+`--extend 10` turns) or `[[EXTEND turns=N]]` raises its cap (a system line `reply_to` the decision, the card closed `done` — addressed to the user, so the close wakes no other peer) and the queued turn runs — a grant that replies to one peer's card extends that peer only, and any other user reply that closes the card (answer, decision, done, blocked) re-posts it (a note or question to it is fed as usual); nobody answering within `--idle` ends it. A reply ending with `[[DONE]]` marks the work done; a peer whose last reply said `[[DONE]]` is woken only by the user or by another peer's `question`, `request` or `handoff` — another peer's answer or note moves its mark without a turn — and when every live peer of a room of two or more said `[[DONE]]`, has nothing queued and nothing has moved for 60 s, each leaves with `every peer in the room said [[DONE]]` (a peer alone in its room stays until `--idle`); every `left:` reason ends `; work done` (last reply `[[DONE]]`, nothing queued) or `; not finished`, and a `left:` line caused by a `[[STOP]]` replies to it, so `send "[[STOP]]" -k decision` returns once each peer it reached has left. One ledger row per turn (conv `live:<R>`; an abandoned turn is rc 143, cost null). Cursor/Copilot have no streaming-stdin mode — use `--conv` |
 
+### 8.2 Thread & live-room rules
+
 Rules: a dialog is 2 × rounds peer calls — background only; each side is a normal bridged run (same egress rule, same deny
-lists). Measured 2026-09-12 (probe repo, real CLIs): 13–28 s and ~22 k Cursor input tokens per turn, Claude $0.10–0.52
-per turn (first turn writes the rules cache), so a 3-round dialog is ~2–3 min and six paid runs. The transcript and the
-board topic are a lead, not evidence — the human reads it, decides, and records `peer review: <agent>, <date>`.
-`[[AGREE]]` means "nothing left to dispute", not "verified". `-p claude,claude` is allowed: the sides become `claude-A` / `claude-B` with their own sessions (before 2026-09-26 B silently resumed A's session and one AGREE ended the dialog). Verified end-to-end 2026-09-12: live ask-back (Cursor asked,
-caller answered on the board, rc 0), 1-round dialog with distinct session ids, moderator labels, one mirror post per turn.
-`bridge-live` verified 2026-10-05 (mode ask): 5 turns for $0.43 in total — turn 1 $0.34 (rules cache
-written), turns 2–5 $0.01–0.03 each — context kept across turns, queued notes answered in order with the right
-`reply_to`, a file read worked, and max-turns / budget / idle / `stop` each ended the peer with no process left behind.
-Rooms verified 2026-10-05 (`design-critic` + `simplicity-advocate` on `bin/bridge-live`): unprompted 3-round rebuttal
-with line citations and concessions, ended by max-turns, 8 turns $1.13; a converging pair went quiet after one turn
-each via the `[[AGREE]]`-echo rule. Resume after stop cost $0.034 with context kept; backlog + stale `[[STOP]]` handled;
-a timed-out turn was abandoned at 15 s and the respawned peer still held the earlier context.
+lists). The transcript and the board topic are a lead, not evidence — the human reads it, decides, and records
+`peer review: <agent>, <date>`. `[[AGREE]]` means "nothing left to dispute", not "verified". `-p claude,claude` is allowed:
+the sides become `claude-A` / `claude-B` with their own sessions. Cursor/Copilot streaming/CLI cost and latency probes are
+recorded in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## 9. Panel — role-based peers with a leader (`bridge-panel`)
+
+### 9.1 Panel execution & schema enforcement
 
 `bridge-panel run <name> -p <peers> [-r role[=peer],…] [-d DIR] [-t SEC] [--leader claude] [--no-cross] [--parallel N] [--max-budget USD] [--scoped] [--detach] [--stance role=for|against|neutral]… [--no-vendor-blind] "<problem>"`
 (`--stance` overrides a role's frontmatter stance; a worker with stance `against` gets the line "Assigned stance:
@@ -804,6 +836,8 @@ so `cross.json`, the citation check, the other roles and the leader read one sha
 role's own thread and its board topic keep the object as the peer sent it). The first
 pass and the report stay prose on every peer; a peer without the flag gets the prompts as before.
 
+### 9.2 Specialist roles
+
 | Role (`roles/<role>.md`) | Peer · model | What it is good at |
 |---|---|---|
 | `leader` | claude · session default, effort high | holds every answer at once, spots contradictions between them, ranks causes, writes the decision table |
@@ -822,6 +856,8 @@ Cursor and Copilot roles carry `fallback_peer: claude`: when the role's own peer
 is in `-p`, the same question runs once more on Claude (its default model; thread `panel-<name>-<role>-claude`) and the
 report header names the substitution. `implementer` has no fallback — a patch sketch from the same family as the
 critics is not worth a second run.
+
+### 9.3 Assignment, self-nomination, case isolation & polarity
 
 **Assigning a role by name** — `-r role=peer` runs that role on `peer` instead of its own (the peer's default model);
 its thread is `panel-<name>-<role>-<peer>` for the first pass, the cross-examination and an ask-back alike. `-p` stays
@@ -875,6 +911,8 @@ synthesis prompt names the conflicting anchors (cite them as disputed, never mer
 text, before the citation table. The panel ledger row gains `polarity: {role: [explicit claims, conflicting rows]}`.
 `RESOLVER_REV` is unchanged: polarity cannot move a citation's status.
 
+### 9.4 Voices, 2-role minimum, synth/fix/gc & role frontmatter
+
 A crashed worker run is excluded from the findings and listed at the top of the report — an error message is not evidence.
 Right after the header, every report (`run`, and `synth` rebuilding from `status.json`) carries a **Voices** line:
 `contributed: <role (peer)>, … · degraded: <role (primary → fallback)> · failed: <role> · asked back: <role>` (a role
@@ -927,28 +965,29 @@ the checker's reason, and asks for the corrected `path:line` or UNVERIFIED — t
 already gets (no extra run);
 a worker that asks back (exit 5) is listed at the top of the report with the exact `--conv` command to answer it; the
 report is a lead for the human — decisions stay with the user (`peer review: panel <name>, <date>`). Cost: 2 + 2 × roles
-peer runs with cross-examination (1 + roles without). Measured 2026-09-12 on one probe incident, three rounds, same
-fixture and prompt: Cursor `--mode ask` 4 roles 7 min / $2.3 Claude-side / 154 k Cursor input · default **agent mode**
-4 roles 8 min / $1.4 / 283 k · agent mode + shared case file + blind first pass + `--parallel 3`, where the leader kept
-only 3 roles: 6 min / $0.7 / 185 k. All three found the same two independent defects and ended unanimous `[[AGREE]]`;
-the later rounds cost less because the case file removes the discovery reads. Output: `panel/<name>/{plan,findings,cross}.json` + `report.md` + `rc` (exit code; cleared at start, written on every exit). `bridge-panel show <name>` prints the report.
+peer runs with cross-examination (1 + roles without); historical 3-round probe measurements are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). Output: `panel/<name>/{plan,findings,cross}.json` + `report.md` + `rc` (exit code; cleared at start, written on every exit). `bridge-panel show <name>` prints the report.
 
 ## 10. Playbooks, session cards and the outcome ledger (`bridge-plan`)
 
-A bridged job is one of six **playbooks** (`playbooks/<kind>.md`, frontmatter + an evidence body written from the
-first 481 runs / 33 panels, 2026-09-26): `review-change` · `spec-vs-code` · `defect-root-cause` · `design-decision` ·
-`doc-readiness` · `implement`. Each names who runs it (direct peer or panel roles), the mode, the inputs the request
-must carry, the output shape the peers must return, a budget, and a **session depth** (not a third agreement tier):
+### 10.1 Playbooks & session depth
+
+A bridged job is one of eight **playbooks** (`playbooks/<kind>.md`, frontmatter + evidence body): `review-change` ·
+`spec-vs-code` · `defect-root-cause` · `design-decision` · `doc-readiness` · `implement` · `web-research` ·
+`analyze-decide-fix`. Each names who runs it (direct peer or panel roles), the mode, the inputs the request must carry,
+the output shape the peers must return, a budget, and a **session depth** (not a third agreement tier):
 
 | depth | meaning | playbooks (defaults — edit the file to change) |
 |---|---|---|
-| `routine` | run with the defaults; no session card (`form: direct` never writes one) | review-change (a review) · spec-vs-code · doc-readiness |
-| `confirm` | the card *is* the plan (prefilled, no TODO); one word from the user starts it | defect-root-cause · review-change when adjudicating findings |
-| `negotiate` | `panel/<name>/agreement.md` or `work/<name>/agreement.md` is written first (goal · options · done-when · who decides · participants · output · budget); the run **refuses while a TODO remains** and embeds the card in the shared case | design-decision · implement |
+| `routine` | run with the defaults; no session card (`form: direct` never writes one) | `review-change` · `spec-vs-code` · `doc-readiness` · `web-research` |
+| `confirm` | the card *is* the plan (prefilled, no TODO); one word from the user starts it | `defect-root-cause` · `review-change` when adjudicating findings |
+| `negotiate` | `panel/<name>/agreement.md` or `work/<name>/agreement.md` is written first (goal · options · done-when · who decides · participants · output · budget); the run **refuses while a TODO remains** and embeds the card in the shared case | `design-decision` · `implement` · `analyze-decide-fix` |
 
 Why these defaults: the only panels ever cited in a spec (`peer review: panel …`) were design decisions — and the two
 that failed first were re-run after the question was rewritten with a case file; writes are the one bridged action
 that can cost someone else's work; reviews and claim checks are cheap, frequent and self-correcting.
+
+### 10.2 Outcome ledger, verdicts, scorecard & replay
 
 Flow: `bridge-plan "<request>" [-k kind] [-n name] [-p peers] [-d DIR]` → playbook card (what fits, what is missing
 from the request, the exact `ask-agent` / `bridge-panel` / `Agent(...)` call) → for confirm/negotiate the session
@@ -1020,6 +1059,8 @@ held-in), adjudicated (what a verdict names); `fixed` / `regressed` count per an
 **The tool proposes; a human edits the playbook.** Decisions (grain · gate · vocabulary · status) never move to a peer
 or to this loop.
 
+### 10.3 Grill gate
+
 **Grill plan** (playbook frontmatter `grill: skip|recommend|require`): whether this job needs grilling rounds
 (skill `grilling` / `/grill-me` — frontier questions with recommended answers) before peers spend. `bridge-plan`
 prints `do · who · when · status` and embeds a **Grill plan** section on the session card. `do=yes|optional|no`;
@@ -1040,6 +1081,8 @@ input when the request names none. Pipeline
 fix-flow grills **after** the panel on the Decisions table. Who does the interview: **main-agent** (this session +
 user), **user** (invokes `/grill-me`), or **panel-leader** (recommends only in the report — never interactive). When:
 `before-agree` · `before-run` · `after-findings` · `never`. Peers do not run grilling.
+
+### 10.4 Plans — stateless goal/item/accept/wake loop & precedents
 
 **Plans — a goal worked in wakes** ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)). `bridge-plan goal <name> -d DIR
 -p PEERS "<goal>"` opens topic `plan:<name>` with the goal as item #1 (cap 20 wakes, 3 runs per wake; `-p` is the

@@ -4,6 +4,8 @@
     bridge-plan "<request>" [-k kind] [-n name] [-p peers] [-d DIR]   classify → playbook card → session card / command
     bridge-plan route "<request>" [-k kind] [-p peers] [-d DIR] [--json]
                                                                      specialist routing (agent, model, role, skill, continuity)
+    bridge-plan guide [topic] [--task "..."] [-d DIR] [-p peers] [--section S] [--search Q] [--json]
+                                                                     compact on-demand protocol guide & live capability lookup
     bridge-plan kinds                                                the playbooks (~/.agent-bridge/playbooks/*.md)
     bridge-plan agree <name>                                         check a session card: exit 0 = no TODO left, else exit 3
     bridge-plan learn [--backfill] [--days N] [--team]               what the ledger says per kind, with suggestions;
@@ -87,12 +89,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 SUBAGENT = "agent-bridge:" if "/.claude/plugins/" in str(Path(__file__).resolve()) else ""
 NOT_RESUMED = "not resumed: another directory, past the resume window, or no session for this peer"
 import boardlib  # noqa: E402
-from bridgelib import evidence, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
+from bridgelib import evidence, guide, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
 from bridgelib import grill as grill_plan  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (  # noqa: E402
-    CITED_PATH_RE, DISABLED, PANELS, PLAN, ROOT, WORK, detach, find_session_card, guarded_rc, hop_active, quota_block,
-    run_tool, session_card_form_home, session_card_path,
+    CITED_PATH_RE, DISABLED, PANELS, PLAN, ROOT, WORK, company_restricted_dir, detach, find_session_card, guarded_rc,
+    hop_active, quota_block, run_tool, session_card_form_home, session_card_path,
 )
 
 def doc_roots(rows: list[dict]) -> list[Path]:
@@ -268,6 +270,14 @@ def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None
         warnings.append(f"selected peer {primary} is {status}")
 
     allow_fetch = str(book.get("allow_fetch", "")).lower() == "true"
+    eff_allow_fetch = allow_fetch and picked == "agy"
+    if eff_allow_fetch and workdir:
+        if company_restricted_dir(workdir):
+            eff_allow_fetch = False
+            warnings.append("web fetch suppressed for company-restricted dir (~/appl/Project or ~/appl/Docs require explicit user approval)")
+        elif not policy.evaluate(picked, workdir, eff_mode, allow_fetch=True)[0]:
+            eff_allow_fetch = False
+            warnings.append("web fetch suppressed for policy-restricted dir (policy.json denies allow_fetch)")
     if allow_fetch and picked == "codex":
         warnings.append("off-specialty mismatch: web-research requires live network, but `codex` runs offline in sandbox (use `agy --allow-fetch` or `claude`)")
     if book.get("not_for"):
@@ -285,7 +295,7 @@ def _pick_direct_specialist(book: dict, explicit_peers: str | None, blocked=None
         "role_tier": rmeta.get("tier", ""),
         "max_budget_usd": float(rmeta["max_budget_usd"]) if rmeta.get("max_budget_usd") else None,
         "mode": eff_mode,
-        "allow_fetch": allow_fetch and picked == "agy",
+        "allow_fetch": eff_allow_fetch,
         "scoped": (runner.role_scoped(rmeta) or runner.role_scoped(book)) and eff_mode != "write",
         "specialties": rmeta.get("specialties", ""),
         "avoid": rmeta.get("avoid", ""),
@@ -2643,6 +2653,15 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("-p", "--peers")
     rt.add_argument("-d", "--dir", default=os.getcwd())
     rt.add_argument("--json", action="store_true")
+    gd = sub.add_parser("guide", help="compact on-demand bridge protocol guide, live capability lookup & section slices")
+    gd.add_argument("topic", nargs="?", default="",
+                    help="overview|modes|agy|exit-codes|continuity|board|steering|panel|work|live|plan|a2a")
+    gd.add_argument("--task", default="", help="task description for live specialist routing & ready-to-run command")
+    gd.add_argument("-d", "--dir", default="", help="workspace dir for policy/continuity checks (optional)")
+    gd.add_argument("-p", "--peers", default="", help="comma-separated allowed peers for task routing (optional)")
+    gd.add_argument("--section", default="", help="exact SHARED-RULES.md section number or heading (e.g. '2.3', '9.2')")
+    gd.add_argument("--search", default="", help="keyword or regex to search across SHARED-RULES.md sections")
+    gd.add_argument("--json", action="store_true")
     sub.add_parser("kinds")
     a = sub.add_parser("agree")
     a.add_argument("name")
@@ -2723,7 +2742,7 @@ def main(argv: list[str] | None = None) -> int:
     rex.add_argument("scope", help="shelf[:folder] the notes go under, in <scope>/decisions/")
     rex.add_argument("-d", "--dir", help="only the rulings of this dir")
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] not in ("plan", "route", "kinds", "agree", "learn", "mark", "target", "goal", "item",
+    if argv and argv[0] not in ("plan", "route", "guide", "kinds", "agree", "learn", "mark", "target", "goal", "item",
                                 "accept", "wake", "ruling", "-h", "--help"):
         argv = ["plan", *argv]
     o = ap.parse_args(argv)
@@ -2759,6 +2778,11 @@ def main(argv: list[str] | None = None) -> int:
         return plan(o)
     if o.cmd == "route":
         return route_cmd(o)
+    if o.cmd == "guide":
+        out = guide.query(topic=o.topic, task=o.task, workdir=o.dir, peers=o.peers,
+                          section=o.section, search=o.search, as_json=o.json)
+        print(json.dumps(out, ensure_ascii=False, indent=2) if o.json else out)
+        return 0
     ap.print_help()
     return 2
 
