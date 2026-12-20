@@ -964,7 +964,7 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
                                prompt_bytes=len(text.encode("utf-8")),
                                remote_node=rnode)
 
-    head = agent.preamble(o) + role_prefix
+    head = agent.preamble(o) + role_prefix + getattr(o, "inquiry_brief", "")
     full_prompt = head + library_block + memory_block + prompt + protocol(conv, agent.remote)
     pol_ok, pol_why, pol_meta = evaluate(full_prompt)
     if not pol_ok and library_block:   # the notes are an extra, the task is not: past max_prompt_bytes they go first

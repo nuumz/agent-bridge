@@ -221,6 +221,7 @@ TOOLS = [
          "task": {"type": "string", "description": "task description to route to the best peer, mode, role, conv, and command"},
          "dir": {"type": "string", "description": "workspace directory for policy/continuity checks (optional)"},
          "peers": {"type": "string", "description": "comma-separated allowed peers for task routing (optional)"},
+         "goal": {"type": "string", "description": "explicit objective / decision this task must serve (optional)"},
          "section": {"type": "string", "description": "exact SHARED-RULES.md section number or heading (e.g. '2', '2.3', '9.2')"},
          "search": {"type": "string", "description": "keyword or regex to search across SHARED-RULES.md sections"}}}},
 ]
@@ -482,8 +483,8 @@ class Server:
         return {"count": len(items), "items": items}
 
     def board_guide(self, topic: str = "", task: str = "", dir: str = "", peers: str = "",
-                    section: str = "", search: str = "") -> str:
-        return str(guide.query(topic=topic, task=task, workdir=dir, peers=peers, section=section, search=search))
+                    section: str = "", search: str = "", goal: str = "") -> str:
+        return str(guide.query(topic=topic, task=task, workdir=dir, peers=peers, section=section, search=search, goal=goal))
 
     # -- protocol
     def call(self, name: str, args: dict) -> dict:

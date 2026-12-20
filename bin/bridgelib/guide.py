@@ -239,27 +239,21 @@ def _topic_overview() -> str:
 
 def _topic_modes() -> str:
     return (
-        "### Peer Modes & Flags\n"
-        "- Default mode is `-m ask` (read-only). `-m plan` is read-only analysis; only `-m write` may edit files.\n"
-        "- Key flags: `--research` · `--depth deep|standard` · `--role ROLE` · `--allow-fetch` · `--scoped` · `--text` (claude) · "
-        "`--effort LEVEL` · `--max-budget USD` · `--schema JSON|FILE` · `--out FILE` · `--memory` · `--library SHELF[:PATH]` · "
-        "`--add-dir P` · `--conv NAME` · `--conv-auto` · `--dry-run`.\n\n"
-        "### `agy` (Antigravity) Mode Selection\n"
-        "| Task | Command |\n"
-        "|---|---|\n"
-        "| External web / official docs / paper research + summary | `ask-agy --research -d <dir> \"<prompt>\"` (`-m plan --role web-researcher --depth deep`, `gemini-4-neon-high`, `read_url(*)`) |\n"
-        "| Local repo / architecture search + summary | `ask-agy -m plan --depth deep -d <dir> \"<prompt>\"` (offline, `rg`/`git grep`/`find`) |\n"
-        "| Focused code / diff review | `ask-agy -m ask --depth deep -d <dir> \"<prompt>\"` |\n"
-        "| File edits (clean or `bridge/` branch only) | `ask-agy -m write -d <worktree> \"<prompt>\"` (dirty tree → exit 6) |\n"
-        "- **Company egress:** `--allow-fetch` never auto-enables under `~/appl/Project` or `~/appl/Docs`; `--research` stays offline there.\n"
-        "- **Effort guard:** `agy 1.5.32` rejects `--effort` with effort-suffixed models (e.g. `gemini-4-neon-high`); the adapter omits it automatically.\n\n"
-        "### Peer Strengths\n"
-        "- `claude`: long context, specs, refactors, MCP, `--text`, `--scoped`, `--max-budget`, `--schema`.\n"
-        "- `agy`: Gemini family, web research (`--research`), structured synthesis, `read_url(*)`.\n"
-        "- `copilot`: bounded review, `bridge-work` edits, `--depth deep` (`gpt-6.2-sol:high`).\n"
-        "- `codex`: offline sandbox read-only/workspace-write (no network, unverified live).\n"
-        "- `cursor`: second-family opinion (retired from default playbooks; runs only when named).\n"
-        "- `a2a`: remote node via `bridge-a2a` (policy-gated).\n"
+        "### Goal-Driven Inquiry Modes (`--inquiry` + `--goal`)\n"
+        "| Intent | Flag | Behaviour |\n"
+        "|---|---|---|\n"
+        "| Web lookup (ค้นเว็บ) | `--inquiry web --goal \"<fact/decision>\"` | Primary external URL verification (`agy`: `read_url(*)`, `claude`: `WebSearch`/`WebFetch`); sanitized public queries |\n"
+        "| Concept (แนวคิด) | `--inquiry concept --goal \"<decision>\"` | Offline `-m plan --depth deep`; first-principles framing, 2–3 models (`1, 2, 3`), invariants & failure modes |\n"
+        "| Research (งานวิจัย) | `--inquiry research --goal \"<decision>\"` (or `--research`) | Sub-question decomposition before search, multi-angle primary papers/RFCs/counter-evidence & verdict |\n"
+        "- Bare topic dumps without `--goal` ask the peer to state `Assumed Objective:` or stop with `[[ASK]]` if ambiguous.\n"
+        "- **Company egress:** `--allow-fetch` never auto-enables under `~/appl/Project` or `~/appl/Docs`.\n\n"
+        "### Peer Modes & `agy` Selection\n"
+        "- Default `-m ask` (read-only), `-m plan` (analysis), `-m write` (edits only). Key flags: `--depth deep|standard` · "
+        "`--role ROLE` · `--allow-fetch` · `--scoped` · `--text` (claude) · `--effort` · `--max-budget` · `--schema` · `--out` · `--conv` · `--dry-run`.\n"
+        "- `agy`: web/research → `ask-agy --research` or `--inquiry web|research --goal \"...\"`; local search+summary → `-m plan --depth deep`; "
+        "diff review → `-m ask --depth deep`; edits → `-m write -d <worktree>` (dirty tree → exit 6; effort suffix omits `--effort`).\n"
+        "- `claude`: long context, specs, refactors, MCP, `--text`, `--scoped`, `--allow-fetch` (`WebSearch`/`WebFetch`), `--max-budget`, `--schema`.\n"
+        "- `copilot`: bounded review, `bridge-work`, `--depth deep` (`gpt-6.2-sol:high`) · `codex`: offline sandbox · `a2a`: remote node.\n"
         "- Full CLI matrix: `board_guide(section=\"2.6\")`."
     )
 
@@ -403,6 +397,9 @@ ALIASES: dict[str, str] = {
     "index": "overview",
     "help": "overview",
     "agy": "modes",
+    "inquiry": "modes",
+    "concept": "modes",
+    "research": "modes",
     "peers": "modes",
     "flags": "modes",
     "errors": "exit-codes",
@@ -465,10 +462,10 @@ def _route_checklist(form: str, allow_fetch: bool, restricted: bool) -> list[str
     return items
 
 
-def _format_task_route(task: str, workdir: str, peers: str = "") -> tuple[str, dict[str, Any]]:
+def _format_task_route(task: str, workdir: str, peers: str = "", goal: str = "") -> tuple[str, dict[str, Any]]:
     eff_dir = str(Path(workdir or os.getcwd()).expanduser().resolve())
     bp = _load_bridge_plan()
-    res = bp.route_plan(task, eff_dir, peers=peers or None)
+    res = bp.route_plan(task, eff_dir, peers=peers or None, goal=goal)
     if res.get("rc", 0) != 0:
         err = res.get("error", "routing failed")
         return (f"### Task Routing\n{err}\n\nCheck `board_guide(topic=\"modes\")` or `board_guide(topic=\"plan\")`.", res)
@@ -520,6 +517,7 @@ def query(
     peers: str = "",
     section: str = "",
     search: str = "",
+    goal: str = "",
     as_json: bool = False,
     rules_path: Path | None = None,
 ) -> str | dict[str, Any]:
@@ -529,7 +527,7 @@ def query(
     payload: dict[str, Any] = {}
 
     if task:
-        text, route_data = _format_task_route(task, workdir, peers)
+        text, route_data = _format_task_route(task, workdir, peers, goal=goal)
         parts.append(text)
         payload["route"] = route_data
     if topic_key:

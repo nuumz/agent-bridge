@@ -47,7 +47,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib import judge, ledger, policy  # noqa: E402
+from bridgelib import inquiry, judge, ledger, policy  # noqa: E402
 from bridgelib.adapters import ADAPTERS, EFFORTS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
                             LIBRARY_VAR, TASK_VAR, cited_roots, company_restricted_dir, dirty_paths, hop_active,
@@ -65,24 +65,13 @@ FOLLOW_UP_RE = re.compile(
     r"|\bas (?:you|I) (?:said|mentioned|asked)\b|\bfollow(?:ing)?[- ]up (?:on|to)\b|\bcontinu(?:e|ing) (?:from|where)\b"
     r"|คำตอบก่อนหน้า|ข้อความก่อนหน้า|ที่ตอบไป|เมื่อกี้|ที่คุยกันไว้", re.IGNORECASE)
 
-# Auto-upgrade patterns when callers (e.g. Claude Code `peer-ask`) invoke `ask-agent agy` in plain `-m ask` for a
-# research or search + summary task without passing `--research` / `--role web-researcher` / `--allow-fetch`.
-AGY_WEB_RESEARCH_RE = re.compile(
-    r"https?://\S+|\b(?:web\s+research|public[- ]source\s+research|search\s+the\s+web|online\s+docs?|"
-    r"official\s+docs?|release\s+notes|arxiv|papers?|prior\s+art|literature\s+review|state\s+of\s+the\s+art|"
-    r"rfc\s*\d+|cve-\d{4}-\d+)\b|ค้นเว็บ|ค้นหาจากเว็บ|งานวิจัย|เปเปอร์|เอกสารทางการ",
-    re.IGNORECASE,
-)
+# Local codebase search + summary auto-upgrade when `agy` is invoked in plain `-m ask` (external web, concept, and
+# research intents are classified by `bridgelib.inquiry`).
 AGY_SEARCH_SUMMARY_RE = re.compile(
     r"\b(?:research|search\s*(?:and|\+|&)\s*summar\w*|find\s+and\s+summar\w*|survey|deep[- ]dive|"
     r"synthesi[sz]e|comprehensive\s+summary|architecture\s+overview|"
     r"compare\s+.{1,48}\b(?:approaches|architectures|frameworks|tools|libraries|protocols))\b"
     r"|วิจัย|ค้นคว้า|รีเสิร์ช|หาข้อมูล.{0,30}สรุป|ค้นหา.{0,30}สรุป|สรุปงานวิจัย|สรุปภาพรวม|เปรียบเทียบ.{0,30}สรุป",
-    re.IGNORECASE,
-)
-AGY_LOCAL_REPO_RE = re.compile(
-    r"\b(?:in|across|within|inside)\s+(?:this|the|our|local)\s+(?:codebase|repo(?:sitory)?|project|checkout|workspace)\b"
-    r"|ใน\s*(?:repo|codebase|โปรเจกต์)\s*นี้",
     re.IGNORECASE,
 )
 
@@ -228,10 +217,14 @@ def main() -> int:
     ap.add_argument("--conv-auto", action="store_true",
                     help="continue a matching saved --conv for this dir/kind/peer when confidence is high, else start a new thread")
     ap.add_argument("--role", default="", help="specialist persona from roles/<name>.md (also sets default model if -M omitted)")
+    ap.add_argument("--inquiry", default="", choices=["", *inquiry.INQUIRY_MODES],
+                    help="goal-driven inquiry profile: web (live factual lookup) | concept (first-principles / trade-off framing) | research (deep multi-source prior-art synthesis)")
+    ap.add_argument("--goal", default="", metavar="OBJECTIVE",
+                    help="explicit objective or decision this run must serve (anchored into the Inquiry Brief)")
     ap.add_argument("--research", action="store_true",
-                    help="research / search + structured summary profile (plan mode, deep model, and --allow-fetch on agy when policy permits)")
+                    help="research / search + structured summary profile (shorthand for --inquiry research)")
     ap.add_argument("--allow-fetch", action="store_true",
-                    help="opt-in web URL reading (read_url_content) for read-only research runs on peers that support it (agy)")
+                    help="opt-in web search/URL reading for read-only research runs on peers that support it (agy, claude)")
     ap.add_argument("--out", default="", metavar="FILE",
                     help="write full peer answer to FILE, record a sha256 transfer manifest, and print a 15-line digest")
     ap.add_argument("--memory", action="store_true",
@@ -340,13 +333,16 @@ def main() -> int:
     if o.text:
         # a text-only run saves no session, reads nothing and writes nothing: one prompt in, one answer out
         if (agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.conv_auto
-                or o.session or o.cont or o.allow_fetch or o.scoped or o.research):
+                or o.session or o.cont or o.allow_fetch or o.scoped or o.research or o.inquiry):
             print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session, -c, "
-                  "--allow-fetch, --research or --scoped",
+                  "--allow-fetch, --research, --inquiry or --scoped",
                   file=sys.stderr)
             return 2
         o.board = False
 
+    if o.inquiry and o.mode == "write":
+        print("ask-agent: --inquiry is read-only — refused with -m write", file=sys.stderr)
+        return 2
     if o.research and o.mode == "write":
         print("ask-agent: --research is read-only — refused with -m write", file=sys.stderr)
         return 2
@@ -357,34 +353,29 @@ def main() -> int:
         print("ask-agent: --scoped is read-only (-m ask|plan) — refused with -m write", file=sys.stderr)
         return 2
 
+    explicit_inquiry_flag = bool(o.inquiry or o.research)
+    if o.research and not o.inquiry:
+        o.inquiry = "research"
+
     judged = dispatch_judged(o, prompt, agent.remote)
     o.research_summary = False
-    if o.research:
-        o.research_summary = True
-        if o.mode == "ask":
-            o.mode = "plan"
-        if not o.depth:
-            o.depth = "deep"
-        if agent.name == "agy" and not o.scoped and not judged:
-            if not o.role:
-                o.role = "web-researcher"
-            if not o.kind:
-                o.kind = "web-research"
-            if not o.allow_fetch:
-                ok_fetch, why_no = _can_auto_fetch(agent.name, o.dir, o.mode)
-                if ok_fetch:
-                    o.allow_fetch = True
-                else:
-                    print(f"[bridge] note: --research stayed offline ({why_no}) — running local deep search + summary",
-                          file=sys.stderr)
-    elif agent.name == "agy" and o.mode != "write" and not o.text and not o.scoped and not judged:
-        ranked = ledger.classify(prompt) if not o.kind else [(o.kind, 1)]
-        top_kind = ranked[0][0] if ranked else ""
-        explicit_web = bool(AGY_WEB_RESEARCH_RE.search(prompt)) or o.role == "web-researcher" or o.kind == "web-research"
-        local_only = bool(AGY_LOCAL_REPO_RE.search(prompt)) and not explicit_web
-        is_web_research = not local_only and (top_kind == "web-research" or explicit_web)
-        is_search_summary = is_web_research or bool(AGY_SEARCH_SUMMARY_RE.search(prompt))
-        if is_search_summary:
+    o.inquiry_brief = ""
+    o.goal_resolved = ""
+    if o.mode != "write" and not o.text and not judged:
+        inq = (
+            inquiry.classify_inquiry(
+                prompt,
+                explicit_inquiry=o.inquiry,
+                explicit_research=o.research,
+                kind=o.kind,
+                role=o.role,
+            )
+            if (o.inquiry or o.research or (agent.name == "agy" and not o.scoped))
+            else ""
+        )
+        if inq:
+            o.inquiry = inq
+            o.research_summary = True
             upgraded: list[str] = []
             if o.mode == "ask":
                 o.mode = "plan"
@@ -392,23 +383,51 @@ def main() -> int:
             if not o.depth:
                 o.depth = "deep"
                 upgraded.append("--depth deep")
-            o.research_summary = True
-            if is_web_research:
+            if inq in ("web", "research") and not o.scoped:
                 if not o.kind:
                     o.kind = "web-research"
-                if not o.role:
+                if agent.name == "agy" and not o.role:
                     o.role = "web-researcher"
                     upgraded.append("--role web-researcher")
-                if not o.allow_fetch:
+                if agent.name in ("agy", "claude") and not o.allow_fetch:
                     ok_fetch, why_no = _can_auto_fetch(agent.name, o.dir, o.mode)
                     if ok_fetch:
                         o.allow_fetch = True
                         upgraded.append("--allow-fetch")
                     else:
-                        print(f"[bridge] note: agy research stayed offline ({why_no})", file=sys.stderr)
+                        print(f"[bridge] note: {inq} inquiry stayed offline ({why_no})", file=sys.stderr)
+            elif inq == "concept":
+                if not o.kind:
+                    o.kind = "concept-exploration"
+            if not explicit_inquiry_flag and agent.name == "agy" and upgraded:
+                print(f"[bridge] auto-selected agy research profile ({' '.join(upgraded)}; "
+                      f"inquiry={inq}; pass --scoped for strict offline ask)", file=sys.stderr)
+        elif agent.name == "agy" and not o.scoped and AGY_SEARCH_SUMMARY_RE.search(prompt):
+            upgraded = []
+            if o.mode == "ask":
+                o.mode = "plan"
+                upgraded.append("-m plan")
+            if not o.depth:
+                o.depth = "deep"
+                upgraded.append("--depth deep")
+            o.research_summary = True
             if upgraded:
                 print(f"[bridge] auto-selected agy research profile ({' '.join(upgraded)}; "
                       "pass --scoped for strict offline ask)", file=sys.stderr)
+
+        goal_text, goal_src = inquiry.extract_goal(prompt, o.goal)
+        o.goal_resolved = goal_text
+        if inq or o.goal:
+            o.inquiry_brief = inquiry.build_inquiry_brief(
+                inq or "concept",
+                goal_text,
+                goal_src,
+                allow_fetch=bool(o.allow_fetch),
+                restricted_dir=company_restricted_dir(o.dir),
+            )
+            if inq and not goal_src:
+                print(f"[bridge] note: inquiry ({inq}) has no explicit objective — pass --goal "
+                      '"<decision/outcome>" so the peer works toward a clear target', file=sys.stderr)
 
     if o.role:
         try:
@@ -485,10 +504,11 @@ def main() -> int:
         o.usage_file = "<run log>.usage.json"           # a real run names it after its log
         role_prefix = f"(Specialist role `{o.role}`: {load_role(o.role)['prompt']})\n\n" if o.role else ""
         print(json.dumps({"agent": agent.name, "binary": agent.resolve() or "NOT INSTALLED", "cwd": o.dir,
-                          "argv": agent.argv(o, agent.preamble(o) + role_prefix + prompt + protocol(conv, agent.remote)),
+                          "argv": agent.argv(o, agent.preamble(o) + role_prefix + o.inquiry_brief + prompt + protocol(conv, agent.remote)),
                           "env": {HOP_VAR: "1", **BoardRun(agent, False, Path("-")).env},
                           "prepare": notes, "conv": o.conv or None, "session": session,
                           "mode": o.mode, "depth": o.depth or None, "research": bool(o.research),
+                          "inquiry": o.inquiry or None, "goal": o.goal_resolved or None,
                           "role": o.role or None, "model": o.model or None, "allow_fetch": o.allow_fetch,
                           "scoped": o.scoped,
                           "judge": {"argv": judge.argv(judged[1]), "data": judged[1]} if judged else None},

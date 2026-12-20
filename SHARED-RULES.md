@@ -36,7 +36,7 @@ peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENT
 
 ```bash
 ask-agent <claude|cursor|copilot|codex|agy|a2a> [-d dir] [-m ask|plan|write] [-M model] [-t sec] [-w [name]]
-          [--research] [--role ROLE] [--allow-fetch] [--scoped] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
+          [--inquiry web|concept|research] [--goal OBJECTIVE] [--research] [--role ROLE] [--allow-fetch] [--scoped] [--out FILE] [--memory] [--library SHELF[:PATH]] [--add-dir p]...
           [--deny tool]... [-c | --session id] [--depth deep|standard] [--effort LEVEL] [--max-budget USD] [--schema JSON|FILE]
           [--conv name | --conv-auto] [--text] [--json] [--dry-run] [--ignore-quota] "<prompt>"
 ask-agent --list
@@ -53,13 +53,17 @@ CLI: no prose around it, so no `[[ASK]]` line either. A relative FILE is read fr
 
 `--role ROLE` injects the persona prompt and default model (`-M` overrides) from `~/.agent-bridge/roles/<ROLE>.md`
 and records `role` in the ledger and `Conv` state. `--allow-fetch` is explicit opt-in for read-only web research on
-`agy` (`read_url(*)` moved from `permissions.deny` to `permissions.allow`; denied by default everywhere, and refused
-with `-m write`, `--text`, or untrusted dispatched runs). `--research` selects the read-only research / search +
-structured summary profile (`-m plan --depth deep`; on `agy` also `--role web-researcher` and `--allow-fetch` when
-`policy.json` permits and `-d` is outside company-restricted roots `~/appl/Project` and `~/appl/Docs`; refused with
-`-m write` or `--text`). Plain `ask-agent agy` calls whose prompt requests external research or search + summary
-auto-upgrade to `-m plan --depth deep` (and `--role web-researcher --allow-fetch` for web research outside
-company-restricted roots; `--scoped` opts out into strict offline ask without shell command allows).
+`agy` (`read_url(*)` moved from `permissions.deny` to `permissions.allow`) and `claude` (`WebSearch,WebFetch` added to
+`--allowed-tools` and `--tools` under `--scoped`; denied by default everywhere, and refused with `-m write`, `--text`,
+or untrusted dispatched runs). `--inquiry web|concept|research` + `--goal "<objective>"` prepend a goal-anchored
+Inquiry Brief (`bridgelib/inquiry.py`): `web` verifies primary external sources with sanitized public queries; `concept`
+reasons offline from first principles across 2–3 models (`1, 2, 3`); `research` (also `--research`) decomposes into
+falsifiable sub-questions and synthesizes primary sources and counter-evidence. Bare topic dumps without `--goal`
+instruct the peer to state `Assumed Objective:` or stop with `[[ASK]]` if ambiguous. `--research` selects `-m plan
+--depth deep` (and `--role web-researcher --allow-fetch` on `agy`/`claude` when `policy.json` permits and `-d` is
+outside company-restricted roots `~/appl/Project` and `~/appl/Docs`; refused with `-m write` or `--text`). Plain
+`ask-agent agy` calls auto-classify into `web` / `concept` / `research` (or offline local search + summary) and upgrade
+to `-m plan --depth deep` (`--scoped` opts out).
 **Choosing `agy` modes from Claude Code (`peer-ask` / `ask-agy`):** external/web/paper/doc research & synthesis →
 `ask-agy --research "<prompt>"`; local codebase search + structured summary → `ask-agy -m plan --depth deep "<prompt>"`;
 focused code/diff review → `ask-agy -m ask --depth deep "<prompt>"`; isolated worktree edits → `ask-agy -m write`.
@@ -972,14 +976,14 @@ peer runs with cross-examination (1 + roles without); historical 3-round probe m
 
 ### 10.1 Playbooks & session depth
 
-A bridged job is one of eight **playbooks** (`playbooks/<kind>.md`, frontmatter + evidence body): `review-change` ·
+A bridged job is one of nine **playbooks** (`playbooks/<kind>.md`, frontmatter + evidence body): `review-change` ·
 `spec-vs-code` · `defect-root-cause` · `design-decision` · `doc-readiness` · `implement` · `web-research` ·
-`analyze-decide-fix`. Each names who runs it (direct peer or panel roles), the mode, the inputs the request must carry,
+`concept-exploration` · `analyze-decide-fix`. Each names who runs it (direct peer or panel roles), the mode, the inputs the request must carry,
 the output shape the peers must return, a budget, and a **session depth** (not a third agreement tier):
 
 | depth | meaning | playbooks (defaults — edit the file to change) |
 |---|---|---|
-| `routine` | run with the defaults; no session card (`form: direct` never writes one) | `review-change` · `spec-vs-code` · `doc-readiness` · `web-research` |
+| `routine` | run with the defaults; no session card (`form: direct` never writes one) | `review-change` · `spec-vs-code` · `doc-readiness` · `web-research` · `concept-exploration` |
 | `confirm` | the card *is* the plan (prefilled, no TODO); one word from the user starts it | `defect-root-cause` · `review-change` when adjudicating findings |
 | `negotiate` | `panel/<name>/agreement.md` or `work/<name>/agreement.md` is written first (goal · options · done-when · who decides · participants · output · budget); the run **refuses while a TODO remains** and embeds the card in the shared case | `design-decision` · `implement` · `analyze-decide-fix` |
 

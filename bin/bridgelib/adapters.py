@@ -136,6 +136,9 @@ class Claude(Adapter):
         a = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", mode,
              "--disallowed-tools", ",".join(deny)]
         allowed = [BOARD_TOOLS] if o.board else []
+        allow_fetch = bool(getattr(o, "allow_fetch", False) and o.mode != "write")
+        if allow_fetch:
+            allowed += ["WebSearch", "WebFetch"]
         # write mode also pre-approves the build/test runners: headless claude denies any non-allowlisted Bash and a
         # denied `mvn test` turns an implement run into 30 turns of guessing (measured 2026-09-26)
         allowed += [f"Bash({c}:*)" for c in (CLAUDE_WRITE_BASH if o.mode == "write" else CLAUDE_READ_ONLY_BASH)]
@@ -173,7 +176,8 @@ class Claude(Adapter):
             # `cat` / `head` / `rg` are confined to the workspace and --add-dir (measured on 2.1.340, 2026-12-10:
             # `cat <outside>` printed the file without it; the Read tool was already refused). A check of the paths a
             # command names, not a sandbox; a CLI before 2.1.257 ignores the key
-            a += ["--tools", ",".join(CLAUDE_TASK_TOOLS), "--strict-mcp-config", "--disable-slash-commands",
+            tools = list(CLAUDE_TASK_TOOLS) + (["WebSearch", "WebFetch"] if allow_fetch else [])
+            a += ["--tools", ",".join(tools), "--strict-mcp-config", "--disable-slash-commands",
                   "--settings", json.dumps({"permissions": {"blockReadsOutsideWorkingDirectories": True}})]
             if o.board:
                 board = {"command": str(BOARD_BIN), "args": ["serve"], "env": {"AGENT_BRIDGE_AGENT": self.name}}
@@ -209,13 +213,19 @@ class Claude(Adapter):
                     + ("" if getattr(o, "discard_ok", False) else
                        " This is the caller's checkout: git restore/checkout/switch/stash/reset/clean are denied — "
                        "their uncommitted work stays as it is.") + ")\n\n")
+        fetch_note = (
+            " WebSearch and WebFetch are enabled for primary external source verification: cite exact URLs and dates, "
+            "and never include proprietary repo code, internal paths, or confidential project names in search queries."
+            if getattr(o, "allow_fetch", False) and o.mode != "write"
+            else ""
+        )
         return ("(Headless read-only run: a denied command cannot be approved, so use ONE simple command per Bash call — "
                 "no `for` loops, no `VAR=…;` prefixes, no `&&` chains, no python heredocs. Pre-approved: rg, git "
                 "log/show/grep/diff/blame, cat/head/tail/sed -n, find, ls, wc, unzip -l/-p, javap, rtk read. Builds (mvn), "
                 "scripts (python3) and file writes are not — do not attempt them; say what you could not check instead. "
                 "Run git from the working directory, never `git -C` (refused even for a read): another repo's status "
                 "or diff cannot be read from here — do not try other forms; name the repo you could not inspect, and on "
-                "a board turn that needs it reply `blocked`.)\n\n")
+                f"a board turn that needs it reply `blocked`.{fetch_note})\n\n")
 
     def parse(self, raw):
         events: list[dict[str, Any]] = []

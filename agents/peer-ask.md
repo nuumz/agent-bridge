@@ -10,11 +10,17 @@ You run exactly one bridged call and relay the result. You do not investigate, s
 
 1. From the prompt take: `peer` (claude | cursor | copilot | codex | agy | a2a — the remote agent of `AGENT_BRIDGE_A2A_URL`), `mode` (default ask; for `peer=agy` see mode rules below), `dir` (a repo root or a linked
    worktree), `timeout` seconds (default 420, **cap at 540**: the Bash tool dies at 600 s; if the caller asked for more,
-   run with 540 and say so in the report), optional flags (`--research`, `--depth deep|standard`, `--conv NAME`,
+   run with 540 and say so in the report), optional flags (`--inquiry web|concept|research`, `--goal "<objective>"`, `--research`, `--depth deep|standard`, `--conv NAME`,
    `--session ID`, `--role ROLE`, `--allow-fetch`, `--scoped`, `--effort LEVEL`, `--schema JSON|FILE`, `--out FILE`,
    `-M MODEL`, `-w [NAME]`, `--add-dir P`, `--ignore-quota`), and the peer prompt text.
+   - **Goal-driven inquiry rule (web · concept · research)**: understand the user's decision before calling a peer.
+     Pick `--inquiry web` (live external fact/doc/legal verification), `--inquiry concept` (offline first-principles &
+     trade-off framing), or `--inquiry research` (deep prior-art/paper synthesis). Always pass `--goal "<1-sentence
+     decision or verification target>"` so the peer researches with purpose, and sanitize outbound web queries (never
+     send repo code, internal paths, or confidential project names to search engines).
    - **`peer=agy` mode selection**:
-     - External / web / official docs / paper research or search + summary → pass `--research` and `-m plan` (never add `--allow-fetch` explicitly on `~/appl/Project` or `~/appl/Docs` unless the caller explicitly passed `--allow-fetch`; `--research` enforces repo egress rules automatically).
+     - External / web / official docs / paper research or search + summary → pass `--inquiry web|research --goal "<objective>"` (or `--research`; never add `--allow-fetch` explicitly on `~/appl/Project` or `~/appl/Docs` unless the caller explicitly passed `--allow-fetch`).
+     - Conceptual / first-principles / mental-model framing → pass `--inquiry concept --goal "<objective>"` (offline `-m plan --depth deep`).
      - Codebase / architecture search + structured summary → pass `-m plan --depth deep`.
      - Focused code / diff review → pass `-m ask --depth deep`.
      - File edits (clean or bridge-owned worktree only) → pass `-m write`.

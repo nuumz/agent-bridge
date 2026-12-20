@@ -54,7 +54,8 @@ from bridgelib.evidence import (CROSS, RESOLVER_REV, cite_score, citation_table,
                                 low_evidence, named_roots, parse_observations, polarity_score, strip_observations,
                                 verify_citations)
 from bridgelib.core import (BOARD_PROTOCOL, DISABLED, PEER_TALK_RULE, ROOT, STATE, add_dirs_from_env,  # noqa: E402
-                            detach, guarded_rc, hop_active, lang_rule, quota_block, run_tool, share_add_dirs)
+                            company_restricted_dir, detach, guarded_rc, hop_active, lang_rule, quota_block,
+                            run_tool, share_add_dirs)
 
 ROLES = ROOT / "roles"
 PANELS = STATE / "panel"
@@ -111,8 +112,10 @@ def ask(peer: str, conv: str, prompt: str, o, model: str | None = None, mode: st
         argv += ["--max-budget", f"{o.max_budget:g}"]
     if (role_scoped(role) or getattr(o, "scoped", False)) and mode != "write":
         argv.append("--scoped")
-    role_fetch = str((role or {}).get("allow_fetch", "")).lower() == "true" or getattr(o, "allow_fetch", False)
-    if role_fetch and mode != "write" and policy.evaluate(peer, o.dir, mode, allow_fetch=True)[0]:
+    explicit_panel_fetch = bool(getattr(o, "allow_fetch", False))
+    role_wants_fetch = str((role or {}).get("allow_fetch", "")).lower() == "true"
+    if (mode != "write" and policy.evaluate(peer, o.dir, mode, allow_fetch=True)[0]
+            and (explicit_panel_fetch or (role_wants_fetch and not company_restricted_dir(o.dir)))):
         argv.append("--allow-fetch")
     if schema:
         argv += ["--schema", json.dumps(schema, ensure_ascii=False)]
@@ -171,6 +174,7 @@ def ask_with_fallback(role: dict, panel: str, prompt: str, o, peers: list[str], 
         if rc in (0, 5):
             used[role["name"]] = primary
         return rc, text
+
     def _ready_local(p: str) -> bool:
         ad = ADAPTERS.get(p)
         return (p in peers and p != primary and p != "a2a" and p not in DISABLED and ad is not None
@@ -338,6 +342,8 @@ def frame_prompt(name: str, problem: str, roles: dict, chosen: list[str], leader
             "files/values to look at and what evidence would settle it>\", \"why\": \"<what this answer decides>\"}]"
             + (", \"decisive\": \"<which answer you expect to be decisive>\"}. " if structured else "}. ")
             + "Use each listed role at most once; leave out a role that adds nothing. "
+            "For a web-enabled role (e.g. web-researcher), frame a concrete external verification question naming what "
+            "primary docs/standards/prior art settle it and why (never ask it to paste repo code into web queries). "
             + ("" if structured else "After the block, one line: which answer you expect to be decisive. ")
             + "Write in the reply body, do not narrate.")
 
@@ -385,14 +391,26 @@ def worker_prompt(name: str, role: dict, q: dict, problem: str, hypothesis: str,
         stance_note = ("Assigned stance: FOR — build the strongest evidence-backed case for the proposal while "
                        "acknowledging concrete constraints.\n\n")
     hyp = (f"Leader's hypothesis (may be wrong — test it, do not assume it): {hypothesis}\n\n") if hypothesis else ""
+    ext_fetch = str(role.get("allow_fetch", "")).lower() == "true"
+    source_line = (
+        "Answer yours from verified primary external sources aligned to 'Why it matters' (use the shared case file "
+        "only for local constraints; never send repo code, file paths, or project names in web queries)."
+        if ext_fetch
+        else "Answer yours from the files, not from what you expect them to say."
+    )
+    evidence_label = (
+        "EVIDENCE (primary URL + version/date per external claim, and file:line where tying back to local code)"
+        if ext_fetch
+        else "EVIDENCE (file:line per claim)"
+    )
     return (f"{role['prompt']}\n\nPanel `{name}` — you are `{role['name']}`.\n{stance_note}Problem from the user:\n\n{problem}\n\n"
             f"{case}\n\n{hyp}"
             f"Your question: {q['question']}\nWhy it matters: {q.get('why', '')}\n\n"
             "Other roles are answering other questions in parallel; you will see their answers in the next round. "
-            "Answer yours from the files, not from what you expect them to say. If the question is outside what your "
+            f"{source_line} If the question is outside what your "
             f"role can answer from the material given, reply with one line only: {PASS} <reason> — instead of "
             "padding an answer — a pass is recorded, a padded answer misleads.\n\n"
-            "Reply in the body with these sections: FINDING · EVIDENCE (file:line per claim) · CONFIDENCE (high/medium/low "
+            f"Reply in the body with these sections: FINDING · {evidence_label} · CONFIDENCE (high/medium/low "
             "with the reason) · ROOT-CAUSE HYPOTHESIS (or N/A) · QUESTION FOR <role>: <text> (optional, only when another "
             "panel role must answer something before you can be sure). Do not narrate. " + OBSERVE + " "
             + PEER_TALK_RULE + " " + BOARD_PROTOCOL)

@@ -89,7 +89,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 SUBAGENT = "agent-bridge:" if "/.claude/plugins/" in str(Path(__file__).resolve()) else ""
 NOT_RESUMED = "not resumed: another directory, past the resume window, or no session for this peer"
 import boardlib  # noqa: E402
-from bridgelib import evidence, guide, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
+from bridgelib import evidence, guide, inquiry, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
 from bridgelib import grill as grill_plan  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (  # noqa: E402
@@ -133,6 +133,8 @@ def missing_inputs(book: dict, request: str) -> list[str]:
         "design-decision": ["files", "options", "invariant", "decider"], "doc-readiness": ["section"],
         "implement": ["files", "repo"],
     }.get(book["name"], [])
+    if book["name"] in ("web-research", "concept-exploration") and not inquiry.extract_goal(request)[0]:
+        gaps.append("clear objective / decision to serve (--goal)")
     for w in want:
         rx, label = checks[w]
         if not re.search(rx, low):
@@ -416,7 +418,7 @@ def _live_peers_matching(workdir: str, role: str = "", family_name: str = "") ->
 
 
 def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = None,
-               name: str | None = None) -> dict:
+               name: str | None = None, goal: str = "") -> dict:
     """Resolve best (playbook, specialist peer/model/role/skill, continuity threads, command) for `request`."""
     books = ledger.load_playbooks()
     if not books:
@@ -500,8 +502,23 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
         c["resumable"] = runner.resumable(c, primary_peer, scoped=bool(specialist.get("scoped")))
     # only a direct command carries --conv; a higher score past the window must not hide a resumable thread
     top_conv = next((c for c in convs if c["resumable"]), None) if form == "direct" else None
+    goal_text, goal_src = inquiry.extract_goal(request, goal)
+    inq_mode = ""
+    if chosen_kind in ("web-research", "concept-exploration"):
+        inq_mode = "concept" if chosen_kind == "concept-exploration" else (
+            inquiry.classify_inquiry(request, kind=chosen_kind) or "research"
+        )
+        if not goal_src:
+            warnings.append(
+                "missing clear objective: pass --goal '<what decision or verification this inquiry serves>' "
+                "so the peer researches with purpose"
+            )
     if form == "direct":
         parts = ["ask-agent", primary_peer, "-m", specialist.get("mode", "ask"), "-d", workdir]
+        if inq_mode:
+            parts += ["--inquiry", inq_mode]
+        if goal:
+            parts += ["--goal", goal]
         if specialist.get("role"):
             parts += ["--role", specialist["role"]]
         if specialist.get("model"):
@@ -535,6 +552,8 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
         "preflight": preflight,
         "providers": providers,
         "specialist": specialist,
+        "inquiry": inq_mode or None,
+        "goal": goal_text or None,
         "continuity": {
             "matching_convs": convs,
             "conv": top_conv,
@@ -546,7 +565,8 @@ def route_plan(request: str, workdir: str, kind: str = "", peers: str | None = N
 
 
 def route_cmd(o) -> int:
-    res = route_plan(o.request, o.dir, kind=o.kind or "", peers=o.peers, name=getattr(o, "name", None))
+    res = route_plan(o.request, o.dir, kind=o.kind or "", peers=o.peers,
+                     name=getattr(o, "name", None), goal=getattr(o, "goal", ""))
     if res.get("rc", 0) != 0:
         print(f"bridge-plan: {res['error']}", file=sys.stderr)
         return res["rc"]
@@ -2645,6 +2665,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-n", "--name")
     p.add_argument("-p", "--peers")
     p.add_argument("-d", "--dir", default=os.getcwd())
+    p.add_argument("--goal", default="")
     p.add_argument("--force", action="store_true")
     rt = sub.add_parser("route", help="recommend specialist agent, model, role, skill, and reusable session/conv")
     rt.add_argument("request")
@@ -2652,11 +2673,13 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("-n", "--name")
     rt.add_argument("-p", "--peers")
     rt.add_argument("-d", "--dir", default=os.getcwd())
+    rt.add_argument("--goal", default="")
     rt.add_argument("--json", action="store_true")
     gd = sub.add_parser("guide", help="compact on-demand bridge protocol guide, live capability lookup & section slices")
     gd.add_argument("topic", nargs="?", default="",
                     help="overview|modes|agy|exit-codes|continuity|board|steering|panel|work|live|plan|a2a")
     gd.add_argument("--task", default="", help="task description for live specialist routing & ready-to-run command")
+    gd.add_argument("--goal", default="", help="explicit objective / decision this task must serve")
     gd.add_argument("-d", "--dir", default="", help="workspace dir for policy/continuity checks (optional)")
     gd.add_argument("-p", "--peers", default="", help="comma-separated allowed peers for task routing (optional)")
     gd.add_argument("--section", default="", help="exact SHARED-RULES.md section number or heading (e.g. '2.3', '9.2')")
@@ -2780,7 +2803,7 @@ def main(argv: list[str] | None = None) -> int:
         return route_cmd(o)
     if o.cmd == "guide":
         out = guide.query(topic=o.topic, task=o.task, workdir=o.dir, peers=o.peers,
-                          section=o.section, search=o.search, as_json=o.json)
+                          section=o.section, search=o.search, goal=getattr(o, "goal", ""), as_json=o.json)
         print(json.dumps(out, ensure_ascii=False, indent=2) if o.json else out)
         return 0
     ap.print_help()

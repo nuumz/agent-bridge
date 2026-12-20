@@ -216,7 +216,7 @@ class CopilotArgv(unittest.TestCase):
         shipped = ledger.load_playbooks()
         self.assertEqual({k for k, b in shipped.items() if b.get("depth") == "deep"},
                          {"review-change", "defect-root-cause", "design-decision", "spec-vs-code",
-                          "analyze-decide-fix", "web-research"})
+                          "analyze-decide-fix", "web-research", "concept-exploration"})
 
 
 class DeepRuns(unittest.TestCase):

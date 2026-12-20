@@ -193,7 +193,7 @@ def strip_library(prompt: str) -> str:
 
 
 def strip_wrappers(prompt: str) -> str:
-    """Strip bridge-injected prefix blocks (`--role`, `--library`, `--memory`) before the user's task."""
+    """Strip bridge-injected prefix blocks (`--role`, `--inquiry`, `--library`, `--memory`) before the user's task."""
     s = prompt
     while True:
         prev = s
