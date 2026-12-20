@@ -49,6 +49,7 @@ class AgyFetchOptIn(unittest.TestCase):
                                         session="", cont=False, allow_fetch=True)
         s_fetch = agy._settings(fetch_opts)
         self.assertNotIn("read_url(*)", s_fetch["permissions"]["deny"])
+        self.assertIn("read_url(*)", s_fetch["permissions"]["allow"])
         self.assertIn("execute_url(*)", s_fetch["permissions"]["deny"])
         self.assertIn("read_url_content", agy.preamble(fetch_opts))
 

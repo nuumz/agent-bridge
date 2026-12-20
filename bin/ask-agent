@@ -47,10 +47,11 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boardlib  # noqa: E402
-from bridgelib import judge, policy  # noqa: E402
+from bridgelib import judge, ledger, policy  # noqa: E402
 from bridgelib.adapters import ADAPTERS, EFFORTS, Adapter, Parsed  # noqa: E402
 from bridgelib.core import (PEER_TALK_RULE, DISABLED, HOP_VAR, QUOTA_TTL, add_dirs_from_env, bridge_owned,  # noqa: E402
-                            LIBRARY_VAR, TASK_VAR, cited_roots, dirty_paths, hop_active, quota_block, version_of)
+                            LIBRARY_VAR, TASK_VAR, cited_roots, company_restricted_dir, dirty_paths, hop_active,
+                            quota_block, version_of)
 from bridgelib.runner import (AGREE_RE, ASK_RE, CONV_DIR, USER_AUTHOR, BoardRun, Conv, end_left_claimed,  # noqa: E402
                               execute, find_matching_convs,
                               list_convs, load_role, print_parsed, protocol, resolve_depth, resolve_scoped, resumable,
@@ -63,6 +64,37 @@ FOLLOW_UP_RE = re.compile(
     r"|\byour (?:previous|last|earlier) (?:review|message|round|turn|output|findings?)\b"
     r"|\bas (?:you|I) (?:said|mentioned|asked)\b|\bfollow(?:ing)?[- ]up (?:on|to)\b|\bcontinu(?:e|ing) (?:from|where)\b"
     r"|คำตอบก่อนหน้า|ข้อความก่อนหน้า|ที่ตอบไป|เมื่อกี้|ที่คุยกันไว้", re.IGNORECASE)
+
+# Auto-upgrade patterns when callers (e.g. Claude Code `peer-ask`) invoke `ask-agent agy` in plain `-m ask` for a
+# research or search + summary task without passing `--research` / `--role web-researcher` / `--allow-fetch`.
+AGY_WEB_RESEARCH_RE = re.compile(
+    r"https?://\S+|\b(?:web\s+research|public[- ]source\s+research|search\s+the\s+web|online\s+docs?|"
+    r"official\s+docs?|release\s+notes|arxiv|papers?|prior\s+art|literature\s+review|state\s+of\s+the\s+art|"
+    r"rfc\s*\d+|cve-\d{4}-\d+)\b|ค้นเว็บ|ค้นหาจากเว็บ|งานวิจัย|เปเปอร์|เอกสารทางการ",
+    re.IGNORECASE,
+)
+AGY_SEARCH_SUMMARY_RE = re.compile(
+    r"\b(?:research|search\s*(?:and|\+|&)\s*summar\w*|find\s+and\s+summar\w*|survey|deep[- ]dive|"
+    r"synthesi[sz]e|comprehensive\s+summary|architecture\s+overview|"
+    r"compare\s+.{1,48}\b(?:approaches|architectures|frameworks|tools|libraries|protocols))\b"
+    r"|วิจัย|ค้นคว้า|รีเสิร์ช|หาข้อมูล.{0,30}สรุป|ค้นหา.{0,30}สรุป|สรุปงานวิจัย|สรุปภาพรวม|เปรียบเทียบ.{0,30}สรุป",
+    re.IGNORECASE,
+)
+AGY_LOCAL_REPO_RE = re.compile(
+    r"\b(?:in|across|within|inside)\s+(?:this|the|our|local)\s+(?:codebase|repo(?:sitory)?|project|checkout|workspace)\b"
+    r"|ใน\s*(?:repo|codebase|โปรเจกต์)\s*นี้",
+    re.IGNORECASE,
+)
+
+
+def _can_auto_fetch(peer: str, workdir: str, mode: str) -> tuple[bool, str]:
+    """Check whether web fetch (`--allow-fetch`) may be auto-enabled for `workdir` under company egress + policy.json."""
+    if company_restricted_dir(workdir):
+        return False, "company-restricted repo (~/appl/Project or ~/appl/Docs requires explicit user approval)"
+    pol_ok, pol_why, _ = policy.evaluate(peer, workdir, mode, allow_fetch=True)
+    if not pol_ok:
+        return False, f"policy.json ({pol_why})"
+    return True, "allowed"
 
 
 def list_agents() -> int:
@@ -196,6 +228,8 @@ def main() -> int:
     ap.add_argument("--conv-auto", action="store_true",
                     help="continue a matching saved --conv for this dir/kind/peer when confidence is high, else start a new thread")
     ap.add_argument("--role", default="", help="specialist persona from roles/<name>.md (also sets default model if -M omitted)")
+    ap.add_argument("--research", action="store_true",
+                    help="research / search + structured summary profile (plan mode, deep model, and --allow-fetch on agy when policy permits)")
     ap.add_argument("--allow-fetch", action="store_true",
                     help="opt-in web URL reading (read_url_content) for read-only research runs on peers that support it (agy)")
     ap.add_argument("--out", default="", metavar="FILE",
@@ -306,19 +340,75 @@ def main() -> int:
     if o.text:
         # a text-only run saves no session, reads nothing and writes nothing: one prompt in, one answer out
         if (agent.name != "claude" or o.mode == "write" or o.worktree is not None or o.conv or o.conv_auto
-                or o.session or o.cont or o.allow_fetch or o.scoped):
+                or o.session or o.cont or o.allow_fetch or o.scoped or o.research):
             print("ask-agent: --text is a claude one-shot (-m ask|plan) — no -m write, -w, --conv, --session, -c, "
-                  "--allow-fetch or --scoped",
+                  "--allow-fetch, --research or --scoped",
                   file=sys.stderr)
             return 2
         o.board = False
 
+    if o.research and o.mode == "write":
+        print("ask-agent: --research is read-only — refused with -m write", file=sys.stderr)
+        return 2
     if o.allow_fetch and o.mode == "write":
         print("ask-agent: --allow-fetch is read-only only — refused with -m write", file=sys.stderr)
         return 2
     if o.scoped and o.mode == "write":
         print("ask-agent: --scoped is read-only (-m ask|plan) — refused with -m write", file=sys.stderr)
         return 2
+
+    judged = dispatch_judged(o, prompt, agent.remote)
+    o.research_summary = False
+    if o.research:
+        o.research_summary = True
+        if o.mode == "ask":
+            o.mode = "plan"
+        if not o.depth:
+            o.depth = "deep"
+        if agent.name == "agy" and not o.scoped and not judged:
+            if not o.role:
+                o.role = "web-researcher"
+            if not o.kind:
+                o.kind = "web-research"
+            if not o.allow_fetch:
+                ok_fetch, why_no = _can_auto_fetch(agent.name, o.dir, o.mode)
+                if ok_fetch:
+                    o.allow_fetch = True
+                else:
+                    print(f"[bridge] note: --research stayed offline ({why_no}) — running local deep search + summary",
+                          file=sys.stderr)
+    elif agent.name == "agy" and o.mode != "write" and not o.text and not o.scoped and not judged:
+        ranked = ledger.classify(prompt) if not o.kind else [(o.kind, 1)]
+        top_kind = ranked[0][0] if ranked else ""
+        explicit_web = bool(AGY_WEB_RESEARCH_RE.search(prompt)) or o.role == "web-researcher" or o.kind == "web-research"
+        local_only = bool(AGY_LOCAL_REPO_RE.search(prompt)) and not explicit_web
+        is_web_research = not local_only and (top_kind == "web-research" or explicit_web)
+        is_search_summary = is_web_research or bool(AGY_SEARCH_SUMMARY_RE.search(prompt))
+        if is_search_summary:
+            upgraded: list[str] = []
+            if o.mode == "ask":
+                o.mode = "plan"
+                upgraded.append("-m plan")
+            if not o.depth:
+                o.depth = "deep"
+                upgraded.append("--depth deep")
+            o.research_summary = True
+            if is_web_research:
+                if not o.kind:
+                    o.kind = "web-research"
+                if not o.role:
+                    o.role = "web-researcher"
+                    upgraded.append("--role web-researcher")
+                if not o.allow_fetch:
+                    ok_fetch, why_no = _can_auto_fetch(agent.name, o.dir, o.mode)
+                    if ok_fetch:
+                        o.allow_fetch = True
+                        upgraded.append("--allow-fetch")
+                    else:
+                        print(f"[bridge] note: agy research stayed offline ({why_no})", file=sys.stderr)
+            if upgraded:
+                print(f"[bridge] auto-selected agy research profile ({' '.join(upgraded)}; "
+                      "pass --scoped for strict offline ask)", file=sys.stderr)
 
     if o.role:
         try:
@@ -331,8 +421,8 @@ def main() -> int:
         if role_scoped(rmeta) and o.mode != "write" and not o.text:
             o.scoped = True
         if (not o.allow_fetch and str(rmeta.get("allow_fetch", "")).lower() == "true"
-                and o.mode != "write" and not o.text
-                and policy.evaluate(agent.name, o.dir, o.mode, allow_fetch=True)[0]):
+                and o.mode != "write" and not o.text and not judged
+                and _can_auto_fetch(agent.name, o.dir, o.mode)[0]):
             o.allow_fetch = True
         if not o.effort and "effort" in agent.run_options:    # the role's need, on any peer that has a flag for it
             o.effort = rmeta.get("effort", "")
@@ -361,7 +451,6 @@ def main() -> int:
             return 2
         o.schema = json.dumps(schema, ensure_ascii=False)
 
-    judged = dispatch_judged(o, prompt, agent.remote)
     if o.allow_fetch and judged:
         print("ask-agent: --allow-fetch is refused on untrusted dispatched tasks", file=sys.stderr)
         return 2
@@ -399,6 +488,7 @@ def main() -> int:
                           "argv": agent.argv(o, agent.preamble(o) + role_prefix + prompt + protocol(conv, agent.remote)),
                           "env": {HOP_VAR: "1", **BoardRun(agent, False, Path("-")).env},
                           "prepare": notes, "conv": o.conv or None, "session": session,
+                          "mode": o.mode, "depth": o.depth or None, "research": bool(o.research),
                           "role": o.role or None, "model": o.model or None, "allow_fetch": o.allow_fetch,
                           "scoped": o.scoped,
                           "judge": {"argv": judge.argv(judged[1]), "data": judged[1]} if judged else None},

@@ -14,7 +14,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .core import (BOARD_TOOLS, CURSOR_PULL, STATE, BRIDGE_CMDS, CLAUDE_READ_ONLY_BASH, CLAUDE_WORKTREE_BASH,
+from .core import (AGY_READ_ONLY_CMDS, AGY_READ_ONLY_DENY_CMDS, BOARD_TOOLS, CURSOR_PULL, STATE, BRIDGE_CMDS,
+                   CLAUDE_READ_ONLY_BASH, CLAUDE_WORKTREE_BASH,
                    CLAUDE_WRITE_BASH, DISABLED, GIT_DENY, GIT_DISCARD, GIT_OPTION_FORMS, HOME, ROOT, TASK_VAR,
                    A2A_HOST_VAR, A2A_NODE_VAR, A2A_TO_VAR,
                    dirty_paths, find_bin, last_json, sum_keys)
@@ -983,6 +984,9 @@ class Antigravity(Adapter):
     because sandboxed scripts can bypass command-prefix denies."""
     name, binary = "agy", "agy"
     supports_deny = True
+    run_options = frozenset({"effort", "schema"})
+    DEEP_VAR, DEEP_DEFAULT = "AGENT_BRIDGE_AGY_DEEP", "gemini-4-neon-high"
+    _TIERED_EFFORT_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.I)
     rules_mirror = "~/.gemini/GEMINI.md (Antigravity global instructions; not written by bridge-sync yet)"
 
     @staticmethod
@@ -1021,29 +1025,53 @@ class Antigravity(Adapter):
                        " This is the caller's checkout: git restore/checkout/switch/stash/reset/clean are denied — "
                        "their uncommitted work stays as it is.") + ")\n\n")
         if getattr(o, "allow_fetch", False):
-            return ("(Headless read-only research run in Antigravity: `search_web`, `read_url_content`, and "
-                    "reading workspace files directly are allowed; file writes and unapproved shell commands remain "
-                    "denied. Cite source URLs and file:line evidence.)\n\n")
+            return ("(Headless read-only run in Antigravity — research & synthesis mode: `search_web`, "
+                    "`read_url_content`, safe read-only search commands (`rg`, `find`, `git grep`), and `read_file` "
+                    "are allowed; file writes and unapproved shell commands remain denied. Execute thorough research: "
+                    "search multiple angles with `search_web`, read primary docs/specs via `read_url_content` rather "
+                    "than relying on search snippets alone, and inspect workspace files only when the prompt involves "
+                    "local code. Structure your response clearly: 1) Executive Summary (direct answer first), "
+                    "2) Verified Evidence & Findings (cite source URLs with version/date, and file:line evidence where "
+                    "local files apply), 3) Synthesis / Comparison & Trade-offs, 4) Open Gaps / Unverified.)\n\n")
+        if o.mode == "plan" or getattr(o, "research_summary", False):
+            return ("(Headless read-only run in Antigravity — deep search & synthesis mode with file writes, web "
+                    "access, and unapproved shell commands denied: search systematically with `rg` / `git grep` / "
+                    "`find` and `read_file` (do not fish through unrelated workspace files when the question is "
+                    "conceptual); do not try to write, read outside granted roots, or reach the network — say what "
+                    "you could not check instead. Deliver a structured synthesis in the reply body: 1) Executive "
+                    "Summary, 2) Key Findings with exact file:line evidence, 3) Architecture / Trade-offs, "
+                    "4) Open Gaps / Not Proven.)\n\n")
         return ("(Headless read-only run in Antigravity with file writes, web access, and unapproved shell commands "
-                "denied: read workspace files directly; do not try to write, read outside granted roots, or reach the "
-                "network — say what you could not check instead. Put the answer in the reply body with file:line "
-                "evidence.)\n\n")
+                "denied: use `rg` / `read_file` on workspace files only when the prompt asks about local files "
+                "(answer self-contained or connectivity prompts directly without reading unrelated files); do not try "
+                "to write, read outside granted roots, or reach the network — say what you could not check instead. "
+                "Put the answer in the reply body with file:line evidence where code is cited.)\n\n")
 
     def _settings(self, o) -> dict[str, Any]:
         deny_cmds = list(GIT_DENY) + list(GIT_OPTION_FORMS) + list(BRIDGE_CMDS)
         if o.mode == "write" and not getattr(o, "discard_ok", False):
             deny_cmds += [c for c in GIT_DISCARD if c not in deny_cmds]
+        if o.mode != "write":
+            deny_cmds += [c for c in AGY_READ_ONLY_DENY_CMDS if c not in deny_cmds]
         deny = (["write_file(*)"] if o.mode != "write" else [])
         deny += [f"command({c})" for c in deny_cmds]
-        if not (getattr(o, "allow_fetch", False) and o.mode != "write"):
+        allow_fetch = bool(getattr(o, "allow_fetch", False) and o.mode != "write")
+        if not allow_fetch:
             deny.append("read_url(*)")
         deny.append("execute_url(*)")
         if not o.board:
             deny.append("mcp(*)")
         deny += list(o.deny)
-        perms: dict[str, list[str]] = {"deny": deny}
+        allow: list[str] = []
         if o.board:
-            perms["allow"] = [f"mcp({BOARD_SERVER}/*)"]
+            allow.append(f"mcp({BOARD_SERVER}/*)")
+        if allow_fetch:
+            allow.append("read_url(*)")
+        if o.mode != "write" and not getattr(o, "scoped", False):
+            allow += [f"command({c})" for c in AGY_READ_ONLY_CMDS]
+        perms: dict[str, list[str]] = {"deny": deny}
+        if allow:
+            perms["allow"] = allow
         return {
             "agentMode": {"ask": "", "plan": "plan", "write": "accept-edits"}[o.mode],
             "toolPermission": "proceed-in-sandbox" if o.mode == "write" else "request-review",
@@ -1058,8 +1086,17 @@ class Antigravity(Adapter):
         elif o.mode == "plan":
             a += ["--mode", "plan"]
         a += ["--settings", json.dumps(self._settings(o), separators=(",", ":"))]
-        if o.model:
-            a += ["--model", o.model]
+        model = o.model or ((os.environ.get(self.DEEP_VAR) or self.DEEP_DEFAULT)
+                            if getattr(o, "depth", "") == "deep" else "")
+        if model:
+            a += ["--model", model]
+        effort = getattr(o, "effort", "")
+        # agy 1.5.32 rejects --effort when --model already encodes a tier suffix (e.g. gemini-4-neon-high)
+        if effort and not self._TIERED_EFFORT_RE.search(model):
+            a += ["--effort", effort]
+        schema = getattr(o, "schema", "")
+        if schema:
+            a += ["--json-schema", schema if isinstance(schema, str) else json.dumps(schema)]
         if o.mode != "write":
             # no --add-dir in write mode: --add-dir adds a directory to the workspace, making it writable under
             # accept-edits and mounted read-write in --sandbox; read-only modes hard-deny write_file(*)

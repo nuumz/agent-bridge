@@ -309,6 +309,30 @@ CLAUDE_READ_ONLY_BASH = (
     "find", "file", "echo", "cd", "pwd", "diff", "tree", "unzip -l", "unzip -p", "jar tf", "javap", "codegraph",
     "rtk read", "rtk wc", "rtk ls", "rtk grep", "rtk find", "rtk cat", "rtk head", "rtk tail",
 )
+# Read-only bridged Antigravity (`agy` headless `request-review` auto-denies any command not in `permissions.allow`):
+# pre-approve safe search/inspection binaries while hard-denying exec/output flags that could mutate files in sandbox.
+AGY_READ_ONLY_CMDS = (
+    "rg", "git log", "git show", "git grep", "git diff", "git status", "git branch", "git rev-parse", "git blame",
+    "git ls-files", "ls", "find", "cat", "head", "tail", "wc", "tree", "file",
+    "rtk read", "rtk wc", "rtk ls", "rtk grep", "rtk find",
+)
+AGY_READ_ONLY_DENY_CMDS = (
+    "rg *--pre*", "find *-exec*", "find *-ok*", "find *-delete*", "git *--output*",
+)
+COMPANY_RESTRICTED_ROOTS = ("appl/Project", "appl/Docs")
+
+
+def company_restricted_dir(workdir: str | Path) -> bool:
+    """True when `workdir` resolves under company-restricted roots (`~/appl/Project`, `~/appl/Docs`) where outbound
+    web queries carrying repo context require explicit user approval (`--allow-fetch` must never auto-enable)."""
+    if not workdir:
+        return False
+    try:
+        resolved = Path(workdir).expanduser().resolve()
+        home = HOME.resolve()
+    except OSError:
+        return False
+    return any(resolved.is_relative_to((home / rel).resolve()) for rel in COMPANY_RESTRICTED_ROOTS)
 # Language: agent ↔ agent exchange uses whatever is cheapest and fastest; whatever is RETURNED to the orchestrating
 # agent or the user is in the language of the request itself (fallback: AGENT_BRIDGE_LANG).
 USER_LANG = os.environ.get("AGENT_BRIDGE_LANG", "English")

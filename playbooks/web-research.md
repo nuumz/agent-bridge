@@ -2,7 +2,8 @@
 name: web-research
 summary: research external docs, APIs, specs, standards, or tools on the live web using search and URL fetching
 level: routine
-triggers: "\\b(research|look up|web search|latest docs|specification|benchmark|compare tools|release notes|cve)\\b|\\bsearch\\s+(?:the\\s+)?(?:web|online|latest|docs?|api|release)|\\blatest\\s+\\S.*\\b(?:docs?|release|spec|version)\\b|ค้นหาข้อมูล|รีเสิร์ช|หาข้อมูล|สเปค|เทียบเครื่องมือ"
+depth: deep
+triggers: "\\b(research|look up|web search|latest docs|specification|benchmark|compare tools|release notes|cve|prior art|literature|state of the art)\\b|\\bsearch\\s+(?:the\\s+)?(?:web|online|latest|docs?|api|release)|\\blatest\\s+\\S.*\\b(?:docs?|release|spec|version)\\b|วิจัย|ค้นคว้า|ค้นหาข้อมูล|รีเสิร์ช|หาข้อมูล|สเปค|เทียบเครื่องมือ"
 form: direct
 peers: agy
 alt_peers: claude

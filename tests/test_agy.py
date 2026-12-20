@@ -183,19 +183,36 @@ class AgyArgv(unittest.TestCase):
         self.assertIn("read_url(*)", s_ask["permissions"]["deny"])
         self.assertIn("execute_url(*)", s_ask["permissions"]["deny"])
         self.assertIn("command(curl)", s_ask["permissions"]["deny"])
-        self.assertNotIn("allow", s_ask["permissions"])
+        self.assertIn("command(rg *--pre*)", s_ask["permissions"]["deny"])
+        self.assertIn("command(find *-exec*)", s_ask["permissions"]["deny"])
+        self.assertIn("command(git *--output*)", s_ask["permissions"]["deny"])
+        self.assertIn("command(rg)", s_ask["permissions"]["allow"])
+        self.assertIn("command(git grep)", s_ask["permissions"]["allow"])
+        self.assertNotIn("read_url(*)", s_ask["permissions"]["allow"])
+
+        scoped = agy.argv(opts(scoped=True), "q")
+        s_scoped = parse_settings(scoped)
+        self.assertNotIn("allow", s_scoped["permissions"], "--scoped omits shell command pre-approvals")
 
         plan = agy.argv(opts(mode="plan"), "q")
         self.assertEqual(plan[plan.index("--mode") + 1], "plan")
         s_plan = parse_settings(plan)
         self.assertEqual(s_plan["agentMode"], "plan")
         self.assertIn("write_file(*)", s_plan["permissions"]["deny"])
+        self.assertIn("command(rg)", s_plan["permissions"]["allow"])
 
         board = agy.argv(opts(mode="ask", board=True), "q")
         s_board = parse_settings(board)
-        self.assertEqual(s_board["permissions"]["allow"], ["mcp(bridge/*)"])
+        self.assertIn("mcp(bridge/*)", s_board["permissions"]["allow"])
+        self.assertIn("command(rg)", s_board["permissions"]["allow"])
         self.assertNotIn("mcp(*)", s_board["permissions"]["deny"])
         self.assertIn("write_file(*)", s_board["permissions"]["deny"])
+
+        fetch = agy.argv(opts(mode="plan", allow_fetch=True), "q")
+        s_fetch = parse_settings(fetch)
+        self.assertIn("read_url(*)", s_fetch["permissions"]["allow"])
+        self.assertNotIn("read_url(*)", s_fetch["permissions"]["deny"])
+        self.assertIn("execute_url(*)", s_fetch["permissions"]["deny"])
 
         write = agy.argv(opts(mode="write"), "q")
         self.assertEqual(write[write.index("--mode") + 1], "accept-edits")
@@ -226,10 +243,31 @@ class AgyArgv(unittest.TestCase):
         ro = agy.preamble(opts())
         self.assertIn("file writes", ro)
         self.assertIn("file:line", ro)
+        self.assertTrue(agy.PREAMBLE_RE.match(ro), "ask preamble must match PREAMBLE_RE")
+        rp = agy.preamble(opts(mode="plan"))
+        self.assertIn("Executive Summary", rp)
+        self.assertIn("file:line", rp)
+        self.assertTrue(agy.PREAMBLE_RE.match(rp), "plan preamble must match PREAMBLE_RE")
+        rf = agy.preamble(opts(mode="plan", allow_fetch=True))
+        self.assertIn("read_url_content", rf)
+        self.assertIn("Executive Summary", rf)
+        self.assertTrue(agy.PREAMBLE_RE.match(rf), "research preamble must match PREAMBLE_RE")
         rw = agy.preamble(opts(mode="write"))
         self.assertIn("git commit/push/tag", rw)
         self.assertIn("caller's checkout", rw)
         self.assertNotIn("caller's checkout", agy.preamble(opts(mode="write", discard_ok=True)))
+
+    def test_deep_model_effort_tier_guard_and_schema(self):
+        agy = ADAPTERS["agy"]
+        deep = agy.argv(opts(depth="deep"), "q")
+        self.assertEqual(deep[deep.index("--model") + 1], "gemini-4-neon-high")
+        # Tiered model IDs (ending in -low/-medium/-high/-xhigh) reject --effort on agy 1.5.32
+        tiered = agy.argv(opts(depth="deep", effort="high"), "q")
+        self.assertNotIn("--effort", tiered)
+        untiered = agy.argv(opts(model="gemini-pro-orchestrator-neon", effort="high",
+                                 schema='{"type":"object"}'), "q")
+        self.assertEqual(untiered[untiered.index("--effort") + 1], "high")
+        self.assertEqual(untiered[untiered.index("--json-schema") + 1], '{"type":"object"}')
 
 
 class AgyFakebinValidation(unittest.TestCase):
@@ -366,6 +404,95 @@ class AgyEnvIsolation(unittest.TestCase):
             self.assertNotIn(dropped, child_env, f"{dropped} leaked into bridged peer env")
         self.assertEqual(child_env.get("ANTIGRAVITY_HOME"), "/custom/agy-home")
         self.assertEqual(child_env.get("ANTIGRAVITY_APP_DATA_DIR"), "/custom/agy-data")
+
+
+class AgyResearchRouting(unittest.TestCase):
+    """Tests `--research`, auto-upgrade from plain `ask-agent agy -m ask`, and company-repo fetch suppression."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.home = root / "home"
+        self.pub_repo = self.home / "appl" / "open-demo"
+        self.company_repo = self.home / "appl" / "Project" / "corp-svc"
+        self.docs_repo = self.home / "appl" / "Docs" / "internal-spec"
+        for d in (self.pub_repo, self.company_repo, self.docs_repo):
+            d.mkdir(parents=True)
+        self.bindir = root / "fakebin"
+        shutil.copytree(FAKEBIN, self.bindir, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.bindir / "agy").chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def dry_ask(self, workdir: Path, *args: str) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("AGENT_BRIDGE_", "FAKEBIN_", "ANTIGRAVITY_HOME"))}
+        env.update({"PATH": f"{self.bindir}{os.pathsep}{env.get('PATH', '')}",
+                    "HOME": str(self.home), "USER": "tester"})
+        return subprocess.run([sys.executable, str(BIN / "ask-agent"), "agy", "-d", str(workdir),
+                               "--no-board", *args], capture_output=True, text=True, env=env, timeout=30)
+
+    def test_explicit_research_flag_selects_plan_deep_model_and_fetch_on_public_repo(self):
+        r = self.dry_ask(self.pub_repo, "--dry-run", "--research", "-m", "ask",
+                         "Compare MCP streamable HTTP vs A2A SSE streaming")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["mode"], "plan")
+        self.assertEqual(data["depth"], "deep")
+        self.assertEqual(data["role"], "web-researcher")
+        self.assertEqual(data["model"], "gemini-4-neon-high")
+        self.assertTrue(data["allow_fetch"])
+        argv = data["argv"]
+        self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+        settings = parse_settings(argv)
+        self.assertIn("read_url(*)", settings["permissions"]["allow"])
+        self.assertIn("command(rg)", settings["permissions"]["allow"])
+
+        bad = self.dry_ask(self.pub_repo, "--research", "-m", "write", "edit file")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--research is read-only", bad.stderr)
+
+    def test_plain_peer_ask_auto_upgrades_web_research_and_local_search_summary(self):
+        # Web research prompt passed with peer-ask's default `-m ask` auto-upgrades to plan + deep + allow_fetch
+        web = self.dry_ask(self.pub_repo, "--dry-run", "-m", "ask",
+                           "ช่วยทำวิจัยและค้นหาข้อมูล official docs เรื่อง A2A protocol specification ล่าสุดพร้อมสรุป")
+        self.assertEqual(web.returncode, 0, web.stderr)
+        wdata = json.loads(web.stdout)
+        self.assertEqual(wdata["mode"], "plan")
+        self.assertEqual(wdata["model"], "gemini-4-neon-high")
+        self.assertTrue(wdata["allow_fetch"])
+        self.assertIn("auto-selected agy research profile", web.stderr)
+
+        # Local codebase search + summary upgrades to `-m plan --depth deep` WITHOUT enabling web fetch
+        local = self.dry_ask(self.pub_repo, "--dry-run", "-m", "ask",
+                             "Search and summarize how retry orchestration works across this codebase")
+        self.assertEqual(local.returncode, 0, local.stderr)
+        ldata = json.loads(local.stdout)
+        self.assertEqual(ldata["mode"], "plan")
+        self.assertEqual(ldata["depth"], "deep")
+        self.assertFalse(ldata["allow_fetch"])
+        largv = ldata["argv"]
+        self.assertEqual(largv[largv.index("--model") + 1], "gemini-4-neon-high")
+        self.assertIn("Executive Summary", largv[-1])
+
+    def test_company_restricted_repos_never_auto_enable_fetch(self):
+        for restricted in (self.company_repo, self.docs_repo):
+            r1 = self.dry_ask(restricted, "--dry-run", "--research",
+                              "Research latest Spring Boot OAuth2 release notes and summarize")
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertEqual(d1["mode"], "plan")
+            self.assertFalse(d1["allow_fetch"], f"auto-fetch leaked on {restricted}")
+            self.assertIn("company-restricted repo", r1.stderr)
+            s1 = parse_settings(d1["argv"])
+            self.assertIn("read_url(*)", s1["permissions"]["deny"])
+            self.assertNotIn("read_url(*)", s1["permissions"].get("allow", []))
+
+            r2 = self.dry_ask(restricted, "--dry-run", "--role", "web-researcher",
+                              "Check external specification")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertFalse(json.loads(r2.stdout)["allow_fetch"], f"role auto-fetch leaked on {restricted}")
 
 
 if __name__ == "__main__":
