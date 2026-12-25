@@ -1263,8 +1263,9 @@ One resumable flow (`work/<name>/flow.json`) over two existing tools, with the d
 
 `bridge-fix run <name>` on an existing flow resumes at its stage. A failed fix stays at `fix`: `bridge-fix decide` again
 replaces the earlier ruling in the agreement's Ruling section (what the implementer reads; the card is closed once —
-a re-rule closes it only if the first ruling could not); the next fix is told what the earlier attempt left in the
-worktree, or `decide --fresh` / `run --fresh` discards it first (refused when the branch carries commits beyond its
+a re-rule closes it only if the first ruling could not), and `decide <name> --note '…'` alone keeps the ruling and adds
+the note — how a place the review left open is left out on purpose; the next fix is told what the earlier attempt
+left in the worktree, or `decide --fresh` / `run --fresh` discards it first (refused when the branch carries commits beyond its
 base); `bridge-fix run <name> --files … --verify …` records new gates on the flow and the agreement (validated like
 `decide`; a done flow is left alone) before the fix re-runs — `--files`/`--verify` left out keep what the flow has.
 Hop guard and `-p` egress gate as everywhere (see §5/§6/§8).
