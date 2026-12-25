@@ -365,6 +365,8 @@ class Reruns(unittest.TestCase):
             "| src/job.py:9 | OPEN-1: closed, unlike OPEN-2 | low | no | y |": two[1:],
             "| src/job.py:9 | OPEN-1: still skips | - | still open | y |": two[1:],          # a yes: it stands anew
             "| src/job.py:9 | Open 1: closed | low | no | y |": two[1:],
+            "| src/job.py:9 | ✅ OPEN-1: closed | low | no | y |": two[1:],
+            "| OPEN-1/OPEN-2 | closed | low | no | y |": [],
             "| src/job.py:9 | OPEN\u20111: closed | low | no | y |": two[1:],
             "| src/job.py:9 | not proven: OPEN-1: closed | low | no | y |": two[1:],
             "| src/db.py:9 | open 2 connections per call | low | no | y |": two,
@@ -389,6 +391,56 @@ class Reruns(unittest.TestCase):
                        cwd=self.repo, check=True, capture_output=True)
         self.assertIn("still open outside", self.go("src/x.py", [self.X], [self.NONE]))
         self.assertIn(OUTSIDE, self.review_prompts[0])
+
+    def test_a_finding_on_a_folder_of_the_agreed_set_is_sent_back(self):
+        row = HEAD + "| tests/ | no regression test for the fix | high | yes | y |\nBRIDGE_VERDICT=REVISE"
+        for files in ("src/x.py,tests/", "src/x.py,tests/**", "src/x.py,tests/test_x.py"):
+            self.assertEqual(self.go(files, [self.X], [row, self.DONE], fresh=True), "READY FOR REVIEW", files)
+            self.assertIn("no regression test", self.write_prompts[1], files)
+        self.assertEqual(self.w.split_must_fix("| docs/ | f | high | yes | y |", ["tests/"], [], ["docs/a.md"])[0], [])
+
+    def test_an_open_row_answered_by_its_number_alone_keeps_its_file(self):
+        self.go("src/x.py", [self.X], [self.OPEN])
+        for cells in ("OPEN-1 | src/job.py:9 | the job still skips", "OPEN-1 | the job still skips",
+                      "(general) | OPEN-1: the job still skips"):
+            still = HEAD + f"| {cells} | high | yes | y |\nBRIDGE_VERDICT=REVISE"
+            self.assertIn("still open outside", self.go("src/x.py", [self.X], [still]), cells)
+            self.assertEqual((self.row["needs_files"], len(self.write_prompts)), (["src/job.py"], 1), cells)
+            left = self.w.left_open(self.root / "work" / "w" / "rounds.json")
+            self.assertEqual(left, ["| src/job.py:9 | the job still skips | high | yes | y |"], cells)
+        two = self.w.placed("| OPEN-1, OPEN-2 | still | high | yes | y |", ["| a.py:1 | f |", "| b.py:2 | f |"])
+        self.assertEqual([self.w.cited_file(r, ["a.py", "b.py"]) for r in two.splitlines()], ["a.py", "b.py"])
+
+    def test_the_record_of_an_older_version_or_one_cut_short_still_leaves_its_rows_open(self):
+        record = self.root / "work" / "w" / "rounds.json"
+        self.go("src/x.py", [self.X], [self.OPEN])
+        whole = record.read_text()
+        last = json.loads(whole)[-1]
+        old = {k: v for k, v in last.items() if k != "still_open"} | {"must_fix": [ROW_A2]}
+        self.assertEqual(self.w.left_open(record), [OUTSIDE])
+        record.write_text(json.dumps([old]))
+        self.assertEqual(self.w.left_open(record), [ROW_A2, OUTSIDE])
+        self.assertIn("NOT DONE", self.go("src/x.py", [self.X], [self.NONE]))
+        record.write_text(whole[:len(whole) // 2])
+        self.assertIn("NOT DONE", self.go("src/x.py", [self.X], [self.NONE]))
+        self.assertIn("could not be read", self.review_prompts[0])
+        self.assertEqual(self.go("src/x.py", [self.X], [self.DONE]), "READY FOR REVIEW")
+
+    def test_a_row_of_an_unusable_review_is_asked_about_in_the_next_run(self):
+        self.assertIn("no review", self.go("src/x.py", [self.X], [OUTSIDE]))
+        self.assertIn("still open outside", self.go("src/x.py", [self.X], [self.NONE]))
+
+    def test_a_discarded_branch_takes_its_rows_with_it(self):
+        self.go("src/x.py", [self.X], [self.OPEN])
+        for cmd in (["worktree", "remove", "--force", ".claude/worktrees/bridge-w"], ["branch", "-D", "bridge/w"]):
+            subprocess.run(["git", *cmd], cwd=self.repo, check=True, capture_output=True)
+        self.go("src/x.py", [None], [self.NONE])
+        self.assertEqual(self.go("src/x.py", [self.X], [self.NONE]), "READY FOR REVIEW")
+
+    def test_a_file_named_like_a_number_is_a_file(self):
+        for file in ("src/open_1.py", "open_1.py", "OPEN-1.md", "open-1/x.py"):
+            row = f"| {file}:3 | see OPEN-1 | high | yes | y |"
+            self.assertEqual((self.w.must_fix_rows(row), self.w.unanswered([OUTSIDE], row)), ([row], [OUTSIDE]), file)
 
     def test_two_thai_findings_on_one_file_are_two(self):
         rows = [f"| src/job.py:9 | {t} | high | yes | y |" for t in ("ข้ามรายการที่ค้าง", "ไม่คืนเงินเมื่อถูกปฏิเสธ")]

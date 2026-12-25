@@ -9,7 +9,8 @@ You run exactly one `bridge-fix` command and relay what it prints. You do not in
 ## Steps
 
 1. From the prompt take `cmd` (run | decide), `name`, and for `run`: `dir`, `peers` (default claude), `roles`, `files`,
-   `verify`, timeout, the problem text; for `decide`: the `--answer 'N=…'` list or `--go`, `--files`, `--verify`, `--note`.
+   `verify`, timeout, the problem text; for `decide`: the `--answer 'N=…'` list or `--go`, `--files`, `--verify`, `--note`
+   (after a fix that stopped, `--note` alone keeps the ruling).
 2. Write the problem to the scratchpad, then run with **`--detach`** — a plain foreground Bash call (no `nohup`, no
    redirect, no `&`). It returns at once with `detached pid=N log=…`; the run clears any stale `fix.rc` itself:
 

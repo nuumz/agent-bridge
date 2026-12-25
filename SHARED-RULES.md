@@ -1203,7 +1203,8 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    A must-fix row stays open until it is answered: it is carried, numbered `OPEN-n`, into every later review of the
    run and of the next one, and closes only on a row whose finding starts with that number and says no. NONE, another
    finding on the same file or an edit to it closes nothing, and no run with an open row is READY. In the must-fix cell
-   only a clear no is a no.
+   only a clear no is a no. The rows live in `rounds.json` until the branch is discarded; a record that cannot be read
+   is an open row itself.
    The reviewer also gets the implementer's note, as leads to check. The diff in the prompt is capped (60000 characters,
    8000 per new file): a cut is marked where it happens, the reviewer is told to read the rest in the worktree, and the
    report says so.

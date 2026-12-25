@@ -248,9 +248,11 @@ def review_prompt(o, allowed: list[str], diff: str, verify_rc: int, verify_tail:
 SEVERITY_RE = re.compile(r"\W*(critical|high|medium|low|สูง|ปานกลาง|กลาง|ต่ำ)\W*", re.I)
 CLEAR_NO_RE = re.compile(r"\W*(no|none|n|n/a|false|ไม่(ใช่|ต้อง(แก้)?)?)(\W*|\W*[(,;:—–-].*)", re.I)       # not "not fixed"
 CLEAR_YES_RE = re.compile(r"\W*(yes|y|true|ใช่)(\W.*)?", re.I)
-OPEN_NO = r"OPEN(?:[-_\u2010-\u2013]\d+|\s?\d+(?=\W*(?:[:|,]|$)))"       # `OPEN-1`, `Open 1:` — not "open 2 connections"
-OPEN_LABEL_RE = re.compile(rf"\W*(?:(?:out-of-agreement|not proven)\W+)*({OPEN_NO}(?:\W+(?:and\W+|และ\W*)?{OPEN_NO})*)",
-                           re.I)
+# `OPEN-1`, `Open 1:` — not "open 2 connections", and not a file named open_1.py
+OPEN_NO = r"OPEN(?:[-_\u2010-\u2013]\d+(?!\.?\w|/(?!OPEN))|\s?\d+(?=\W*(?:[:|,]|$)))"
+OPEN_LABEL_RE = re.compile(rf"(\s*)[^\w\s|]*\s*((?:(?:out-of-agreement|not proven)\W+)*)"
+                           rf"({OPEN_NO}(?:\W+(?:and\W+|และ\W*)?{OPEN_NO})*)[\])*_`:\s]*", re.I)
+PATH_CELL_RE = re.compile(r"[\[(*`]*[\w.@/-]*(/|\.[A-Za-z])")       # its first word is a path
 
 
 def row_cells(line: str) -> list[str]:
@@ -277,8 +279,29 @@ def must_fix_rows(table: str) -> list[str]:
     lines = table.splitlines()
     head = {i for i, nxt in enumerate(lines[1:]) if re.fullmatch(r"[\s|:-]*-{3,}[\s|:-]*", nxt) and "|" in nxt
             and not any(SEVERITY_RE.fullmatch(c) for c in row_cells(lines[i])[1:])}       # a finding is never the header
-    return [re.sub(rf"\[?\b{OPEN_NO}\]?[:\s]*", "", ln.strip(), flags=re.I) for i, ln in enumerate(lines)
+    return ["|".join(OPEN_LABEL_RE.sub(r"\1\2", c, count=1) if OPEN_LABEL_RE.match(c) and j < 3 else c
+                     for j, c in enumerate(ln.strip().split("|"))) for i, ln in enumerate(lines)
             if i not in head and marked(ln)]
+
+
+def placed(review: str, earlier: list[str]) -> str:
+    """The review with every numbered row on its file:line. A row that names none (`| OPEN-1 | still skips | …`) is
+    about the place of the open row it answers, one line per number."""
+    out = []
+    for ln in review.splitlines():
+        cells = row_cells(ln)
+        at = next((i for i, c in enumerate(cells[:2]) if OPEN_LABEL_RE.match(c)), None) if len(cells) > 2 else None
+        if at is not None and not PATH_CELL_RE.match(OPEN_LABEL_RE.sub("", cells[0], count=1)):
+            label = OPEN_LABEL_RE.match(cells[at])
+            said = [OPEN_LABEL_RE.sub(r"\2", cells[at], count=1), *cells[at + 1:]]
+            said = said if said[0] else said[1:]
+            place = said.pop(0) if at == 0 and len(said) > 4 and PATH_CELL_RE.match(said[0]) else ""
+            open_rows = [int(n) for n in re.findall(r"\d+", label[3]) if 0 < int(n) <= len(earlier)]
+            if open_rows:
+                out += [f"| {place or row_cells(earlier[n - 1])[0]} | OPEN-{n}: {' | '.join(said)} |" for n in open_rows]
+                continue
+        out.append(ln)
+    return "\n".join(out)
 
 
 def cited_file(row: str, tree: list[str], roots: tuple = (), touched_files: list[str] = ()) -> str:
@@ -312,7 +335,8 @@ def split_must_fix(table: str, allowed: list[str], touched_files: list[str], tre
     inside, beyond = [], []
     for row in must_fix_rows(table):
         file = cited_file(row, tree, roots, touched_files)
-        (beyond if allowed and file and outside([file], allowed) else inside).append(row)
+        folder = any(g.startswith(f"{file}/") for g in allowed)         # `tests/` when the set holds something in it
+        (beyond if file and not folder and outside([file], allowed) else inside).append(row)
     return inside, beyond
 
 
@@ -332,7 +356,7 @@ def unanswered(earlier: list[str], review: str) -> list[str]:
     def told(row: str) -> str:
         return re.sub(r"\W+", "", "".join(row_cells(row)[:2])).lower()
     seen = {n for ln in review.splitlines() if marked(ln) is not None for c in row_cells(ln)[:2]
-            if (m := OPEN_LABEL_RE.match(c)) for n in re.findall(r"\d+", m[1])}
+            if (m := OPEN_LABEL_RE.match(c)) for n in re.findall(r"\d+", m[3])}
     again = {told(r) for r in must_fix_rows(review)}
     return [r for i, r in enumerate(earlier, 1) if str(i) not in seen and told(r) not in again]
 
@@ -344,11 +368,18 @@ def files_to_add(rows: list[str], tree: list[str], roots: tuple) -> list[str]:
 
 
 def left_open(rounds_file: Path) -> list[str]:
-    """The rows the last review of an earlier run on this worktree left open."""
+    """The rows the last review of an earlier run on this worktree left open. A record that cannot be read is an open
+    row itself: what it held is unknown, so the next review has to say the task is done."""
     try:
-        return json.loads(rounds_file.read_text())[-1].get("still_open") or []
-    except (OSError, ValueError, IndexError):
+        last = json.loads(rounds_file.read_text())[-1]
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError, IndexError):
+        return ["| (general) | the record of the earlier run could not be read: say whether the task is done "
+                "| high | yes | what it left open is unknown |"]
+    if "still_open" in last:
+        return last["still_open"]
+    return list(dict.fromkeys([*last.get("must_fix", []), *must_fix_rows(last.get("review") or "")]))    # before OPEN-n
 
 
 def review_fixes(review: str, allowed: list[str], touched_files: list[str], tree: list[str] = (),
@@ -701,7 +732,9 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                             f"--fresh discards it")
         if carried_note:
             print(f"[work] {carried_note}", file=sys.stderr)
-    if resumed:
+    if not resumed:                         # the name starts over: the rows went with the branch that was discarded
+        (out / "rounds.json").unlink(missing_ok=True)
+    else:
         still_open = left_open(out / "rounds.json")      # with --fresh too: the attempt goes, what it left open stays
         now, beyond = split_must_fix("\n".join(still_open), allowed, [], repo_files(wt), (wt, repo))
         if now:
@@ -752,13 +785,17 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
         review_ok = review_valid(rrc, review)
         last_verdict = review_verdict(review) if review_ok else None
         fixes, again = [], []
-        if review_ok:                       # else the earlier rows stand as they were
-            own = [f for f in files if f not in bad]        # a file touched against the agreement is reverted, not fixed
-            silent, rows = unanswered(still_open, review), must_fix_rows(review)
-            again, beyond = split_must_fix("\n".join(silent), allowed, own, tree, roots)
-            fixes = review_fixes(review, allowed, own, tree, roots)
+        said = placed(review, still_open)
+        rows = must_fix_rows(said)
+        own = [f for f in files if f not in bad]            # a file touched against the agreement is reverted, not fixed
+        if review_ok:
+            silent = unanswered(still_open, said)
+            again = must_fix("\n".join(silent), allowed, own, tree, roots)
+            fixes = review_fixes(said, allowed, own, tree, roots)
             still_open = rows + [r for r in fixes if r not in rows] + silent     # a bare REVISE is a row too
-            beyond = split_must_fix(review, allowed, own, tree, roots)[1] + beyond
+        else:                               # it closes nothing, and what it did find is not lost
+            still_open += [r for r in rows if r not in still_open]
+        beyond = split_must_fix("\n".join(still_open), allowed, own, tree, roots)[1]
         if not review_ok:
             print(f"[work] review not usable (rc={rrc}; needs a finished table or NONE) — the result cannot be READY",
                   file=sys.stderr)
@@ -769,7 +806,9 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                        "review_rc": rrc, "review": review, "verdict": review_verdict(review), "must_fix": fixes,
                        "still_open": still_open, "diff_cut": cut, "repeat_findings": rep,
                        "asked": asked.group(1) if asked else ("?" if rc == 5 else None)})
-        (out / "rounds.json").write_text(json.dumps(rounds, ensure_ascii=False, indent=2))
+        whole = out / "rounds.json.tmp"     # replaced in one step: a killed run never leaves half a record
+        whole.write_text(json.dumps(rounds, ensure_ascii=False, indent=2))
+        os.replace(whole, out / "rounds.json")
         if vrc == 0 and not fixes and not bad:
             break                       # review_ok False here still ends the loop: a re-write would not fix a missing review
         feedback = ((f"- verify command failed (exit {vrc}):\n{vtail}\n" if vrc else "")
