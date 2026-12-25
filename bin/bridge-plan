@@ -1361,6 +1361,9 @@ def learn(o) -> int:
                 by_skill[sk][0] += 1
         if by_skill:
             print("  skills: " + " ".join(f"{k}={a}/{t}" for k, (a, t) in sorted(by_skill.items())))
+        if narrow := sum(1 for r in ws if r.get("needs_files")):
+            suggestions.append(f"implement: {narrow}/{len(ws)} bridge-work runs left the task open in files outside "
+                               f"--files — list every place the cause reaches before agreeing the set")
         if len(ws) >= 5 and ready / len(ws) < 0.6:
             suggestions.append(f"implement: only {ready}/{len(ws)} bridge-work runs ended READY — tighten --files/--verify or the task text")
         for sk, (a, t) in by_skill.items():
@@ -1699,7 +1702,8 @@ def outcome_facts(row: dict, tag: str) -> tuple[dict, str | None, bool]:
         text = md_section(report.read_text(errors="replace"), "## Root cause") if report.is_file() else ""
         return facts, text[:EXCERPT_CAP] or None, False
     d = WORK / tag
-    facts = {"source": "work", **{k: row.get(k) for k in ("ok", "verify_rc", "rounds", "settled", "unchanged")}}
+    facts = {"source": "work", **{k: row.get(k) for k in ("ok", "verify_rc", "rounds", "settled", "unchanged")},
+             **({"needs_files": row["needs_files"]} if row.get("needs_files") else {})}
     if not d.is_dir():
         return facts, None, True
     try:
@@ -1708,7 +1712,8 @@ def outcome_facts(row: dict, tag: str) -> tuple[dict, str | None, bool]:
     except (OSError, json.JSONDecodeError, AttributeError):
         pass
     report = (d / "report.md").read_text(errors="replace") if (d / "report.md").is_file() else ""
-    text = "\n\n".join(s for s in (md_section(report, "## Result"), md_section(report, "### still must-fix")) if s)
+    text = "\n\n".join(s for s in (md_section(report, "## Result"), md_section(report, "### still must-fix"),
+                                  md_section(report, "### still open outside the agreed files")) if s)
     return facts, text[:EXCERPT_CAP] or None, False
 
 
@@ -1730,7 +1735,7 @@ def status_of(r: dict, row: dict | None, facts: dict, spawned_rc: int | None, ca
         return "open"
     if row.get("rc") == 5 or row.get("asked_back"):
         return "asked"
-    if row.get("type") == "work" and row.get("unchanged") and row.get("verify_rc") == 0:
+    if row.get("type") == "work" and row.get("unchanged") and row.get("verify_rc") == 0 and not row.get("open_outside"):
         return "unverified"     # the worker found nothing to change: the user accepts or drops it (ruling 2026-12-08)
     if row.get("type") == "work" or row.get("rc") not in (0, 5):
         return "failed"
@@ -2555,7 +2560,8 @@ def wake_once(o, conn, tid: int, name: str, rows: list[dict], meta: dict) -> tup
     diff = make_diff(prev, json.loads(last["fingerprint"]) if last else {}, snap, fp,
                      {k: derived[int(k)]["excerpt"] for k in moved if derived[int(k)]["excerpt"]},
                      {item_tag(name, int(k)): {f: derived[int(k)]["facts"].get(f) for f in
-                                               ("ok", "verify_rc", "rounds", "settled", "unchanged")}
+                                               ("ok", "verify_rc", "rounds", "settled", "unchanged", "needs_files")
+                                               if f != "needs_files" or f in derived[int(k)]["facts"]}
                       for k in moved if derived[int(k)]["facts"].get("source") == "work"
                       and derived[int(k)]["evidence"] != "gone"},
                      posts, last_notes(last) + [f"item {i} lost" for i, d in derived.items() if d["status"] == "lost"])
