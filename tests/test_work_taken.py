@@ -152,6 +152,12 @@ class LearnPrintsTaken(unittest.TestCase):
         got = self.learn(rows, {"ready": "landed", "failed": "dropped", "u": "pending"})
         self.assertIn("as the run left them): pending=1\n", got)
 
+    def test_runs_stopped_by_a_narrow_file_set_are_told_to_widen_it(self):
+        rows = [{**self.work("a", ok=False), "needs_files": ["src/job.py"]}, {**self.work("b"), "needs_files": []},
+                self.work("c")]                                                 # a row from before the field
+        self.assertIn("1/3 bridge-work runs left the task open in files outside", self.learn(rows, {}))
+        self.assertNotIn("left the task open", self.learn(rows[1:], {}))
+
 
 if __name__ == "__main__":
     unittest.main()
