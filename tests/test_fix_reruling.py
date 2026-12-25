@@ -133,6 +133,18 @@ class Reruling(unittest.TestCase):
         fl = self.fix.load("t")
         self.assertEqual((fl["files"], fl["verify"]), ("a.py,c.py", "make check"))
 
+    def test_a_note_alone_after_a_stopped_fix_keeps_the_ruling(self):
+        self.assertEqual(self.decide(note="leave job.py out"), 2)                      # nothing ruled yet
+        self.decide(answer=["1=B raise", "2=B rename"], files="a.py", verify="pytest -q")
+        self.assertEqual(self.decide(note="leave job.py out"), 0)
+        text = self.agreement()
+        self.assertIn("→ **B raise**", text)
+        self.assertIn("→ **B rename**", text)
+        self.assertIn("- note: leave job.py out\n", text)
+        self.decide(note="leave api.py out")
+        self.assertIn("- note: leave job.py out; leave api.py out\n", self.agreement())
+        self.assertEqual(self.fix.load("t")["ruling"], {"1": "B raise", "2": "B rename"})
+
     def test_only_the_ruling_section_is_rewritten(self):
         self.assertEqual(self.decide(answer=["1=B raise", "2=A yes"], files="a.py", verify="pytest -q"), 0)
         text = self.agreement()

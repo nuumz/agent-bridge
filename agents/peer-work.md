@@ -51,5 +51,6 @@ rc=<n> — <meaning>
 
 Exit code meanings — copy the matching line:
 - 0 READY FOR REVIEW: verify passed, no must-fix left, no file outside the allowed set — the branch waits for the user
-- 1 NOT DONE: verify red, must-fix left, or a file outside the set after the last round — the report says which
+- 1 NOT DONE: verify red, must-fix left, a file outside the set after the last round, or the task still open in files
+  the set leaves out (the report names them and the `--files` to run again with) — the report says which
 - 2 usage error (quote the bridge-work message) · 3 agreement missing (quote the card path — the user fills it) or hop guard

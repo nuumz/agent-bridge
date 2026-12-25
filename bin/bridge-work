@@ -15,7 +15,8 @@ Pipeline (each peer step is an ordinary `ask-agent` run — background, on the b
   3. verify     the verify command runs in the worktree by THIS script (no model) → rc + tail; touched files are checked
                 against --files (a file outside the set is a finding, never silently kept)
   4. review     reviewer peer, `-m ask`, over `git diff <base>` → table `file:line — finding — severity — must-fix`
-  5. loop       must-fix=yes findings or a red verify go back to the implementer, at most --rounds times
+  5. loop       must-fix=yes findings or a red verify go back to the implementer, at most --rounds times; one in a file
+                outside --files is never sent back (nobody writes there) — it makes the run NOT DONE and names the file
   5a. settle    with --settle, max(1, ceil(0.10 × rounds)) of --rounds are kept out of the loop; when the work is not
                 READY they run the implementer as a new `-m plan` process that ends with a json `settlement` block →
                 work/<name>/settlement.json (never makes the work READY); --settle with --rounds < 2 is exit 2
@@ -33,6 +34,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -116,6 +118,8 @@ def review_valid(rc: int, review: str) -> bool:
     text = VERDICT_LINE_RE.sub("", review or "").strip()
     lines = [ln.strip() for ln in text.splitlines()]
     is_table = any(re.fullmatch(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?", ln) for ln in lines)
+    # a verdict and full rows are a table even without the |---| line (Haiku leaves it out)
+    is_table = is_table or (review_verdict(review) is not None and any(ln.count("|") >= 4 for ln in lines))
     has_none = text.upper() == "NONE" or (review_verdict(review) is not None and "NONE" in (ln.upper() for ln in lines))
     return rc == 0 and (has_none or is_table)
 
@@ -130,6 +134,11 @@ def touched(wt: Path, base: str) -> list[str]:
     files = set(r.stdout.split("\0"))
     files |= set(git(wt, "ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0"))
     return sorted(files - {""})
+
+
+def repo_files(wt: Path) -> list[str]:
+    """Every file the worktree holds, ignored ones aside."""
+    return git(wt, "ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout.split("\0")[:-1]
 
 
 def outside(files: list[str], allowed: list[str]) -> list[str]:
@@ -177,42 +186,208 @@ def write_prompt(o, allowed: list[str], round_no: int, feedback: str, skill_adde
             f"do and why). Write the answer in the reply body; do not narrate. {lang_rule(o.task)}")
 
 
+DIFF_CAP, NEW_FILE_CAP = 60000, 8000
+
+
+def review_diff(wt: Path, base: str, files: list[str]) -> tuple[str, str]:
+    """The change as the reviewer gets it, and '' or what was cut from it — said at the cut, in the prompt, in the
+    report: a reviewer who takes a cut diff for the whole change approves what it never saw."""
+    tracked = git(wt, "diff", "--name-only", "-z", base, "--").stdout.split("\0")
+    diff, cut = git(wt, "diff", base, "--").stdout, []
+    for f in files:
+        if f in tracked or not (wt / f).is_file():
+            continue
+        text = (wt / f).read_text(errors="replace")
+        if len(text) > NEW_FILE_CAP:
+            cut.append(f"new file {f}: first {NEW_FILE_CAP} of {len(text)} characters")
+            text = text[:NEW_FILE_CAP] + f"\n[CUT HERE — read the rest of {f} in the worktree]"
+        diff += f"\n--- new file: {f}\n{text}"
+    if len(diff) > DIFF_CAP:
+        cut.append(f"whole diff: first {DIFF_CAP} of {len(diff)} characters")
+        diff = diff[:DIFF_CAP] + "\n[CUT HERE — read the remaining files in the worktree]"
+    return diff, "; ".join(cut)
+
+
 def review_prompt(o, allowed: list[str], diff: str, verify_rc: int, verify_tail: str, bad: list[str],
-                  skill_addendum: str = "") -> str:
+                  skill_addendum: str = "", cut: str = "", files: list[str] = (), earlier: list[str] = (),
+                  note: str = "") -> str:
     return (f"Review this diff (branch bridge/{o.name}, produced by another agent for the task below) for correctness, "
             f"convention and scope. Task:\n\n{o.task}\n\n"
-            f"Agreement: the implementer may touch ONLY {', '.join(allowed)}. A task item that would need any other file is "
-            f"out of the agreement by design — report it as severity=low, must-fix=no, finding prefixed `out-of-agreement:`; "
-            f"never demand a file outside the set.\n\n"
+            f"First settle whether the task is done: what it reports or asks for, and each written rule it cites. The diff "
+            f"is where the change is, not where the review ends — open the files in this worktree and look for the same "
+            f"cause elsewhere: another caller, a job, a reader of the value, an error path.\n\n"
+            f"Agreement: the implementer may touch ONLY {', '.join(allowed)} and is never sent outside that set. A finding "
+            f"in any other file is still a row, on that file's own repo-relative path:line, prefixed "
+            f"`out-of-agreement:`, with the severity it really has:\n"
+            f"- must-fix=yes when it leaves the reported problem reachable, leaves a written rule for it broken, or goes "
+            f"wrong on a state this change creates or lets happen more often — name the input that reaches it under why. "
+            f"It tells the user that the agreed set is too small.\n"
+            f"- must-fix=no when its cause is another one, when the task leaves that place out by name, or when you "
+            f"cannot show that it happens (prefix `not proven:` and say what would settle it). Being outside the set is "
+            f"never the reason for a no.\n\n"
             f"Verify command `{o.verify}` exit={verify_rc}; last lines:\n{verify_tail}\n"
             + (f"\nFiles touched OUTSIDE the allowed set (a finding by definition, must-fix=yes): {', '.join(bad)}\n" if bad else "")
             + skill_addendum
-            + f"\nDiff:\n```diff\n{diff[:60000]}\n```\n\n"
+            + ("\nAn earlier review left these open. Your table answers every one of them in a row of its own — same "
+               "file:line, the finding prefixed with its number (`OPEN-1:`) — must-fix=yes while it is open, must-fix=no "
+               "when it is closed or the task now leaves it out, and why. NONE is not an answer while this list has "
+               "rows:\n" + numbered(earlier) + "\n" if earlier else "")
+            + (f"\nThe implementer's own note — leads to check, not evidence; what it lists under OPEN is not done:\n"
+               f"{note[-3000:]}\n" if note else "")
+            + (f"\nThe diff below is CUT ({cut}). Files in the change: {', '.join(files)}. Read in this worktree every "
+               f"one that is not shown whole.\n" if cut else "")
+            + f"\nDiff:\n```diff\n{diff}\n```\n\n"
             "Reply ONLY with a markdown table `file:line | finding | severity (high/medium/low) | must-fix (yes/no) | why`, "
-            "or the single word NONE. must-fix=yes only for defects that make the change wrong, unsafe, or outside the task. "
+            f"{'' if earlier else 'or the single word NONE. '}"
+            "must-fix=yes only for what makes the change wrong or unsafe, goes beyond the task, or "
+            "leaves the task undone. "
             "Then end with exactly one line: `BRIDGE_VERDICT=APPROVE` when no row is must-fix=yes, else "
             "`BRIDGE_VERDICT=REVISE`. Write the answer in the reply body; do not narrate. " + lang_rule(o.task))
 
 
-def must_fix(table: str, allowed: list[str], touched_files: list[str]) -> list[str]:
-    """must-fix=yes rows; a row that only asks for a file outside the agreed set is dropped (the agreement wins)."""
-    rows = []
-    for ln in table.splitlines():
-        if not (ln.startswith("|") and re.search(r"\|\s*yes\s*\|", ln, re.I)) or re.search(r"must-fix", ln, re.I):
-            continue
-        cell = ln.strip("| ").split("|")[0].strip().strip("`")
-        file = re.split(r":\d", cell)[0].strip()
-        if allowed and file and file not in touched_files and outside([file], allowed):
-            continue
-        rows.append(ln.strip())
-    return rows
+SEVERITY_RE = re.compile(r"\W*(critical|high|medium|low|สูง|ปานกลาง|กลาง|ต่ำ)\W*", re.I)
+CLEAR_NO_RE = re.compile(r"\W*(no|none|n|n/a|false|ไม่(ใช่|ต้อง(แก้)?)?)(\W*|\W*[(,;:—–-].*)", re.I)       # not "not fixed"
+CLEAR_YES_RE = re.compile(r"\W*(yes|y|true|ใช่)(\W.*)?", re.I)
+# `OPEN-1`, `Open 1:` — not "open 2 connections", and not a file named open_1.py
+OPEN_NO = r"OPEN(?:[-_\u2010-\u2013]\d+(?!\.?\w|/(?!OPEN))|\s?\d+(?=\W*(?:[:|,]|$)))"
+OPEN_LABEL_RE = re.compile(rf"(\s*)[^\w\s|]*\s*((?:(?:out-of-agreement|not proven)\W+)*)"
+                           rf"({OPEN_NO}(?:\W+(?:and\W+|และ\W*)?{OPEN_NO})*)[\])*_`:\s]*", re.I)
+PATH_CELL_RE = re.compile(r"[\[(*`]*[\w.@/-]*(/|\.[A-Za-z])")       # its first word is a path
 
 
-def review_fixes(review: str, allowed: list[str], touched_files: list[str]) -> list[str]:
+def row_cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def marked(line: str) -> bool | None:
+    """The must-fix cell of a review row: True, False, or None when the line has none (the header, prose). It is the
+    cell after the severity, or the fourth of five; anything there but a clear no is a yes."""
+    cells = [re.sub(r"must-?fix\s*[=:]\s*", "", c, flags=re.I) for c in row_cells(line)]
+    at = [i for i, c in enumerate(cells[:-1]) if i and SEVERITY_RE.fullmatch(c)]
+    if at or len(cells) == 5:
+        cell = cells[at[-1] + 1] if at else cells[3]
+        if not at and (re.match(r"\W*(must[-_ ]?fix|ต้องแก้)", cell, re.I) or not cell.strip("-–— :")):
+            return None                                     # the header, the separator, a filler row
+        return not CLEAR_NO_RE.fullmatch(cell)
+    if any(CLEAR_YES_RE.fullmatch(c) for c in cells[2:]):
+        return True
+    return False if any(CLEAR_NO_RE.fullmatch(c) and re.search(r"\w", c) for c in cells[2:]) else None
+
+
+def must_fix_rows(table: str) -> list[str]:
+    """The must-fix=yes rows, without the number they answer (it is that review's, not the row's)."""
+    lines = table.splitlines()
+    head = {i for i, nxt in enumerate(lines[1:]) if re.fullmatch(r"[\s|:-]*-{3,}[\s|:-]*", nxt) and "|" in nxt
+            and not any(SEVERITY_RE.fullmatch(c) for c in row_cells(lines[i])[1:])}       # a finding is never the header
+    return ["|".join(OPEN_LABEL_RE.sub(r"\1\2", c, count=1) if OPEN_LABEL_RE.match(c) and j < 3 else c
+                     for j, c in enumerate(ln.strip().split("|"))) for i, ln in enumerate(lines)
+            if i not in head and marked(ln)]
+
+
+def placed(review: str, earlier: list[str]) -> str:
+    """The review with every numbered row on its file:line. A row that names none (`| OPEN-1 | still skips | …`) is
+    about the place of the open row it answers, one line per number."""
+    out = []
+    for ln in review.splitlines():
+        cells = row_cells(ln)
+        at = next((i for i, c in enumerate(cells[:2]) if OPEN_LABEL_RE.match(c)), None) if len(cells) > 2 else None
+        if at is not None and not PATH_CELL_RE.match(OPEN_LABEL_RE.sub("", cells[0], count=1)):
+            label = OPEN_LABEL_RE.match(cells[at])
+            said = [OPEN_LABEL_RE.sub(r"\2", cells[at], count=1), *cells[at + 1:]]
+            said = said if said[0] else said[1:]
+            place = said.pop(0) if at == 0 and len(said) > 4 and PATH_CELL_RE.match(said[0]) else ""
+            open_rows = [int(n) for n in re.findall(r"\d+", label[3]) if 0 < int(n) <= len(earlier)]
+            if open_rows:
+                out += [f"| {place or row_cells(earlier[n - 1])[0]} | OPEN-{n}: {' | '.join(said)} |" for n in open_rows]
+                continue
+        out.append(ln)
+    return "\n".join(out)
+
+
+def cited_file(row: str, tree: list[str], roots: tuple = (), touched_files: list[str] = ()) -> str:
+    """The file a review row is about, as its path in the repo; '' when the cell names none (`(general)`). It picks who
+    gets the row and what --files to propose — never whether the run is done. A path of the repo anywhere in the cell
+    wins (the longest), then a shortened name that can mean one file, a touched one first."""
+    cell = row.strip().strip("|").split("|")[0]
+    cell = re.sub(r"\[([^\]]*)\]\(([^)]*)\)", lambda m: m[1] if "://" in m[2] else m[2], cell)      # a markdown link
+    cell = re.sub(r"[`*]", "", cell).strip()
+    for root in roots:                                      # the worktree, the user's checkout
+        cell = cell.replace(f"{root}/", "")
+    cell = re.sub(r"^(\./|[ab]/(?=\S*/))", "", cell)
+    known = {*tree, *touched_files}
+    whole = [f for f in known if f in cell and re.search(rf"(?<![\w/.-]){re.escape(f)}(?![\w/-]|\.\w)", cell)]
+    if whole:
+        return max(whole, key=len)
+    name = (re.match(r"[^\s:,;()#]+", cell) or [""])[0].rstrip("/")
+    if name.startswith(("/", "../")) or any(f.startswith(name + "/") for f in known if name):
+        return name
+    ends = [f for f in known if name and f.endswith("/" + name)]
+    ends = [f for f in ends if f in touched_files] or ends
+    if len(ends) == 1:
+        return ends[0]
+    return name if "/" in name and re.search(r"\.[A-Za-z]\w*$", name) else ""
+
+
+def split_must_fix(table: str, allowed: list[str], touched_files: list[str], tree: list[str] = (),
+                   roots: tuple = ()) -> tuple[list[str], list[str]]:
+    """The must-fix=yes rows: those the implementer can act on, and those in a file outside the agreed set. The second
+    kind is never sent back (the agreement wins) and never dropped: it leaves the task open."""
+    inside, beyond = [], []
+    for row in must_fix_rows(table):
+        file = cited_file(row, tree, roots, touched_files)
+        folder = any(g.startswith(f"{file}/") for g in allowed)         # `tests/` when the set holds something in it
+        (beyond if file and not folder and outside([file], allowed) else inside).append(row)
+    return inside, beyond
+
+
+def must_fix(table: str, allowed: list[str], touched_files: list[str], tree: list[str] = (),
+             roots: tuple = ()) -> list[str]:
+    return split_must_fix(table, allowed, touched_files, tree, roots)[0]
+
+
+def numbered(rows: list[str]) -> str:
+    return "\n".join(f"OPEN-{i}: {r}" for i, r in enumerate(rows, 1))
+
+
+def unanswered(earlier: list[str], review: str) -> list[str]:
+    """The open rows this review passes over. One is answered by a row that starts with its number and says yes (the
+    row then stands in its place) or a clear no. Nothing else closes one — not NONE, not another finding on the same
+    file, not an edit to it: the reviewer was asked about each. A row told again without its number is not listed twice."""
+    def told(row: str) -> str:
+        return re.sub(r"\W+", "", "".join(row_cells(row)[:2])).lower()
+    seen = {n for ln in review.splitlines() if marked(ln) is not None for c in row_cells(ln)[:2]
+            if (m := OPEN_LABEL_RE.match(c)) for n in re.findall(r"\d+", m[3])}
+    again = {told(r) for r in must_fix_rows(review)}
+    return [r for i, r in enumerate(earlier, 1) if str(i) not in seen and told(r) not in again]
+
+
+def files_to_add(rows: list[str], tree: list[str], roots: tuple) -> list[str]:
+    """What --files is missing, from the rows outside it; a path outside the repo is never proposed."""
+    names = {cited_file(r, tree, roots) for r in rows}
+    return sorted(f for f in names if f and not f.startswith("/") and ".." not in Path(f).parts)
+
+
+def left_open(rounds_file: Path) -> list[str]:
+    """The rows the last review of an earlier run on this worktree left open. A record that cannot be read is an open
+    row itself: what it held is unknown, so the next review has to say the task is done."""
+    try:
+        last = json.loads(rounds_file.read_text())[-1]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, IndexError):
+        return ["| (general) | the record of the earlier run could not be read: say whether the task is done "
+                "| high | yes | what it left open is unknown |"]
+    if "still_open" in last:
+        return last["still_open"]
+    return list(dict.fromkeys([*last.get("must_fix", []), *must_fix_rows(last.get("review") or "")]))    # before OPEN-n
+
+
+def review_fixes(review: str, allowed: list[str], touched_files: list[str], tree: list[str] = (),
+                 roots: tuple = ()) -> list[str]:
     """What goes back to the implementer. The must-fix rows; and a REVISE verdict with no such row is itself one, so the
     verdict line — not a reading of the prose — decides whether the loop continues."""
-    fixes = must_fix(review, allowed, touched_files)
-    if review_verdict(review) == "REVISE" and not fixes and not must_fix(review, [], touched_files):
+    fixes = must_fix(review, allowed, touched_files, tree, roots)
+    if review_verdict(review) == "REVISE" and not fixes and not must_fix_rows(review):
         # no must-fix row anywhere (a row the agreement filter dropped is not this case — the agreement wins); the
         # implementer never sees the review, so the row carries what the reviewer wrote
         said = " ".join(VERDICT_LINE_RE.sub("", review).split()).replace("|", "/")[:400]
@@ -261,6 +436,17 @@ def settlement_section(record: dict, by: str, runs: int) -> str:
     return head + "\n".join(lines) + "\n\n"
 
 
+def outside_section(name: str, allowed: list[str], rows: list[str], add: list[str]) -> str:
+    """What the reviewer found open where nobody may write, and the two ways on — both the user's."""
+    flow = f" (`bridge-fix run {name.removeprefix('fix-')}` when this is a fix flow)" if name.startswith("fix-") else ""
+    return ("### still open outside the agreed files\n\n" + "\n".join(rows) + "\n\n"
+            + (f"- to finish it: the same command{flow} with `--files {shlex.quote(','.join([*allowed, *add]))}` — "
+               f"the worktree keeps this attempt and the implementer gets these rows\n" if add else "")
+            + "- to leave one out on purpose: say so in the task and run again"
+            + (f" (a fix flow: `bridge-fix decide {name.removeprefix('fix-')} --note '…'` keeps your ruling and runs it)"
+               if name.startswith("fix-") else "") + "; the next review is asked about each row and closes it\n\n")
+
+
 RESUME_RE = re.compile(r"^\[bridge\] resume: (.+)$", re.M)   # runner._execute, on a failed run that named a session
 
 
@@ -268,7 +454,7 @@ def finding_key(row: str) -> str:
     """A must-fix row reduced to what makes it the same finding next round: the file (no line) and the finding text."""
     cells = [c.strip() for c in row.strip().strip("|").split("|")]
     file = re.split(r":\d", cells[0].strip("`") if cells else "")[0].strip()
-    finding = re.sub(r"[^a-z0-9]+", " ", (cells[1] if len(cells) > 1 else "").lower()).strip()
+    finding = re.sub(r"[\W_]+", " ", (cells[1] if len(cells) > 1 else "").lower()).strip()
     return f"{file}: {finding[:80]}"
 
 
@@ -382,6 +568,8 @@ def run(o) -> int:
             allowed = cf
         if not o.verify:
             o.verify = cv
+        # --files wins over the card: the text the peers read must not name the narrower set of an earlier run
+        text = re.sub(r"^- touch only:.*$", lambda _m: f"- touch only: {', '.join(allowed)}", text, flags=re.M)
         o.task = o.task + "\n\nAgreement (agreed before this run):\n" + text
     if not allowed or not o.verify:
         out = WORK / o.name
@@ -507,10 +695,13 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
     wt = repo / ".claude" / "worktrees" / f"bridge-{o.name}"
     out = WORK / o.name
     out.mkdir(parents=True, exist_ok=True)
-    carried, carried_note = "", ""
+    carried, carried_note, resumed = "", "", True       # resumed: this branch has had a run before
+    still_open: list[str] = []      # every must-fix row until a review answers it by its number
+    beyond: list[str] = []          # those of them outside --files
     if not wt.exists():
         r = git(repo, "worktree", "add", "-b", f"bridge/{o.name}", str(wt), base_sha)
-        if r.returncode != 0:
+        resumed = r.returncode != 0
+        if resumed:
             r = git(repo, "worktree", "add", str(wt), f"bridge/{o.name}")     # branch exists from an earlier round
             if r.returncode != 0:
                 print(f"bridge-work: worktree failed: {r.stderr.strip()}", file=sys.stderr)
@@ -541,6 +732,14 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                             f"--fresh discards it")
         if carried_note:
             print(f"[work] {carried_note}", file=sys.stderr)
+    if not resumed:                         # the name starts over: the rows went with the branch that was discarded
+        (out / "rounds.json").unlink(missing_ok=True)
+    else:
+        still_open = left_open(out / "rounds.json")      # with --fresh too: the attempt goes, what it left open stays
+        now, beyond = split_must_fix("\n".join(still_open), allowed, [], repo_files(wt), (wt, repo))
+        if now:
+            carried += ("\n\nThe review of the earlier run left these open. They are part of this task unless it now "
+                        "leaves them out:\n" + "\n".join(now))
     print(f"[work] worktree {wt} (branch bridge/{o.name} from {base}@{base_sha[:9]}) — watch: bridge-watch", file=sys.stderr)
     t0 = time.time()
     rounds: list[dict] = []
@@ -574,27 +773,42 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
         vrc, vtail = verify(wt, o.verify)
         final_rc, final_tail = vrc, vtail
         diffstat = git(wt, "diff", "--stat", base_sha, "--").stdout.strip()
-        diff = git(wt, "diff", base_sha, "--").stdout + "".join(
-            f"\n--- new file: {f}\n" + (wt / f).read_text(errors="replace")[:8000] for f in files
-            if (wt / f).is_file() and f not in git(wt, "diff", "--name-only", base_sha, "--").stdout.split())
+        diff, cut = review_diff(wt, base_sha, files)
         print(f"[work] verify `{o.verify}` → exit {vrc}; files {files}{'; OUTSIDE allowed: ' + str(bad) if bad else ''}", file=sys.stderr)
         print(f"[work] {reviewer} reviews …", file=sys.stderr)
-        rrc, review, _, rev_used = ask_with_fallback(reviewer, "ask", str(wt), review_prompt(o, allowed, diff, vrc, vtail, bad, rev_add),
-                                                     o.timeout, f"work-{o.name}-review", "review-change", peers)
+        tree, roots = repo_files(wt), (wt, repo)
+        rprompt = review_prompt(o, allowed, diff, vrc, vtail, bad, rev_add, cut, files, still_open, answer)
+        rrc, review, _, rev_used = ask_with_fallback(reviewer, "ask", str(wt), rprompt, o.timeout,
+                                                     f"work-{o.name}-review", "review-change", peers)
         used["reviewer"].add(reviewer if rev_used == reviewer else f"{reviewer}→{rev_used}")
         review_by = rev_used
         review_ok = review_valid(rrc, review)
         last_verdict = review_verdict(review) if review_ok else None
-        fixes = review_fixes(review, allowed, files) if review_ok else []
+        fixes, again = [], []
+        said = placed(review, still_open)
+        rows = must_fix_rows(said)
+        own = [f for f in files if f not in bad]            # a file touched against the agreement is reverted, not fixed
+        if review_ok:
+            silent = unanswered(still_open, said)
+            again = must_fix("\n".join(silent), allowed, own, tree, roots)
+            fixes = review_fixes(said, allowed, own, tree, roots)
+            still_open = rows + [r for r in fixes if r not in rows] + silent     # a bare REVISE is a row too
+        else:                               # it closes nothing, and what it did find is not lost
+            still_open += [r for r in rows if r not in still_open]
+        beyond = split_must_fix("\n".join(still_open), allowed, own, tree, roots)[1]
         if not review_ok:
             print(f"[work] review not usable (rc={rrc}; needs a finished table or NONE) — the result cannot be READY",
                   file=sys.stderr)
         rep = repeated(rounds[-1].get("must_fix", []), fixes) if rounds else []
+        fixes += again                      # after `rep`: a row nobody answered has not come back
         asked = ASK_RE.search(answer or "") if rc == 5 else None
         rounds.append({"round": n, "impl": answer, "files": files, "outside": bad, "verify_rc": vrc, "verify": vtail,
                        "review_rc": rrc, "review": review, "verdict": review_verdict(review), "must_fix": fixes,
-                       "repeat_findings": rep, "asked": asked.group(1) if asked else ("?" if rc == 5 else None)})
-        (out / "rounds.json").write_text(json.dumps(rounds, ensure_ascii=False, indent=2))
+                       "still_open": still_open, "diff_cut": cut, "repeat_findings": rep,
+                       "asked": asked.group(1) if asked else ("?" if rc == 5 else None)})
+        whole = out / "rounds.json.tmp"     # replaced in one step: a killed run never leaves half a record
+        whole.write_text(json.dumps(rounds, ensure_ascii=False, indent=2))
+        os.replace(whole, out / "rounds.json")
         if vrc == 0 and not fixes and not bad:
             break                       # review_ok False here still ends the loop: a re-write would not fix a missing review
         feedback = ((f"- verify command failed (exit {vrc}):\n{vtail}\n" if vrc else "")
@@ -615,7 +829,9 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
     # an implementer that asked back left the task open, and a round that changed nothing did not do it — whatever a
     # weak verify command and an approving review of an empty diff say
     asked_back, unchanged = last.get("asked"), "files" in last and not last["files"]
-    ok = (final_rc == 0 and review_ok and not bad and not last.get("must_fix") and not asked_back
+    left = last.get("must_fix") or [r for r in still_open if r not in beyond]
+    add = files_to_add(beyond, repo_files(wt), (wt, repo))
+    ok = (final_rc == 0 and review_ok and not bad and not last.get("must_fix") and not still_open and not asked_back
           and not unchanged and "impl_rc" not in last)          # a failed last round leaves the earlier must-fix open
     settlement, settle_runs, settle_by = None, 0, implementer
     if settle and not ok:                       # the reserve: a new process in -m plan, so read-only from its spawn
@@ -633,7 +849,12 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
         (out / "settlement.json").write_text(json.dumps(settlement, ensure_ascii=False, indent=2))
     verdict = ("READY FOR REVIEW" if ok else "NOT DONE — the implementer asked back" if asked_back
                else "NOT DONE — nothing changed" if unchanged
-               else "NOT DONE — no review" if final_rc == 0 and not review_ok and not bad else "NOT DONE")
+               else "NOT DONE — no review" if final_rc == 0 and not review_ok and not bad
+               else "NOT DONE — still open outside the agreed files" if beyond and final_rc == 0 and not bad
+               and not last.get("must_fix") else "NOT DONE")
+    if beyond:
+        print(f"[work] the task is still open outside --files: {', '.join(add) or 'see the review rows'} — the report "
+              f"has the rows and the --files to run again with", file=sys.stderr)
     who = " · ".join(f"{k}: {', '.join(sorted(v))}" for k, v in used.items() if v) or f"implementer: {implementer} · reviewer: {reviewer}"
     stamp = time.strftime("%Y-%m-%d %H:%M")
     report = (f"# Work `{o.name}` — {stamp} — {verdict}\n\n"
@@ -646,10 +867,15 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
               f"## Result\n\n- verify `{o.verify}` → {'not run (implementer failed)' if final_rc is None else f'exit {final_rc}'}\n- files: {', '.join(rounds[-1].get('files', [])) if rounds else '-'}\n"
               + f"- review verdict: {last_verdict or ('none (no BRIDGE_VERDICT line — table rows decided)' if review_ok else 'no usable review')}\n"
               + (f"- **outside the allowed set**: {', '.join(bad)}\n" if bad else "")
+              + (f"- **still open outside the agreed files** ({len(beyond)} finding(s)): "
+                 f"{', '.join(add) or 'see the rows below'}\n" if beyond else "")
+              + (f"- the reviewer got a cut diff ({last['diff_cut']}) and was told to read the rest in the worktree\n"
+                 if last.get("diff_cut") else "")
               + (f"- **the implementer asked back**: {asked_back}\n" if asked_back else "")
               + f"\n```\n{diffstat or '(no diff)'}\n```\n\n### verify output (tail)\n\n```\n{final_tail}\n```\n\n"
               f"## Review ({review_label(review_by, impl_by)})\n\n{review or '(no review)'}\n\n"
-              + (f"### still must-fix\n\n" + "\n".join(rounds[-1]['must_fix']) + "\n\n" if rounds and rounds[-1].get("must_fix") else "")
+              + (f"### still must-fix\n\n" + "\n".join(left) + "\n\n" if left else "")
+              + (outside_section(o.name, allowed, beyond, add) if beyond else "")
               + f"## Implementer's last note\n\n{rounds[-1].get('impl', '') if rounds else ''}\n\n"
               + (settlement_section(settlement, settle_by, settle_runs) if settlement else "")
               + f"## How to take it\n\n```bash\ngit -C {wt} diff {base_sha[:9]}       # read the whole change\n"
@@ -668,7 +894,8 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                        "unchanged": bool(unchanged),        # bridge-plan: "no change needed" waits on the user
                        "verify_rc_per_round": [r.get("verify_rc") for r in rounds],
                        "repeat_findings": sum(len(r.get("repeat_findings") or []) for r in rounds), "switched": switched,
-                       "outside": bad, "duration_s": round(time.time() - t0),
+                       "outside": bad, "needs_files": add, "open_outside": len(beyond),
+                       "duration_s": round(time.time() - t0),
                        # what `bridge-plan learn` checks the repo's history against (ledger.work_taken)
                        # base_ref only for a local branch: a sha, tag or remote ref never moves when the change lands
                        "repo": str(repo), "base": base_sha, "worktree": str(wt),

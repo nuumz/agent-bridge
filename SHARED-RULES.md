@@ -1192,11 +1192,26 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
 3. **Verify** — the `--verify` command runs in the worktree by the script, not by a model; touched files (diff + untracked)
    are checked against `--files` — anything outside is a finding, never silently kept.
 4. **Review** — the reviewer (the other peer in `-p`, else the implementer in a fresh session) reads `git diff <base>`
-   + verify output and returns `file:line | finding | severity | must-fix | why` or NONE. The allowed file set bounds
-   the task: a finding that needs a file outside it is `out-of-agreement`, never must-fix (the script drops such rows
-   too). **No review = NOT DONE** — a green verify alone never yields READY. A review counts only when it exits 0 and
+   + verify output and returns `file:line | finding | severity | must-fix | why` or NONE. It first settles whether the
+   task is done, reading beyond the diff for the same cause elsewhere. The allowed file set bounds what is **written**,
+   not what is reported: a finding in a file outside it is an `out-of-agreement:` row that is never sent to the
+   implementer and costs no round, but one marked must-fix=yes (the reported problem still reachable, a written rule for
+   it still broken, a reader or job that goes wrong on a state the change creates) makes the run **NOT DONE — still
+   open outside the agreed files**. The report lists those rows and the `--files` to run again with; that run hands the
+   implementer the rows its set now covers. Another cause, a place the task leaves out by name, or what the reviewer
+   cannot show is must-fix=no; being outside the set is never the reason for a no.
+   A must-fix row stays open until it is answered: it is carried, numbered `OPEN-n`, into every later review of the
+   run and of the next one, and closes only on a row whose finding starts with that number and says no. NONE, another
+   finding on the same file or an edit to it closes nothing, and no run with an open row is READY. In the must-fix cell
+   only a clear no is a no. The rows live in `rounds.json` until the branch is discarded; a record that cannot be read
+   is an open row itself.
+   The reviewer also gets the implementer's note, as leads to check. The diff in the prompt is capped (60000 characters,
+   8000 per new file): a cut is marked where it happens, the reviewer is told to read the rest in the worktree, and the
+   report says so.
+   **No review = NOT DONE** — a green verify alone never yields READY. A review counts only when it exits 0 and
    returns a markdown table or `NONE`; `[[ASK]]` (exit 5) or free text is no review (with a `BRIDGE_VERDICT` line, text
-   around the table/`NONE` is tolerated — the verdict says the reviewer finished). When the reviewer is the
+   around the table/`NONE` is tolerated, and so is a table without its `|---|` line — the verdict says the reviewer
+   finished). When the reviewer is the
    implementer (single peer in `-p`), the report labels it `self-review` and the ledger row sets `self_review: true`.
    An implementer whose last round asked back (`[[ASK]]`, exit 5) or changed no file is **NOT DONE — the implementer
    asked back** / **NOT DONE — nothing changed**, whatever the verify and the review said (ledger `ok: false`).
@@ -1208,8 +1223,9 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    peer in `-p` — once, never back — with the old implementer reviewing (nobody reviews their own change) and the
    failed attempt quoted as "already tried and FAILED — do not repeat; you may discard it with `git checkout <base>
    -- <files>`"; a switch decided on the last round earns that one extra round (so it works with the default 2).
-   `rounds.json` keeps `repeat_findings` per round, the ledger row `verify_rc_per_round`, `repeat_findings` and
-   `switched`, the report header `switched implementer: round N: a→b`.
+   `rounds.json` keeps `repeat_findings`, `still_open` and `diff_cut` per round, the ledger row
+   `verify_rc_per_round`, `repeat_findings`, `needs_files` (what `--files` was missing), `open_outside` (how many
+   rows) and `switched`, the report header `switched implementer: round N: a→b`.
 5a. **Settle** (`--settle`, opt-in) — `max(1, ceil(0.10 × rounds))` of `--rounds` are kept out of the loop
    (`--rounds 3`: 2 write rounds + 1; `--rounds 20`: 18 + 2), and a switch decided on the last write round earns no
    round from that reserve, so the implementer runs at most `--rounds` times (the settle round goes to the switched
@@ -1263,8 +1279,9 @@ One resumable flow (`work/<name>/flow.json`) over two existing tools, with the d
 
 `bridge-fix run <name>` on an existing flow resumes at its stage. A failed fix stays at `fix`: `bridge-fix decide` again
 replaces the earlier ruling in the agreement's Ruling section (what the implementer reads; the card is closed once —
-a re-rule closes it only if the first ruling could not); the next fix is told what the earlier attempt left in the
-worktree, or `decide --fresh` / `run --fresh` discards it first (refused when the branch carries commits beyond its
+a re-rule closes it only if the first ruling could not), and `decide <name> --note '…'` alone keeps the ruling and adds
+the note — how a place the review left open is left out on purpose; the next fix is told what the earlier attempt
+left in the worktree, or `decide --fresh` / `run --fresh` discards it first (refused when the branch carries commits beyond its
 base); `bridge-fix run <name> --files … --verify …` records new gates on the flow and the agreement (validated like
 `decide`; a done flow is left alone) before the fix re-runs — `--files`/`--verify` left out keep what the flow has.
 Hop guard and `-p` egress gate as everywhere (see §5/§6/§8).
