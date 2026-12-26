@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -77,14 +78,18 @@ class CopilotRunSurface(unittest.TestCase):
                 self.assertEqual(Copilot._user_mcp_servers(board=True), [])
             self.assertEqual(err.getvalue(), "")
             (Path(d) / ".copilot/mcp-config.json").write_text(json.dumps({"mcpServers": {
-                "chrome-bot-mcp": {}, "microsoft/markitdown": {}, "bridge": {}}}))
+                "chrome-bot-mcp": {}, "jotjam": {}, "microsoft/markitdown": {}, "bridge": {}}}))
             argv = Copilot().argv(self.opts(mode="write", board=True), "q")
             self.assertIn("--disable-builtin-mcps", argv)
             self.assertIn("--disable-mcp-server=chrome-bot-mcp", argv)
             self.assertIn("--disable-mcp-server=microsoft/markitdown", argv)
             self.assertNotIn("--disable-mcp-server=bridge", argv)
+            self.assertIn("--disable-mcp-server=jotjam", argv)
+            self.assertNotIn("--allow-tool=jotjam", argv)
             argv = Copilot().argv(self.opts(board=False), "q")            # --no-board: the user's own entry goes too
             self.assertIn("--disable-mcp-server=bridge", argv)
+            self.assertIn("--disable-mcp-server=jotjam", argv)
+            self.assertNotIn("--allow-tool=jotjam", argv)
             for bad in ("{not json", "[]", '{"mcpServers": []}', '{"mcpServers": null}'):
                 (Path(d) / ".copilot/mcp-config.json").write_text(bad)       # unreadable/invalid: warn + built-ins go
                 warn = io.StringIO()
@@ -93,7 +98,17 @@ class CopilotRunSurface(unittest.TestCase):
                 self.assertIn("[bridge] warning:", warn.getvalue(), bad)
                 self.assertIn("user MCP servers stay enabled", warn.getvalue(), bad)
                 self.assertIn("--disable-builtin-mcps", argv)
-                self.assertFalse([a for a in argv if a.startswith("--disable-mcp-server")])
+                self.assertNotIn("--allow-tool=jotjam", argv)
+
+    def test_alternate_copilot_home_does_not_expose_unscoped_mcp(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"COPILOT_HOME": d}):
+            (Path(d) / "mcp-config.json").write_text(json.dumps({"mcpServers": {"jotjam": {}, "browser": {}}}))
+            for mode in ("ask", "plan", "write"):
+                with self.subTest(mode=mode):
+                    argv = Copilot().argv(self.opts(mode=mode), "q")
+                    self.assertIn("--disable-mcp-server=jotjam", argv)
+                    self.assertIn("--disable-mcp-server=browser", argv)
+                    self.assertNotIn("--allow-tool=jotjam", argv)
 
     def test_usage_file_gives_the_sessions_tokens_and_the_model_that_ran(self):
         argv = Copilot().argv(self.opts(usage_file="/r/x.usage.json"), "q")
@@ -124,6 +139,8 @@ class CopilotRunSurface(unittest.TestCase):
         text = Copilot().preamble(argparse.Namespace(dir=".", add_dir=[], mode="ask"))
         self.assertIn("never `git -C`", text)
         self.assertIn("do not load the graphify skill", text)
+        self.assertIn("Batch independent tool calls", text)
+        self.assertIn("do not repeat reads", text)
 
     def test_a_remote_family_gets_the_plain_protocol_on_a_board_thread(self):
         with tempfile.TemporaryDirectory() as d:
@@ -157,27 +174,28 @@ class CopilotRuntime(unittest.TestCase):
             "conv": "", "kind": "review-change", **kw})
 
     def test_modes_preserve_denies_and_explicit_directory_grants_on_resume(self):
-        agent = Copilot()
-        for mode in ("ask", "plan", "write"):
-            with self.subTest(mode=mode):
-                o = self.opts(mode=mode, add_dir=["/extra"], deny=["SomeMCP"])
-                for argv in (agent.argv(o, "q"), agent.resume_argv(o, "session", "q")):
-                    self.assertIn("--add-dir=/extra", argv)
-                    self.assertIn("--deny-tool=SomeMCP", argv)
-                    self.assertNotIn("--allow-all-paths", argv)
-                    if mode == "write":
-                        self.assertIn("--allow-all-tools", argv)
-                        self.assertIn("--deny-tool=shell(git commit)", argv)
-                    else:
-                        self.assertIn("--deny-tool=write", argv)
-                        # read-only git runs (the CLI's own read-only check), history verbs never do
-                        self.assertNotIn("--deny-tool=shell", argv)
-                        self.assertIn("--deny-tool=shell(git commit)", argv)
-                        self.assertIn("--deny-tool=shell(git push:*)", argv)
-                        # no -C deny either: the CLI refuses `git -C` even for a read, and the preamble says so
-                        self.assertNotIn("--deny-tool=shell(git -C)", argv)
-                        self.assertFalse([t for t in argv if t.startswith("--allow-tool")], argv)
-                        self.assertNotIn("--allow-all-tools", argv)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(adapters, "HOME", Path(d)):
+            agent = Copilot()
+            for mode in ("ask", "plan", "write"):
+                with self.subTest(mode=mode):
+                    o = self.opts(mode=mode, add_dir=["/extra"], deny=["SomeMCP"])
+                    for argv in (agent.argv(o, "q"), agent.resume_argv(o, "session", "q")):
+                        self.assertIn("--add-dir=/extra", argv)
+                        self.assertIn("--deny-tool=SomeMCP", argv)
+                        self.assertNotIn("--allow-all-paths", argv)
+                        if mode == "write":
+                            self.assertIn("--allow-all-tools", argv)
+                            self.assertIn("--deny-tool=shell(git commit)", argv)
+                        else:
+                            self.assertIn("--deny-tool=write", argv)
+                            # read-only git runs (the CLI's own read-only check), history verbs never do
+                            self.assertNotIn("--deny-tool=shell", argv)
+                            self.assertIn("--deny-tool=shell(git commit)", argv)
+                            self.assertIn("--deny-tool=shell(git push:*)", argv)
+                            # no -C deny either: the CLI refuses `git -C` even for a read, and the preamble says so
+                            self.assertNotIn("--deny-tool=shell(git -C)", argv)
+                            self.assertFalse([t for t in argv if t.startswith("--allow-tool")], argv)
+                            self.assertNotIn("--allow-all-tools", argv)
 
     def test_recovers_from_tool_errors_without_calling_them_successful_tools(self):
         parsed = Copilot().parse(fixture())
@@ -321,6 +339,123 @@ class CopilotRuntime(unittest.TestCase):
             self.assertEqual(row["tool_calls"], 1)
             self.assertEqual(row["permission_denials"], 1)
             self.assertNotIn("premium_requests", row)
+
+    def test_a_run_cut_at_timeout_resumes_to_continue_then_answers_without_tools(self):
+        message = {"type": "assistant.message", "data": {"phase": "final_answer",
+                                                       "content": "Found src/a.py:4\nNot done: b"}}
+        result = {"type": "result", "sessionId": "s-killed", "exitCode": 0, "usage": {}}
+        killed = stream(
+            {"type": "session.start", "data": {"sessionId": "s-killed"}},
+            {"type": "tool.execution_start", "data": {"toolCallId": "1", "toolName": "view"}},
+            {"type": "tool.execution_complete", "data": {"toolCallId": "1", "success": True}},
+            {"type": "assistant.message", "data": {"phase": "commentary", "content": "Reading"}},
+            {"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 3000000000}})
+        worked = stream(
+            {"type": "tool.execution_start", "data": {"toolCallId": "2", "toolName": "view"}},
+            {"type": "tool.execution_complete", "data": {"toolCallId": "2", "success": True}},
+            {"type": "session.usage_checkpoint", "data": {"totalNanoAiu": 5000000000}})
+        stopped = stream(message, {**result, "exitCode": 143})       # SIGTERM'd after its answer: `result` says 143
+        cont = runner.CONTINUE_PROMPT.format(seconds=120)
+        rescue = runner.SALVAGE_PROMPT
+        # Each launch: (exit status, bridge timeout, transcript).
+        cases = {
+            "continued": ([(143, True, killed), (0, False, worked + "\n" + stream(message, result))], [cont], 0),
+            "continued_at_cut": ([(143, True, killed), (143, True, worked + "\n" + stream(message))], [cont], 0),
+            "answered": ([(143, True, killed), (143, True, worked), (0, False, stream(message, result))],
+                         [cont, rescue], 0),
+            "failed": ([(143, True, killed), (143, True, worked), (143, True, "")], [cont, rescue], 143),
+            "first_answered": ([(143, True, killed + "\n" + stream(message))], [], 0),
+            "first_answered_exit_143": ([(143, True, killed + "\n" + stopped)], [], 0),
+            "continued_at_cut_exit_143": ([(143, True, killed), (143, True, worked + "\n" + stopped)], [cont], 0),
+            "answered_at_cut_exit_143": ([(143, True, killed), (143, True, worked), (143, True, stopped)],
+                                         [cont, rescue], 0),
+            "hung_plain_text": ([(143, True, "Connecting to the service...")], [], 143),
+            "peer_exit_143": ([(143, False, killed)], [], 143),
+            "continuation_error": ([(143, True, killed), (1, False, worked)], [cont], 143),
+        }
+        for mode, (launches, prompts, want_rc) in cases.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root, calls = Path(tmp), []
+
+                def fake_run(binary, argv, cwd, timeout, log, *a, **kw):
+                    rc, timed_out, out = launches[len(calls)]
+                    calls.append((argv, timeout))
+                    pid = 100 + len(calls)
+                    kw["on_start"](pid)
+                    if mode == "answered":
+                        with contextlib.closing(boardlib.connect()) as conn:
+                            registered = conn.execute("SELECT pid, identity, deadline FROM workers").fetchall()
+                        self.assertEqual([tuple(row)[:2] for row in registered], [(pid, "copilot#101")])
+                        self.assertAlmostEqual(registered[0]["deadline"], time.time() + timeout, delta=5)
+                    if timed_out:
+                        kw["on_timeout"]()
+                    log.with_suffix(".err").write_text("")             # run() always opens it
+                    log.write_text(out)
+                    if out:
+                        usage = next(x for x in argv if x.startswith("--usage-output-file=")).split("=", 1)[1]
+                        self.assertEqual(Path(usage), log.with_suffix(".usage.json"))
+                        Path(usage).write_text(json.dumps({
+                            "modelMetrics": {"test": {"usage": {"inputTokens": len(calls) * 100}}}}))
+                    return rc
+
+                agent, err = Copilot(), io.StringIO()
+                with mock.patch.object(agent, "resolve", return_value=sys.executable), \
+                        mock.patch.object(runner, "run", side_effect=fake_run), \
+                        mock.patch.object(runner, "RUNS", root / "runs"), \
+                        mock.patch.object(ledger, "LEDGER", root / "ledger.jsonl"), \
+                        mock.patch.object(boardlib, "BOARD_DIR", root / "board"), \
+                        mock.patch.object(boardlib, "DB_PATH", root / "board" / "board.db"), \
+                        contextlib.redirect_stderr(err):
+                    rc, parsed, log = runner.execute(agent, self.opts(dir=tmp, timeout=540, no_recover=False,
+                                                                   mode="write", board=mode == "answered"),
+                                                     "Review src/a.py", None, None)
+                    row = ledger.rows()[0]
+                self.assertEqual(rc, want_rc, err.getvalue())
+                self.assertEqual([t for _, t in calls], [360, 120, 60][:len(launches)])
+                self.assertTrue(all("--resume=s-killed" in argv for argv, _ in calls[1:]))
+                self.assertEqual([argv[-1] for argv, _ in calls[1:]], prompts)
+                if mode == "hung_plain_text":
+                    self.assertIn("killed after", row["error"])
+                    continue
+                if len(calls) > 1:
+                    self.assertIn("--allow-all-tools", calls[1][0])
+                if len(calls) > 2:
+                    self.assertNotIn("--allow-all-tools", calls[2][0])
+                    self.assertIn("--available-tools=__bridge_answer_only__", calls[2][0])
+                    self.assertNotIn("--additional-mcp-config", calls[2][0])
+                self.assertEqual(row["tool_calls"], min(len(launches), 2))
+                self.assertEqual(row["ai_credits_session"], 5 if len(launches) > 1 else 3)
+                self.assertEqual(row["tokens_session_in"], 100 * sum(bool(out) for _, _, out in launches))
+                if want_rc == 0:
+                    self.assertIn("Not done: b", parsed.result)
+                    if prompts:
+                        self.assertTrue(log.name.endswith(".recover.json"))
+                        self.assertEqual((row["salvaged"], row["salvage"]), (True, mode.split("_")[0]))
+                        self.assertIn("--session s-killed", err.getvalue())
+                else:
+                    self.assertIn("[bridge] resume:", err.getvalue())
+                    self.assertEqual("killed after" in row["error"], mode != "peer_exit_143")
+                self.assertEqual(any((root / "runs").glob("*.continue.json")), len(launches) == 3)
+        # a short -t, --no-recover and --text keep the whole -t for the run
+        for kw in ({"timeout": 240}, {"timeout": 540, "no_recover": True}, {"timeout": 540, "text": True}):
+            self.assertEqual(runner.salvage_reserve(Copilot(), self.opts(**{"no_recover": False, **kw})), 0, kw)
+
+    def test_the_seconds_a_stopped_attempt_takes_to_exit_come_out_of_the_next_one(self):
+        now, cuts = [370.0], []                      # -t 540, cut at 360, 10 s to exit
+
+        def slow_to_exit(argv, log, *, timeout, on_start, on_timeout):
+            cuts.append(timeout)
+            now[0] += timeout + 10
+            log.write_text("")
+            on_timeout()
+            return 143
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(runner, "RUNS", Path(tmp)), \
+                mock.patch.object(runner.time, "monotonic", lambda: now[0]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            _, mode, _ = runner.resume_cut_run(Copilot(), self.opts(timeout=540), "s", 180, 540.0, "x", slow_to_exit,
+                                               lambda pid, log: None)
+        self.assertEqual((mode, cuts, now[0]), ("", [110, 50], 550.0))
 
     def test_a_run_that_raises_after_writing_its_prompt_stays_one_row_after_backfill(self):
         # the ledger row names the log _execute chose: before 2026-11-16 it had none, so a later backfill rebuilt the

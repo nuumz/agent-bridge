@@ -27,6 +27,7 @@ class Parsed:
             result, session, tok_in, tok_out, is_error, extra)
         self.metrics = metrics if metrics is not None else {}
         self.citations: list[dict] = []          # set by the runner: the answer's file:line citations, as scored
+        self.final_before_exit = False
 
 
 # the board MCP server a run can carry on its own command line (Copilot, Codex, a dispatched read-only Claude task);
@@ -50,6 +51,7 @@ class Adapter:
     # without one, the run is refused (exit 2) rather than started without it
     run_options: frozenset[str] = frozenset()
     recovery = False         # narration-only detection + auto --resume (Cursor)
+    salvage = False          # a run cut at -t resumes to continue, then answers without tools (runner.resume_cut_run)
     rules_mirror = ""         # where bridge-sync mirrors ~/.claude/CLAUDE.md for this peer
     remote = False            # the run leaves the machine: no board tools, no local paths or messages in its prompt
     env_keep: tuple[str, ...] = ()   # private variables (core.PRIVATE_ENV_VARS) this peer alone may see
@@ -68,6 +70,10 @@ class Adapter:
         raise NotImplementedError
 
     def resume_argv(self, o: argparse.Namespace, session: str, prompt: str) -> list[str]:
+        raise NotImplementedError
+
+    def answer_argv(self, o: argparse.Namespace, session: str, prompt: str) -> list[str]:
+        """Resume under a tool-free profile, for adapters that support timeout salvage."""
         raise NotImplementedError
 
     def parse(self, raw: str) -> Parsed:
@@ -581,6 +587,9 @@ class Copilot(Adapter):
     name, binary = "copilot", "copilot"
     skip_bin_substr = ("github.copilot-chat/copilotCli",)
     supports_deny = True
+    # a SIGTERM'd run still writes `result` with its sessionId (exitCode 143, CLI 1.0.125) and the session resumes; 5
+    # of 10 runs killed at -t to 2026-12-12 were never resumed, one after 185 tool calls and 130 credits
+    salvage = True
     rules_mirror = "~/.copilot/instructions/agent-bridge-user-rules.instructions.md"
     # A deep run (ask-agent --depth, or the playbook's `depth: deep`) names a model and an effort: left on `auto`, the
     # CLI's router rated reviews and root-cause hunts "medium complexity" and ran 58 of 81 on its mid model
@@ -637,12 +646,13 @@ class Copilot(Adapter):
             f"{mode}\n"
             "Discover paths before reading them; do not guess a workspace layout. A denied tool/path cannot be approved "
             "in this headless run: do not retry it or bypass it. Continue with authorized evidence; if essential evidence "
-            "is outside these roots, end with [[ASK]] naming the needed path and why. "
+            "is outside these roots, end with [[ASK]] naming the needed path and why. Batch independent tool calls, reuse "
+            "their results, and do not repeat reads, searches, or successful checks unless evidence changed. "
             "Use the task's requested output format, cite file:line for findings, distinguish facts from hypotheses, "
             "and name unverified checks. Do not delegate a task you can finish directly.)\n\n"
         )
 
-    def _base(self, o):
+    def _base(self, o, *, answer_only=False):
         # JSONL (`--output-format json`, CLI 1.0.88): `assistant.message` events carry the answer, the final `result`
         # event the session id + usage — before 2026-09-26 the bridge used `-s` plain text and Copilot runs had no
         # session to resume and no duration/cost in the run logs
@@ -651,8 +661,14 @@ class Copilot(Adapter):
         # and none was ever called (117 runs to 2026-11-16), a write run's --allow-all-tools would approve all of their
         # tools (a browser driver, web search) unasked; one probe without them reached its first model call in 5.0 s
         # against a 7.1 s median (1.0.112)
-        a += ["--disable-builtin-mcps"] + [f"--disable-mcp-server={n}" for n in self._user_mcp_servers(o.board)]
-        if o.board:
+        attach_board = o.board and not answer_only
+        servers = self._user_mcp_servers(attach_board)
+        a += ["--disable-builtin-mcps"] + [f"--disable-mcp-server={n}" for n in servers]
+        # Jotjam's unscoped MCP server can read any registered shelf. The bridge's --library retrieval
+        # enforces the repository's shelf egress policy without adding its tool schemas to every run.
+        if not any(n.lower() == "jotjam" for n in servers):
+            a.append("--disable-mcp-server=jotjam")
+        if attach_board:
             # the board rides on the run (as for Codex): nothing is written to ~/.copilot; a read-only run asks before
             # any MCP tool, so the server is allowed by name (measured: board_status answered, 2026-11-16)
             board = {"type": "local", "command": str(BOARD_BIN), "args": ["serve"], "tools": ["*"],
@@ -661,11 +677,14 @@ class Copilot(Adapter):
                   f"--allow-tool={BOARD_SERVER}"]
         if getattr(o, "usage_file", ""):
             a += [f"--usage-output-file={o.usage_file}"]       # tokens and the model that ran: not in the JSONL
+        if answer_only:
+            # A bare --available-tools leaves the default catalog on. A nonmatching name selects zero tools.
+            a += ["--available-tools=__bridge_answer_only__", "--deny-tool=shell", "--deny-tool=read"]
         # No `task` in any mode: its built-in sub-agents ran a read-only review past the caller's -t (119 reads, 2.8M
         # tokens, killed at 540 s with no answer, 2026-12-01), and a write run spends the same way before its first
         # edit; --excluded-tools hides it from the model (measured, 1.0.119)
         a += ["--excluded-tools=task"]
-        if o.mode == "write":
+        if o.mode == "write" and not answer_only:
             a += ["--allow-all-tools"]            # …minus history, the caller's checkout, and a second hop
             denied = GIT_DENY + (GIT_OPTION_FORMS if getattr(o, "discard_ok", False) else GIT_DISCARD) + BRIDGE_CMDS
         else:
@@ -700,8 +719,8 @@ class Copilot(Adapter):
 
     @staticmethod
     def _user_mcp_servers(board: bool) -> list[str]:
-        """Every server of ~/.copilot/mcp-config.json — a user-registered board server too when the run opts out."""
-        cfg = HOME / ".copilot/mcp-config.json"
+        """Configured user servers, excluding the bridge when attached separately as a board."""
+        cfg = Path(os.environ.get("COPILOT_HOME") or HOME / ".copilot") / "mcp-config.json"
         try:
             raw = json.loads(cfg.read_text())
         except FileNotFoundError:
@@ -747,6 +766,9 @@ class Copilot(Adapter):
     def resume_argv(self, o, session, prompt):
         return self._base(o) + [f"--resume={session}", "-p", prompt]
 
+    def answer_argv(self, o, session, prompt):
+        return self._base(o, answer_only=True) + [f"--resume={session}", "-p", prompt]
+
     def parse(self, raw):
         events = []
         for line in raw.splitlines():
@@ -760,7 +782,8 @@ class Copilot(Adapter):
             return Parsed(raw.strip(), is_error=not bool(raw.strip()))
         final = [e for e in events if e.get("type") == "assistant.message"]
         answer = [(e.get("data") or {}).get("content", "") for e in final if (e.get("data") or {}).get("phase", "final_answer") == "final_answer"]
-        text = "\n\n".join(t.strip() for t in answer if t and t.strip()) or \
+        final_text = "\n\n".join(t.strip() for t in answer if t and t.strip())
+        text = final_text or \
             "\n\n".join(t.strip() for t in ((e.get("data") or {}).get("content", "") for e in final) if t and t.strip())
         res = next((e for e in reversed(events) if e.get("type") == "result"), {})
         u = res.get("usage") or {}
@@ -799,8 +822,17 @@ class Copilot(Adapter):
         elif not res:
             text = "Copilot stream incomplete: no terminal result event.\n\n" + text
         # the JSONL stream carries no token counts — premiumRequests is billing units, kept in `extra`, never tok_out
-        return Parsed(text or "(copilot returned no assistant message)", res.get("sessionId"), "?", "?", is_error,
-                      extra, metrics)
+        # a SIGKILL'd run never writes `result`: its session.start still names the session it left
+        sid = res.get("sessionId") or next((e["data"]["sessionId"] for e in events if e.get("type") == "session.start"
+                                            and isinstance(e.get("data"), dict) and e["data"].get("sessionId")), None)
+        parsed = Parsed(text or "(copilot returned no assistant message)", sid, "?", "?", is_error, extra, metrics)
+        # 143: a run stopped by SIGTERM still writes `result`, after an answer it had already given
+        if res.get("exitCode") in (None, 0, 143) and not said and any(
+                (e.get("data") or {}).get("phase") == "final_answer"
+                and (e.get("data") or {}).get("content", "").strip() for e in final):
+            parsed.result = final_text
+            parsed.final_before_exit = True
+        return parsed
 
 
 class Codex(Adapter):

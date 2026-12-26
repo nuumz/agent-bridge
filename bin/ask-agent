@@ -236,7 +236,8 @@ def main() -> int:
     ap.add_argument("-p", "--peers", default="claude,cursor", help="dialog: the two peers, e.g. claude,cursor")
     ap.add_argument("-r", "--rounds", type=int, default=3, help="dialog: max rounds (default 3)")
     ap.add_argument("--json", action="store_true", help="print the raw peer output instead of the parsed answer")
-    ap.add_argument("--no-recover", action="store_true", help="skip the narration-only auto-resume (Cursor)")
+    ap.add_argument("--no-recover", action="store_true",
+                    help="skip the narration-only auto-resume (Cursor) and the continue-at--t resume (Copilot)")
     ap.add_argument("--kind", default="", help="playbook kind for the outcome ledger (default: classified from the prompt)")
     ap.add_argument("--depth", default="", choices=["", "deep", "standard"],
                     help="deep = the peer's strongest model and effort where the adapter maps one (Copilot); "

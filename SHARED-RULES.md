@@ -134,6 +134,18 @@ success. `<peer>` is the adapter that ran; `-d` is the dir it ran in (Claude and
 `-m` its mode when not `ask`. A run killed by a signal to `ask-agent` itself has no partial output to read, and a
 `--text` run saves no session: neither gets a line.
 
+**Continue at `-t` (Copilot).** Copilot runs get `-t` minus a reserve (a third of `-t`, at most 180 s; none below
+300 s, with `--no-recover` or `--text`). Only a bridge timeout without a final answer triggers a resume. A final
+answer already emitted by Copilot is returned without another model call; a signal to the bridge, quota error, or
+an ordinary peer failure is not retried. The bridge first resumes the same session with the original tool profile,
+to continue unfinished work without repeating checks. If that continuation also hits the bridge timeout before
+answering, the final part of the reserve is for a response-only resume with no tool catalog or board MCP attached.
+The recovered answer exits 0 and the ledger marks it `salvaged: true`, `salvage: continued | answered`. Its tool
+counts include every attempt (even if recovery fails); tokens and AI credits are the latest available session
+snapshots, not a sum or a per-run bill. The final recovery log is `<stamp>-copilot.recover.json`; a continuation
+cut before the response-only launch is kept as `.continue.json`. If recovery fails, exit 143 and the `resume:`
+line preserve the path to the same session. Follow up there for anything the answer lists under `Not done:`.
+
 ### 2.4 Policy judge
 
 **Policy judge** (`bridgelib/judge.py`, [docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md) §5.4) — on text the caller did
@@ -303,6 +315,11 @@ granted roots it adds the path's git repo root when that root lies strictly unde
 `state/` — only that one `state/<kind>/<name>` folder (never the ledger, `runs/` or the bridge checkout). Each grant is
 printed as `[bridge] add-dir (cited in prompt): <root>`. Write mode never widens on its own; scratch files, non-git
 directories and paths outside HOME still need an explicit `--add-dir` or must be inlined in the prompt.
+**Copilot MCP policy.** Built-in MCP servers stay disabled in bridged runs; configured user servers are disabled too,
+including `jotjam`. Use the policy-gated `--library SHELF[:PATH]` lookup for Jotjam knowledge retrieval: an
+unscoped MCP server would make other registered shelves reachable to the peer and add tool schemas to every run.
+The workspace bootstrap also tells Copilot to batch independent tool calls and reuse results instead of repeating reads,
+searches, or successful checks unless evidence changed; it does not skip necessary evidence or verification.
 After the answer, `ask-agent` checks its `file:line` citations against the files (`-d`, the `--add-dir` roots and the
 files the prompt names by absolute path and the roots those paths grant an ask or plan run (a write run is checked against them too, though not granted them) — the resolver of §9) and prints `[bridge] citations: N checked,
 M do not resolve (UNVERIFIED): <cite> — <reason>; …` (at most 8 named) or `… all resolve` on stderr: a script's

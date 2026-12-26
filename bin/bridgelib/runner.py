@@ -65,7 +65,8 @@ def protocol(conv: Conv | None, remote: bool = False) -> str:
 
 
 def run(binary: str, argv: list[str], cwd: str, timeout: int, log: Path, env_extra: dict[str, str] | None = None,
-        on_start: Callable[[int], None] | None = None, keep: tuple[str, ...] = ()) -> int:
+        on_start: Callable[[int], None] | None = None, keep: tuple[str, ...] = (),
+        on_timeout: Callable[[], None] | None = None) -> int:
     err = log.with_suffix(".err")
     env = peer_env(env_extra, keep)
     with open(log, "w") as out, open(err, "w") as e:
@@ -85,6 +86,8 @@ def run(binary: str, argv: list[str], cwd: str, timeout: int, log: Path, env_ext
             return proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             end_group(proc, 10)                # SIGTERM, then SIGKILL the leader and whatever it left in the group
+            if on_timeout:
+                on_timeout()
             return 143
         finally:
             for s, h in previous.items():
@@ -198,10 +201,15 @@ class BoardRun:
     def env(self) -> dict[str, str]:
         return {IDENTITY_VAR: self.identity}
 
-    def on_start(self, pid: int) -> None:   # the MCP server inside the peer finds this row by walking its ancestor pids
-        self.pid = pid
-        if not self.fixed:
+    def on_start(self, pid: int, log: Path | None = None) -> None:
+        # A resumed MCP process has a new PID, but belongs to the same worker identity and task.
+        if self.pid is not None and self.board is not None:
+            boardlib.worker_unregister(self.board, self.pid)
+        if self.pid is None and not self.fixed:
             self.identity = f"{self.agent.name}#{pid}"   # unique per run, also inside one dialog process
+        self.pid = pid
+        if log is not None:
+            self.log = log
         print(f"[bridge] running {self.identity} — watch it live: bridge-watch -f {pid}   (all runs: bridge-watch)",
               file=sys.stderr)
         if self.board is not None:
@@ -318,6 +326,95 @@ class BoardRun:
 
 def looks_like_narration(p: Parsed) -> bool:
     return isinstance(p.tok_out, int) and p.tok_out > 4000 and len(p.result) < 1500 and bool(p.session)
+
+
+# A run killed at -t has paid for every read it made, and its session keeps them. The bridge cuts it early and resumes
+# that session (cache still warm) to carry on with the work; if the continuation is cut too, one last resume with no
+# tools answers from what both found. Both run inside -t, so a caller's own cap still holds: the seconds a stopped
+# attempt takes to exit come out of the next one.
+SALVAGE_MIN_TIMEOUT = 300
+SALVAGE_MAX_RESERVE = 180
+SALVAGE_MIN_ANSWER = 45                 # seconds kept back from the continuation for the no-tool answer
+CONTINUE_PROMPT = ("The bridge paused your run at its time limit before you answered; this session still holds every "
+                   "result you got. Continue the original request from where you stopped — do not repeat a read or "
+                   "command you already ran. You have about {seconds} seconds before this resume is stopped too: do "
+                   "the most important remaining steps first, then answer the original request in its requested "
+                   "format. If anything is still left, end with `Not done:` listing it — in a write run, also the "
+                   "files you changed and the state you left them in.")
+SALVAGE_PROMPT = ("The bridge stopped your run at its time limit before you answered. Do not call any tools. Answer the "
+                  "original request now from what you already found, in its requested format; cite file:line only "
+                  "for what you read. End with `Not done:` listing what you did not get to check or finish — in a "
+                  "write run, also the files you changed and the state you left them in.")
+
+
+def salvage_reserve(agent: Adapter, o: argparse.Namespace) -> int:
+    """Seconds of -t held back to continue a cut run and answer: 0 when the peer has none, the run opted out
+    (--no-recover, --text), or -t is too short to share."""
+    t = int(getattr(o, "timeout", 0) or 0)
+    opted_out = getattr(o, "no_recover", False) or getattr(o, "text", False)
+    if agent.salvage is not True or opted_out or t < SALVAGE_MIN_TIMEOUT:
+        return 0
+    return min(SALVAGE_MAX_RESERVE, t // 3)
+
+
+def resume_cut_run(agent: Adapter, o: argparse.Namespace, session: str, reserve: int, deadline: float, stamp: str,
+                   peer_run, on_start) -> tuple[Path, str, list[Parsed]]:
+    """Return the last log, recovery mode (empty on failure), and the ordered results of both attempts."""
+    answer = max(SALVAGE_MIN_ANSWER, reserve // 3)
+    slog = RUNS / f"{stamp}-{agent.name}.recover.json"
+
+    def resume(prompt: str, seconds: int, no_tools: bool = False) -> tuple[bool, bool, Parsed]:
+        slog.with_suffix(".prompt.txt").write_text(prompt + "\n")
+        opts = argparse.Namespace(**{**vars(o), "usage_file": str(slog.with_suffix(".usage.json"))})
+        build = agent.answer_argv if no_tools else agent.resume_argv
+        timed_out = False
+
+        def mark_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+
+        rc = peer_run(build(opts, session, prompt), slog, timeout=seconds,
+                      on_start=lambda pid: on_start(pid, slog), on_timeout=mark_timeout)
+        raw = slog.read_text(encoding="utf-8", errors="replace") if slog.is_file() else ""
+        got = agent.parse(raw)
+        agent.read_usage(got, slog)
+        if timed_out:                       # only an explicit final answer counts, never text a hung run had printed
+            got.is_error = not got.final_before_exit
+        return (rc == 0 or timed_out) and not got.is_error, timed_out, got
+
+    def left() -> int:
+        return round(deadline - time.monotonic())
+
+    seconds = max(1, min(reserve, left()) - answer)
+    print(f"[bridge] cut after {o.timeout - reserve}s — resuming session {session} to continue the work "
+          f"(≤{seconds}s, then ≤{answer}s for a no-tool answer if needed)", file=sys.stderr)
+    ok, timed_out, work = resume(CONTINUE_PROMPT.format(seconds=seconds), seconds)
+    if ok:
+        return slog, "continued", [work]
+    if not timed_out:
+        print(f"[bridge] continuation failed (see {slog.with_suffix('.err')}); not retrying", file=sys.stderr)
+        return slog, "", [work]
+    for suffix in (".json", ".err", ".prompt.txt", ".usage.json"):
+        part = slog.with_suffix(suffix)
+        if part.exists():
+            part.replace(part.with_name(part.name.replace(".recover.", ".continue.")))
+    print(f"[bridge] continuation did not answer — resuming once more, no tools (≤{answer}s)", file=sys.stderr)
+    ok, _, summary = resume(SALVAGE_PROMPT, max(1, min(answer, left())), no_tools=True)
+    if not ok:
+        print(f"[bridge] salvage failed (see {slog.with_suffix('.err')})", file=sys.stderr)
+    return slog, "answered" if ok else "", [work, summary]
+
+
+def merge_cut_metrics(answer: Parsed, legs: list[Parsed]) -> None:
+    """Tool counts are per launch; session counters are snapshots, not additive."""
+    for key in ("tool_calls", "tool_failures", "permission_denials"):
+        answer.metrics[key] = sum(p.metrics.get(key) or 0 for p in legs)
+    for key in ("ai_credits_session", "tokens_session_in", "tokens_session_out", "model"):
+        if key not in legs[-1].metrics:
+            for leg in reversed(legs[:-1]):
+                if key in leg.metrics:
+                    answer.metrics[key] = leg.metrics[key]
+                    break
 
 
 class Conv:
@@ -824,10 +921,10 @@ def resume_cmd(peer: str, o: argparse.Namespace, selector: str, target: str) -> 
     return shlex.join(a + [selector, target])
 
 
-def failure_reason(status: int, failed: Parsed | None, log: Path, timeout: int) -> str:
+def failure_reason(status: int, failed: Parsed | None, log: Path, timeout: int, *, timed_out: bool) -> str:
     """Why a run failed, in one line — the `[bridge] error:` text and the ledger row's `error`: the peer's own stderr,
     else the error its stream reported (Claude's API errors and Copilot's `session.error` leave stderr empty)."""
-    if status == 143:
+    if timed_out:
         return f"killed after {timeout}s"
     stderr = err_summary(log.with_suffix(".err"))
     first = (failed.result or "").strip().splitlines() if failed and failed.is_error else []
@@ -1008,10 +1105,12 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
 
     board = BoardRun(agent, o.board, log, o.timeout)
 
-    def peer_run(argv: list[str], run_log: Path, **kw: Any) -> int:
+    def peer_run(argv: list[str], run_log: Path, timeout: int | None = None, **kw: Any) -> int:
+        seconds = timeout or o.timeout
+        board.deadline = int(time.time()) + seconds         # this attempt's own cut, not the whole run's
         try:
-            return run(binary, argv, o.dir, o.timeout, run_log, {**board.env, **agent.run_env()}, keep=agent.env_keep,
-                       **kw)
+            return run(binary, argv, o.dir, seconds, run_log, {**board.env, **agent.run_env()},
+                       keep=agent.env_keep, **kw)
         except SystemExit as exc:            # a signal to ask-agent (a caller's Bash cap, bridge-fix): the run is over
             try:
                 board.finish(exc.code if isinstance(exc.code, int) else 1, None)
@@ -1019,19 +1118,54 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
                 print(f"[bridge] warning: could not end the run on the board: {err}", file=sys.stderr)
             raise
 
-    status = peer_run(agent.argv(o, full_prompt), log, on_start=board.on_start)
+    reserve = salvage_reserve(agent, o)
+    killed_at = o.timeout - reserve
+    deadline = time.monotonic() + o.timeout
+    timed_out = False
+
+    def mark_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+
+    status = peer_run(agent.argv(o, full_prompt), log, timeout=killed_at,
+                      on_start=board.on_start, on_timeout=mark_timeout)
+    first_log = log
+    parsed = None
+    if timed_out and reserve:
+        killed = agent.parse(log.read_text(encoding="utf-8", errors="replace"))
+        agent.read_usage(killed, log)
+        if killed.final_before_exit:
+            killed.is_error = False
+            status, parsed = 0, killed          # the CLI emitted the answer before the bridge stopped it
+        elif killed.session and not quota_hit(log.with_suffix(".err").read_text(errors="replace"), killed.result):
+            last_log, mode, legs = resume_cut_run(agent, o, killed.session, reserve, deadline, stamp, peer_run,
+                                                  board.on_start)
+            parsed = legs[-1]
+            merge_cut_metrics(parsed, [killed, *legs])
+            parsed.session = parsed.session or killed.session
+            log = last_log
+            if mode:
+                status = 0
+                parsed.metrics.update(salvaged=True, salvage=mode)
+                parsed.extra += f" {mode}_after={killed_at}s"
+                state = ("continued in its own session and answered" if mode == "continued"
+                         else "continued, cut again, then answered without tools — partial")
+                print(f"[bridge] warning: this run was cut at {killed_at}s, {state}; a `Not done:` list in the answer "
+                      f"is what is left. Carry on with: {resume_cmd(agent.name, o, '--session', parsed.session)} "
+                      f"\"<follow-up>\" (first log {first_log})", file=sys.stderr)
     if status != 0:
         err_txt = log.with_suffix(".err").read_text(errors="replace")
         out_txt = log.read_text(errors="replace")
-        failed = agent.parse(out_txt) if out_txt.strip() else None   # what the peer said before it died, if anything
-        if failed:
+        failed = parsed
+        if failed is None and out_txt.strip():
+            failed = agent.parse(out_txt)
             agent.read_usage(failed, log)
         quota = quota_hit(err_txt, out_txt[-4000:])
         if not quota:                       # before the task closes: a dispatch poll then never resumes the dead session
             forget_dispatched(conv, session, board, agent.name)
         board.finish(status, failed)
-        if status == 143:
-            print(f"ask-agent: killed after {o.timeout}s. From an agent shell run this in the background "
+        if timed_out:
+            print(f"ask-agent: killed after {killed_at}s. From an agent shell run this in the background "
                   "(Claude Code's Bash tool caps foreground calls at 120 s / 600 s max).",
                   file=sys.stderr)
         else:
@@ -1043,7 +1177,7 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
                   file=sys.stderr)
             status = 7
         else:
-            named["error"] = failure_reason(status, failed, log, o.timeout)
+            named["error"] = failure_reason(status, failed, log, killed_at, timed_out=timed_out)
             print(f"[bridge] error: {named['error']}", file=sys.stderr)
         print_resume(agent, o, failed)
         print("\n".join(err_txt.splitlines()[-20:]), file=sys.stderr)
@@ -1051,8 +1185,9 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
             print(out_txt[-2000:], file=sys.stderr)
         return status, failed, log
 
-    parsed = agent.parse(log.read_text(encoding="utf-8", errors="replace"))
-    agent.read_usage(parsed, log)
+    if parsed is None:
+        parsed = agent.parse(log.read_text(encoding="utf-8", errors="replace"))
+        agent.read_usage(parsed, log)
     if parsed.metrics.get("tool_failures"):
         print(f"[bridge] warning: {agent.name} had {parsed.metrics['tool_failures']} tool failures "
               f"({parsed.metrics.get('permission_denials', 0)} permission denials); "

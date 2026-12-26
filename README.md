@@ -163,6 +163,7 @@ Give analysis tasks a bounded question, source paths/logs, expected versus actua
 only what the CLI's own read-only check allows (git log/show/diff/grep/status/blame, cat, sed -n) inside permitted
 roots; build/test evidence must be supplied by the caller.
 The bootstrap directs Copilot not to retry denied tools or guess paths, and to ask back if essential access is missing.
+See [SHARED-RULES.md](SHARED-RULES.md) §2.7 for the bridge's MCP permissions and tool-efficiency guidance.
 
 For implementation or a targeted improvement, use the existing isolated pipeline:
 
