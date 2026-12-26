@@ -4,6 +4,7 @@
     bridge-fix run <name> -d <repo> -p claude[,cursor,copilot,codex] [-r roles] [--files <globs>] [--verify "<cmd>"]
                   [--rounds 2] [-t 420] "<problem: symptom · expected vs actual · files involved>"
     bridge-fix decide <name> (--answer "1=B" ... | --go) [--files <globs>] [--verify "<cmd>"] [--note "..."] [--no-fix]
+    bridge-fix decide <name> --note "..."      after a fix that stopped: keep the ruling, add the note, run the fix again
     bridge-fix status <name> | show <name> | list
 
 Stages (state in ~/.agent-bridge/state/work/<name>/flow.json — re-running `run` resumes at the current stage):
@@ -129,7 +130,10 @@ def analyze(fl: dict, o) -> int:
     panel = f"fix-{fl['name']}"
     problem = (f"{fl['problem']}\n\nThis panel feeds an analyze → decision → fix flow: the `Decisions for the user` table "
                f"must list every choice a human has to make before a fix is written (question · options · recommendation · "
-               f"if undecided · block?), and `Next actions` must name the files to change and the command that proves the fix.")
+               f"if undecided · block?), and `Next actions` must name the files to change and the command that proves the fix. "
+               f"The files named there are the only ones the fix may touch, so `Root cause` lists every place the same cause "
+               f"reaches (other callers, jobs, readers of the value, error paths) and the patch sketch covers them; "
+               f"leaving one out is a row in that table.")
     argv = [str(BIN / "bridge-panel"), "run", panel, "-p", fl["peers"], "-r", fl["roles"], "-d", fl["repo"], "-t", str(o.timeout),
             "--kind", "defect-root-cause", "--fix", problem]
     share_add_dirs(fl.get("add_dirs", []))
@@ -292,8 +296,11 @@ def decide(o) -> int:
     if fl["stage"] not in ("decide", "fix"):
         print(f"bridge-fix: {o.name} is at stage {fl['stage']}, not waiting for a decision", file=sys.stderr)
         return 2
-    if not o.go and not o.answer:
-        print("bridge-fix decide: give --answer 'N=<choice>' per question or --go", file=sys.stderr)
+    # after a fix that stopped, a note alone adds to the ruling given ("leave job.py to TP-200"); --go would replace it
+    keep = bool(o.note and not o.go and not o.answer and fl["stage"] == "fix" and fl.get("ruling"))
+    if not o.go and not o.answer and not keep:
+        print("bridge-fix decide: give --answer 'N=<choice>' per question or --go (after a fix that stopped, --note "
+              "alone keeps the ruling)", file=sys.stderr)
         return 2
     f = Path(fl["agreement"])
     text = f.read_text()
@@ -306,7 +313,7 @@ def decide(o) -> int:
         answers[int(m.group(1))] = m.group(2).strip().replace("**", "")   # bold would nest inside the ruling marker
     n_q = len(fl.get("questions", []))
     for i in range(1, n_q + 1):
-        if i not in answers and not o.go:
+        if i not in answers and not o.go and not keep:
             print(f"bridge-fix decide: question {i} has no --answer (use --go to take the recommendations)", file=sys.stderr)
             return 2
     if any(i > n_q for i in answers):
@@ -318,12 +325,13 @@ def decide(o) -> int:
         # `**TODO**` on the first ruling; an earlier ruling when the human rules again after a failed fix — the
         # agreement is what the implementer reads, so the new ruling must land here, not only in flow.json
         m = RULING_LINE.match(lines[idx])
-        if m:
+        if m and not keep:
             i = int(m.group(1))
             ruling = answers.get(i) or "GO — the panel's recommendation as written"
             lines[idx] = f"- {i}. {m.group(2)} → **{ruling}**{m.group(4)}"
         elif lines[idx].startswith("- note:") and o.note:
-            lines[idx] = f"- note: {o.note}"
+            earlier = lines[idx].removeprefix("- note:").strip(" -")
+            lines[idx] = f"- note: {earlier}; {o.note}" if keep and earlier else f"- note: {o.note}"
     files = o.files or fl.get("files") or fl.get("proposed_files") or ""
     verify = o.verify or fl.get("verify") or ""
     if err := gate_error(files, verify, fl.get("proposed_files") or ""):
@@ -351,11 +359,11 @@ def decide(o) -> int:
     if again:
         fl.pop("work_rc", None)                  # the failed attempt's outcome belongs to the earlier ruling
         fl.pop("work_report", None)
-    fl.update({"stage": "fix", "files": files, "verify": verify, "ruling": answers or "GO",
+    fl.update({"stage": "fix", "files": files, "verify": verify, "ruling": fl["ruling"] if keep else answers or "GO",
                "decided_at": time.strftime("%Y-%m-%d %H:%M"), "decided_by": os.environ.get("USER", "user")})
     save(fl)
     print(f"[fix] ruling {'replaced' if again else 'recorded'} in {f}", file=sys.stderr)
-    ruling = "GO — every recommendation as written" if not answers else \
+    ruling = f"kept; note: {o.note}" if keep else "GO — every recommendation as written" if not answers else \
         "; ".join(f"{i}={a}" for i, a in sorted(answers.items()))
     if again and fl.get("card_closed"):
         print(f"[fix] the board card was closed at the first ruling; the new one ({ruling}) is in the agreement",

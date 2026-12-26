@@ -14,4 +14,4 @@ verify_hint: "mvn -o -q test -Dtest=<Name> | bun test <path> | pytest -q <path>"
 ### reviewer
 - Flag tests that only assert mocks were called, or that invent fixture shapes the contract never returns.
 - must-fix=yes if the new test cannot fail when the production bug is reintroduced.
-- out-of-agreement if the implementer edited production code when the task was test-only (unless the task said so).
+- must-fix=yes if the implementer edited production code when the task was test-only (unless the task said so).

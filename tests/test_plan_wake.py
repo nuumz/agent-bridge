@@ -2011,6 +2011,19 @@ class Criteria(RunCase):
         self.assertEqual(rc, 3, err)
         self.assertTrue(any(f"#{w}" in q for qs in self.cards() for q in qs), self.cards())
 
+    def test_work_that_changed_nothing_because_its_files_were_too_few_is_failed_not_nothing_to_do(self):
+        self.goal()
+        w = self.add("Patch it", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": False, "unchanged": True, "verify_rc": 0,
+                       "rounds": 1, "open_outside": 1, "needs_files": ["src/job.py"]})
+        d = self.state / "work" / f"plan-x-{w}"
+        d.mkdir(parents=True)
+        (d / "report.md").write_text("## Result\n\n- x\n\n### still open outside the agreed files\n\n| job row |\n")
+        self.assertEqual(self.status(w), "failed")
+        self.assertEqual(self.wake(ops())[0], 0)
+        self.assertIn("job row", self.prompts()[-1])
+        self.assertRegex(self.prompts()[-1], r'needs_files\W+src/job\.py')
+
     def test_every_loop_stop_that_waits_on_the_user_leaves_a_card(self):
         self.goal()
         self.add("Two")

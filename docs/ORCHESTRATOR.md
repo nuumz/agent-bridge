@@ -400,7 +400,7 @@ revocable is the guard. The judge still gates every `next`.
 |---|---|---|
 | ledger `type: run` | `conv == tag` (bin/bridgelib/runner.py:267) | rc, asked_back, ask, citations_ok/total, session, log |
 | ledger `type: panel` + `panel/<tag>/citations.json`, `report.md` "## Root cause" | `name == tag` (bin/bridge-panel:690) | rc; conflicts and citation totals from `citations.json`; excerpt |
-| ledger `type: work` + `work/<tag>/report.md` Result / still must-fix + `settlement.json` | `name == tag` (bin/bridge-work:495) | ok, verify_rc, rounds, settled, remaining, excerpt |
+| ledger `type: work` + `work/<tag>/report.md` Result / still must-fix / still open outside + `settlement.json` | `name == tag` (bin/bridge-work:495) | ok, verify_rc, rounds, settled, remaining, needs_files, excerpt |
 | `checklist.run_*` + `wakes.ops` | `run_wake`, `run_pid` | running / lost, the spawned rc when the run left no row |
 | `checklist.denied` | the row | denied reason |
 
@@ -423,7 +423,7 @@ id the two share.
 | `run_wake` set, the pid NULL or dead, no rc in `wakes.ops`, no newer outcome row | lost |
 | no outcome row | open |
 | rc 5 or `asked_back` | asked |
-| work `unchanged` (the implementer changed no file) with verify rc 0 | unverified (waits for the user's accept or drop; `next` refuses it) |
+| work `unchanged` (the implementer changed no file) with verify rc 0 and nothing open outside its files | unverified (waits for the user's accept or drop; `next` refuses it) |
 | rc ∉ {0, 5}, or work `ok=false` | failed |
 | ask/panel rc 0, `citations_total > 0`, every citation resolves, panel conflicts = 0 | answered |
 | ask/panel rc 0 otherwise (0/0 citations included) | unverified |
