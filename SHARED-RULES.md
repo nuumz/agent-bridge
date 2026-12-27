@@ -871,7 +871,7 @@ pass and the report stay prose on every peer; a peer without the flag gets the p
 | `simplicity-advocate` | copilot · account default | argues against the chosen option: steelmans the rejected one and counts what the chosen one costs in classes, calls, tests |
 | `web-researcher` | agy · `gemini-4-neon-high` | current docs, release notes, CVEs and live URL lookups (explicit `--allow-fetch`; fallback `claude`) |
 | `staff-engineer` | claude · session default, effort high | code review, architecture trade-offs, root-cause debugging and evidence-backed research/documentation (fallback `copilot`) |
-| `implementer` | copilot · account default | smallest change, real callers, the test that fails without the fix |
+| `implementer` | copilot · account default | the change that closes the cause, real callers and readers, the test that fails without the fix |
 
 Cursor and Copilot roles carry `fallback_peer: claude`: when the role's own peer fails (exit 7 quota, crash) and `claude`
 is in `-p`, the same question runs once more on Claude (its default model; thread `panel-<name>-<role>-claude`) and the
@@ -957,7 +957,9 @@ unless `synth --allow-single`. A new `run` under an old name first deletes what 
 sketch in `panel/<name>/patch.md` — a diff to review, still read-only, no file written; `bridge-panel fix <name>`
 re-runs that stage alone; `synth` and `fix` re-run with the run's dir, kind and granted roots (from `status.json`; `-d`
 overrides the dir; a `synth --add-dir` lets the leader read more but never widens the citation check, since
-`report.md` reaches `fix`). The patch must also correct any comment or docstring the change falsifies (a surviving
+`report.md` reaches `fix`). The patch is the agreed fix and nothing it does not need (one rule in place of the special
+cases it covers; no rename, no defensive extras), with the callers and readers affected, what must stay as it was and
+what could not be tested. It must also correct any comment or docstring the change falsifies (a surviving
 `# BUG: <the fixed thing>` line was the first run's defect, 2026-09-12), and `patch.md` opens with the local
 `git apply --check` verdict — a diff the checker rejects is a lead, not a patch. `bridge-panel gc [--days 14]
 [--dry-run]` deletes panel dirs, conversation threads and run logs older than N days, except what a `bridge-plan mark`
@@ -1202,21 +1204,30 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
 2. **Write** — the implementer (first of `-p`, or `--implementer`) runs `ask-agent -m write` in the worktree with the
    task + agreement + an optional **work-skill** addendum (`work-skills/*.md`, auto-picked from task/files/verify or
    `--skill`; `--skill none` disables). The prompt names the run's `-t` limit and keeps the implementer's own test runs
-   to `--verify` or narrower, whatever the repo's notes ask: a run killed at `-t` loses its round. Write mode
+   to `--verify` or narrower, whatever the repo's notes ask: a run killed at `-t` loses its round. The shape of the
+   change is the implementer's call (add to what is there, or state a rule once in place of the special cases it
+   covers; no refactor the task does not need); what leans on many cases, arithmetic or recall is run as cases of
+   `--verify` or a narrower test in the allowed set. Its reply carries `IMPACT`, for the whole change against the
+   base: who else reads or calls what changed, what must stay as it was, what it could not test. Write mode
    pre-approves the build/test runners
    (`CLAUDE_WRITE_BASH`: mvn/gradle/bun/bunx/npm/npx/tsc/pytest/ruff/go/cargo/make + `git add` and `rtk` runner mirrors; `CLAUDE_WORKTREE_BASH` adds `git restore`/`checkout --`/`stash list` + `rtk` mirrors in bridge-owned worktrees); commit/push/tag
    stay denied.
 3. **Verify** — the `--verify` command runs in the worktree by the script, not by a model; touched files (diff + untracked)
    are checked against `--files` — anything outside is a finding, never silently kept.
-4. **Review** — the reviewer (the other peer in `-p`, else the implementer in a fresh session) reads `git diff <base>`
-   + verify output and returns `file:line | finding | severity | must-fix | why` or NONE. It first settles whether the
-   task is done, reading beyond the diff for the same cause elsewhere. The allowed file set bounds what is **written**,
-   not what is reported: a finding in a file outside it is an `out-of-agreement:` row that is never sent to the
-   implementer and costs no round, but one marked must-fix=yes (the reported problem still reachable, a written rule for
-   it still broken, a reader or job that goes wrong on a state the change creates) makes the run **NOT DONE — still
-   open outside the agreed files**. The report lists those rows and the `--files` to run again with; that run hands the
-   implementer the rows its set now covers. Another cause, a place the task leaves out by name, or what the reviewer
-   cannot show is must-fix=no; being outside the set is never the reason for a no.
+4. **Review** — the reviewer (the other peer in `-p`, else the implementer in a fresh session) reads `git diff <base>` +
+   verify output and returns `file:line | finding | severity | must-fix | why` or NONE. It first settles whether the
+   task is done, reading beyond the diff for the same cause elsewhere and by what the change reaches (readers of a new
+   value, records written before it, a step that runs twice or dies between two writes); the review is read-only, so
+   `why` names the input and says `ran` when the verify output shows it, else `read`. One rule in place of the special
+   cases it covers is not beyond the task. An existing flow the change reaches, other than the one the task is about,
+   that no test covers is a `test again:` row, must-fix=no, whose `why` names what would show after merge that it went
+   wrong; like `out-of-agreement:` and `not proven:` it may stand before an `OPEN-n`. The allowed file set bounds what
+   is **written**, not what is reported: a finding in a file outside it is an `out-of-agreement:` row that is never sent
+   to the implementer and costs no round, but one marked must-fix=yes (the reported problem still reachable, a written
+   rule for it still broken, a reader or job that goes wrong on a state the change creates) makes the run **NOT DONE —
+   still open outside the agreed files**. The report lists those rows and the `--files` to run again with; that run
+   hands the implementer the rows its set now covers. Another cause, a place the task leaves out by name, or what the
+   reviewer cannot show is must-fix=no; being outside the set is never the reason for a no.
    A must-fix row stays open until it is answered: it is carried, numbered `OPEN-n`, into every later review of the
    run and of the next one, and closes only on a row whose finding starts with that number and says no. NONE, another
    finding on the same file or an edit to it closes nothing, and no run with an open row is READY. In the must-fix cell

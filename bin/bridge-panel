@@ -535,7 +535,7 @@ def synth_prompt(name: str, problem: str, findings: dict[str, str], cross: dict[
             "each option must be a complete, mutually exclusive, executable end-to-end solution to the actual problem "
             "stating exact scope, concrete trade-off/risk, and what remains unsolved so the user can decide in one "
             "turn without a second round; ground the recommendation in the highest-leverage root cause) · "
-            "## Next actions (file-level, smallest change first, with the test that fails without it) · "
+            "## Next actions (file-level, what closes the cause first, with the test that fails without it) · "
             "## Confidence (one line). Cite only evidence a role actually gave; mark anything else UNVERIFIED.")
 
 
@@ -993,13 +993,16 @@ def check_patch(workspace: str, patch_md: str) -> str:
 
 
 def fix_prompt(name: str, report: str, case: str, role: dict) -> str:
-    """The agreed report in, the smallest patch out — still read-only: a diff to review, never a file written."""
+    """The agreed report in, the patch out — still read-only: a diff to review, never a file written."""
     return (f"{role['prompt']}\n\nPanel `{name}` reached this conclusion:\n\n{report[:MAX_SHARE * 2]}\n\n{case}\n\n"
-            "Produce, in the reply body: (1) a unified diff implementing ONLY the agreed root-cause fix — no refactor, no "
-            "rename, no defensive extras, but every comment or docstring the change falsifies updated in the same diff "
-            "(a line reading `# BUG: <the thing you just fixed>` must not survive the patch); (2) the callers affected, "
-            "listed from a real search, or NONE; (3) one test that fails before the change and passes after, with the "
-            "exact input and expected value. Do not write any file; do not narrate. " + lang_rule(case))
+            "Produce, in the reply body: (1) a unified diff implementing the agreed root-cause fix and nothing it "
+            "does not need — where the cause is one rule written as several conditions, state it once and drop the "
+            "special cases it covers; no rename, no defensive extras, but every comment or docstring the change "
+            "falsifies updated in the same diff (a line reading `# BUG: <the thing you just fixed>` must not survive "
+            "the patch); (2) the callers and readers affected, listed from a real search, or NONE, and what must "
+            "stay as it was; (3) one test that fails before the change and passes after, with the exact input and "
+            "expected value; (4) what you could not test here. Do not write any file; do not narrate. "
+            + lang_rule(case))
 
 
 def gc(o) -> int:
@@ -1193,7 +1196,7 @@ def main() -> int:
     r.add_argument("--leader-role", default="leader")
     r.add_argument("--no-cross", action="store_true", help="skip the cross-examination round")
     r.add_argument("--fix", action="store_true",
-                   help="after the report, ask the `implementer` role for the smallest patch (read-only: a diff sketch, "
+                   help="after the report, ask the `implementer` role for a patch (read-only: a diff sketch, "
                         "no file is written) → panel/<name>/patch.md")
     r.add_argument("--hypothesis", action="store_true",
                    help="let the workers see the leader's first guess (default: blind, so the first pass is independent)")
