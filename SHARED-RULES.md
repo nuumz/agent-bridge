@@ -1208,7 +1208,9 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    change is the implementer's call (add to what is there, or state a rule once in place of the special cases it
    covers; no refactor the task does not need); what leans on many cases, arithmetic or recall is run as cases of
    `--verify` or a narrower test in the allowed set. Its reply carries `IMPACT`, for the whole change against the
-   base: who else reads or calls what changed, what must stay as it was, what it could not test. Write mode
+   base: who else reads or calls what changed, what must stay as it was, what it could not test. The five labels
+   of the reply (`FILES CHANGED`, `WHAT CHANGED`, `IMPACT`, `VERIFY`, `OPEN`) stay as written, each heading its own
+   line: code reads `IMPACT` from there. Write mode
    pre-approves the build/test runners
    (`CLAUDE_WRITE_BASH`: mvn/gradle/bun/bunx/npm/npx/tsc/pytest/ruff/go/cargo/make + `git add` and `rtk` runner mirrors; `CLAUDE_WORKTREE_BASH` adds `git restore`/`checkout --`/`stash list` + `rtk` mirrors in bridge-owned worktrees); commit/push/tag
    stay denied.
@@ -1251,9 +1253,10 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    peer in `-p` — once, never back — with the old implementer reviewing (nobody reviews their own change) and the
    failed attempt quoted as "already tried and FAILED — do not repeat; you may discard it with `git checkout <base>
    -- <files>`"; a switch decided on the last round earns that one extra round (so it works with the default 2).
-   `rounds.json` keeps `repeat_findings`, `still_open` and `diff_cut` per round, the ledger row
-   `verify_rc_per_round`, `repeat_findings`, `needs_files` (what `--files` was missing), `open_outside` (how many
-   rows) and `switched`, the report header `switched implementer: round N: a→b`.
+   `rounds.json` keeps `repeat_findings`, `still_open`, `test_again` (the rows so far) and `diff_cut` per round, the
+   ledger row `verify_rc_per_round`, `repeat_findings`, `needs_files` (what `--files` was missing), `open_outside`
+   (how many rows), `test_again` (how many `test again:` rows the reviews left) and `switched`, the report header
+   `switched implementer: round N: a→b`.
 5a. **Settle** (`--settle`, opt-in) — `max(1, ceil(0.10 × rounds))` of `--rounds` are kept out of the loop
    (`--rounds 3`: 2 write rounds + 1; `--rounds 20`: 18 + 2), and a switch decided on the last write round earns no
    round from that reserve, so the implementer runs at most `--rounds` times (the settle round goes to the switched
@@ -1269,6 +1272,20 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
 6. **Report** — `work/<name>/report.md` + `work/<name>/rc` (cleared at start with `settlement.json`; `rc` written on
    every exit): READY FOR REVIEW / NOT DONE, diff stat, verify tail, the review table, the implementer's note, and
    the commands to read / take / discard the branch. Exit 0 = ready, 1 = not done.
+   A run, READY or not, also says what a person still has to look at. `### to test again`, when a review that
+   counted left such rows: the `test again:` rows that are must-fix=no, in the agreed files or outside, the newest
+   row of a finding (same file and wording), counted under Result. A row stays until the name starts over: a later
+   round, or a later run under the name, need not say it again, so a flow that has since got its test is still
+   listed. `### impact (implementer's note)`, when the last note has an IMPACT part: that part, quoted — from the
+   first `IMPACT` label to the next of the five written the same way or in bare capitals.
+   In a plan, the wake after the run gives the planner the rows in the item's excerpt, then a red verify's output
+   before the implementer's account (the account first when verify is green, and never more than a third of the
+   excerpt), and `test_again` with the facts. A part that does not fit the room left of the 1500 characters keeps
+   its head and its end around `[… cut: `bridge-work show <tag>` has the whole report …]`. While the item's done
+   line is shown it keeps `· test again: N row(s)`, and the planner is told to add an item that proves those flows
+   or to put them to the user in a card. A `--loop` that ends because every item is done, dropped or waiting on
+   the user prints `#N leaves N `test again` row(s), flows no test covers: `bridge-work show <tag>`` (or `its
+   report is gone`) before its last line.
    An implementer run that failed and printed a `[bridge] resume:` line (§2) puts that command under "How to take it":
    it names the peer that actually ran, the fallback one when the role fell back.
    The reviewer ends with one line `BRIDGE_VERDICT=APPROVE` or `BRIDGE_VERDICT=REVISE`; that line, not a reading of the

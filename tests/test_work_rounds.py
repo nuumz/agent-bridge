@@ -78,7 +78,8 @@ class LoopCase(unittest.TestCase):
     once, and earns that round even with the default --rounds 2."""
 
     def run_loop(self, rounds: int, verify_rcs: list[int], reviews: list[str],
-                 base_by_sha: bool = False) -> tuple[dict, list[str], str]:
+                 base_by_sha: bool = False, note: str = "",
+                 then: list[str] | None = None) -> tuple[dict, list[str], str]:
         w = _load()
         calls: list[str] = []
         self.prompts: list[str] = []
@@ -88,7 +89,7 @@ class LoopCase(unittest.TestCase):
             calls.append(f"{mode}:{peer}")
             self.prompts.append(prompt)
             if mode == "write":
-                return 0, f"attempt by {peer}", "", peer
+                return 0, note or f"attempt by {peer}", "", peer
             i = min(state["n"], len(reviews) - 1)
             state["n"] += 1
             return 0, reviews[i], "", peer
@@ -112,6 +113,9 @@ class LoopCase(unittest.TestCase):
                     mock.patch.object(ledger, "LEDGER", Path(d) / "ledger.jsonl"), \
                     mock.patch("sys.stderr"), mock.patch("sys.stdout"):
                 w.run(o)
+                if then is not None:                    # the same name again: the plan's retry of a failed item
+                    reviews, state["n"] = then, 0
+                    w.run(o)
             rounds_json = (Path(d) / "work" / "w" / "rounds.json").read_text()
             report = (Path(d) / "work" / "w" / "report.md").read_text()
             self.row = json.loads((Path(d) / "ledger.jsonl").read_text().splitlines()[-1])
@@ -163,6 +167,94 @@ HEAD = "| file:line | finding | severity | must-fix | why |\n|---|---|---|---|--
 ANSWERED = HEAD + "| src/x.py:1 | OPEN-1: closed | low | no | y |\n| src/job.py:9 | OPEN-2: closed | low | no | y |" \
     "\nBRIDGE_VERDICT=APPROVE"
 OUTSIDE = "| src/job.py:9 | out-of-agreement: the job still skips these rows | high | yes | any pending row |"
+
+
+TEST_AGAIN = ("| src/x.py:4 | test again: a reversal of a transfer paid at the old fee | low | no "
+              "| read: a wrong refund in the daily report |")
+NOTE = ("FILES CHANGED\n- src/x.py\n\nWHAT CHANGED\nthe fee table\n\n"
+        "**IMPACT:** reversals and settlement read the fee\n- not tested: a month already settled\n\n"
+        "VERIFY\nok\n\nOPEN\nnone")
+
+
+class ToTestAgain(LoopCase):
+    """A run that is READY still says what no test covers: the reviewer's rows and the implementer's own account."""
+
+    def test_the_report_and_the_ledger_carry_what_was_left_untested(self):
+        _got, _calls, report = self.run_loop(2, [0], [HEAD + TEST_AGAIN + "\nBRIDGE_VERDICT=APPROVE"], note=NOTE)
+        self.assertIn("READY FOR REVIEW", report.splitlines()[0])
+        result = report.split("## Result")[1].split("## Review")[0]                  # the part bridge-plan reads
+        self.assertIn("**to test again** (1 row(s) the reviews left: flows no test covers)", result)
+        self.assertIn("each of those five labels as written and heading its own line", self.prompts[0])
+        self.assertIn(TEST_AGAIN, report.split("### to test again")[1].split("###")[0])
+        impact = report.split("### impact (implementer's note)")[1].split("## Implementer's last note")[0]
+        self.assertIn("    reversals and settlement read the fee\n    - not tested: a month already settled", impact)
+        self.assertNotIn("VERIFY", impact)
+        self.assertEqual((self.row["ok"], self.row["test_again"]), (True, 1))
+
+    def test_a_run_with_nothing_left_untested_says_nothing(self):
+        _got, _calls, report = self.run_loop(2, [0], ["NONE\nBRIDGE_VERDICT=APPROVE"])
+        self.assertNotIn("to test again", report)
+        self.assertNotIn("### impact", report)
+        self.assertEqual(self.row["test_again"], 0)
+
+    def test_only_a_row_that_holds_nothing_open_is_listed(self):
+        w = _load()
+        yes = "| src/x.py:4 | test again: the fixed path has no test | high | yes | read |"
+        numbered = "| src/x.py:9 | OPEN-1: test again: the job | low | no | read |"
+        closes = "| src/x.py:9 | test again: OPEN-2: closed, the retry has no test | low | no | read |"
+        outside = "| src/job.py:9 | out-of-agreement: test again: the settlement job | medium | no | read |"
+        review = HEAD + "\n".join([TEST_AGAIN, yes, numbered, closes, outside, "| src/x.py:1 | a nit | low | no | y |",
+                                   "| src/job.py:2 | out-of-agreement: the job is not tested again | low | no | y |"])
+        self.assertEqual(w.untested_rows(review), [TEST_AGAIN, numbered, closes, outside])
+
+    def test_a_row_an_earlier_review_left_is_kept_when_the_last_one_only_answers_its_open_rows(self):
+        first = HEAD + "| src/x.py:1 | a | high | yes | x |\n" + TEST_AGAIN + "\nBRIDGE_VERDICT=REVISE"
+        last = HEAD + "| src/x.py:1 | OPEN-1: closed | low | no | y |\nBRIDGE_VERDICT=APPROVE"
+        _got, _calls, report = self.run_loop(2, [0, 0], [first, last], note=NOTE)
+        self.assertIn("READY FOR REVIEW", report.splitlines()[0])
+        self.assertIn(TEST_AGAIN, report.split("### to test again")[1].split("###")[0])
+        self.assertEqual(self.row["test_again"], 1)
+
+    def test_a_row_said_again_on_another_line_is_one_row(self):
+        first = HEAD + "| src/x.py:1 | a | high | yes | x |\n" + TEST_AGAIN + "\nBRIDGE_VERDICT=REVISE"
+        last = HEAD + "| src/x.py:1 | OPEN-1: closed | low | no | y |\n" + TEST_AGAIN.replace("x.py:4", "x.py:9")
+        self.run_loop(2, [0, 0], [first, last + "\nBRIDGE_VERDICT=APPROVE"])
+        self.assertEqual(self.row["test_again"], 1)
+
+    def test_a_second_run_under_the_name_keeps_the_rows_the_first_left(self):
+        first = HEAD + "| src/x.py:1 | a | high | yes | x |\n" + TEST_AGAIN + "\nBRIDGE_VERDICT=REVISE"
+        last = HEAD + "| src/x.py:1 | OPEN-1: closed | low | no | y |\nBRIDGE_VERDICT=APPROVE"
+        _got, _calls, report = self.run_loop(1, [0], [first], then=[last])
+        self.assertIn("READY FOR REVIEW", report.splitlines()[0])
+        self.assertIn(TEST_AGAIN, report.split("### to test again")[1].split("###")[0])
+        self.assertEqual(self.row["test_again"], 1)
+
+    def test_an_impact_part_with_headings_of_its_own_stays_one_section(self):
+        note = "## What changed\nx\n## Impact\n### Callers\n- refund.py\n# not tested\n- a settled month\n## Verify\nok"
+        _got, _calls, report = self.run_loop(2, [0], ["NONE\nBRIDGE_VERDICT=APPROVE"], note=note)
+        impact = report.split("### impact (implementer's note)")[1].split("## Implementer's last note")[0]
+        self.assertIn("- a settled month", impact)
+        self.assertEqual([ln for ln in impact.splitlines() if ln.startswith("#")], [])     # quoted, never a header
+
+    def test_the_impact_part_is_found_under_the_headings_models_write(self):
+        w = _load()
+        self.assertEqual(w.impact_of("## What changed\nx\n## Impact\n- the job reads it\n## Verify\nok"),
+                         "- the job reads it")
+        self.assertEqual(w.impact_of("- WHAT CHANGED: x\n- IMPACT: the job reads it\n- VERIFY: ok\n- OPEN: none"),
+                         "the job reads it")
+        self.assertEqual(w.impact_of("the impact is small and the verify step is green"), "")
+        for said, then in (("3. IMPACT: the job reads it", "4. VERIFY: ok"),
+                           ("**Impact:** the job reads it", "**Verify:** ok"),
+                           ("3) **IMPACT**\nthe job reads it", "4) **VERIFY**\nok"),
+                           ("Impact: the job reads it", "Verify: ok"),
+                           ("IMPACT (of the whole change, not this round alone): the job reads it", "VERIFY\nok")):
+            self.assertEqual(w.impact_of(f"WHAT CHANGED\nx\n{said}\n{then}"), "the job reads it", said)
+        # a line that only looks like a label stays in the part: the account is never cut at it
+        body = ("- the pool\nOPEN connections are reused, must stay\n- VERIFY the job by hand after merge\n"
+                "OPEN-1 from the review is closed\n- `verify(wt, cmd)` is called by the lease\n"
+                "open(path) is not closed\nVerify: by hand\n- Open: the retry\n"
+                "Open (2 files) still read the old column\n- not tested: failover")
+        self.assertEqual(w.impact_of(f"IMPACT\n{body}\nVERIFY\nok\nOPEN\n- Impact: none known"), body)
 
 
 class OutsideTheSet(LoopCase):

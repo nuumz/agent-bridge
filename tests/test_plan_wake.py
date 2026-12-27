@@ -2024,6 +2024,66 @@ class Criteria(RunCase):
         self.assertIn("job row", self.prompts()[-1])
         self.assertRegex(self.prompts()[-1], r'needs_files\W+src/job\.py')
 
+    def test_ready_work_tells_the_planner_what_no_test_covers(self):
+        self.goal()
+        w = self.add("Patch it", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": True, "verify_rc": 0, "rounds": 1, "test_again": 1})
+        self.work_report(w, "test_case ... ok")
+        self.assertEqual(self.status(w), "done")
+        self.assertEqual(self.wake(ops())[0], 0)
+        prompt = self.prompts()[-1]
+        self.assertIn("reversal row", prompt)
+        self.assertIn("reads the fee 0", prompt)
+        self.assertIn("not tested: a settled month", prompt, "a long account keeps its end")
+        self.assertNotIn("reads the fee 30", prompt)
+        self.assertIn(f"[… cut: `bridge-work show plan-x-{w}` has the whole report …]", prompt)
+        self.assertIn("test_case ... ok 119", prompt, "and so does the verify output")
+        self.assertNotIn("the whole note", prompt)
+        self.assertRegex(prompt, r'test_again\W+1')
+        self.assertIn(f"#{w} done — Patch it · test again: 1 row(s)", prompt)
+        self.assertIn("A done work item marked `test again` passed its checks", prompt)
+
+    def work_report(self, w: int, line: str) -> None:
+        """A report as bridge-work writes it: a verify tail and an implementer's account that each fill the cap."""
+        tail = "\n".join(f"{line} {i}" for i in range(120))
+        impact = ("\n".join(f"    - caller {i} reads the fee {i}" for i in range(60))
+                  + "\n    - not tested: a settled month")
+        d = self.state / "work" / f"plan-x-{w}"
+        d.mkdir(parents=True)
+        (d / "report.md").write_text(f"## Result\n\n- x\n\n```\n a.py | 2 +-\n```\n\n### verify output (tail)\n\n"
+                                     f"```\n{tail}\n```\n\n## Review\n\nrows\n\n"
+                                     "### to test again\n\n| reversal row |\n\n"
+                                     f"### impact (implementer's note)\n\n{impact}\n\n"
+                                     "## Implementer's last note\n\nthe whole note\n")
+
+    def test_a_red_verify_reaches_the_planner_before_the_implementers_account(self):
+        self.goal()
+        w = self.add("Patch it", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": False, "verify_rc": 1, "rounds": 1,
+                       "test_again": 1})
+        self.work_report(w, "FAIL: test_half_cent")
+        self.assertEqual(self.wake(ops())[0], 0)
+        self.assertIn("reversal row", self.prompts()[-1])
+        self.assertIn("FAIL: test_half_cent 0", self.prompts()[-1])
+        self.assertIn("FAIL: test_half_cent 119", self.prompts()[-1], "the end of a red run says what failed")
+        self.conn().execute("UPDATE checklist SET state='dropped' WHERE id=?", (w,))
+        self.assertEqual(self.wake(ops())[0], 0)
+        self.assertIn(f"#{w} dropped — Patch it\n", self.prompts()[-1])          # nothing left to prove on it
+
+    def test_a_loop_that_ends_ready_names_the_work_no_test_covers(self):
+        self.goal()
+        w = self.add("Patch it", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": True, "verify_rc": 0, "rounds": 1, "test_again": 2})
+        (self.state / "work" / f"plan-x-{w}").mkdir(parents=True)
+        gone = self.add("Patch that", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{gone}", "ok": True, "verify_rc": 0, "rounds": 1,
+                       "test_again": 1})
+        rc, _o, err = self.wake(ops(), "--run", "--loop")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("ready to accept", err)
+        self.assertIn(f"#{w} leaves 2 `test again` row(s), flows no test covers: `bridge-work show plan-x-{w}`", err)
+        self.assertIn(f"#{gone} leaves 1 `test again` row(s), flows no test covers: its report is gone", err)
+
     def test_every_loop_stop_that_waits_on_the_user_leaves_a_card(self):
         self.goal()
         self.add("Two")
