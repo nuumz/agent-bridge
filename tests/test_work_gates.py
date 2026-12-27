@@ -310,5 +310,43 @@ class ReviewVerdict(unittest.TestCase):
         self.assertIn("BRIDGE_VERDICT=REVISE", self.bw.review_prompt(o, ["a.py"], "diff", 0, "", []))
 
 
+class FixShapeAndImpact(unittest.TestCase):
+    """The shape of a fix is the implementer's call, and both prompts ask what the change reaches."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bw = _load_bridge_work()
+
+    @staticmethod
+    def opts():
+        o = mock.Mock(task="the kiosk fee is 20, the table says 15", verify="make test", timeout=900)
+        o.name = "n"
+        return o
+
+    def test_the_implementer_judges_the_shape_and_reports_what_the_change_reaches(self):
+        prompt = self.bw.write_prompt(self.opts(), ["a.py"], 1, "")
+        self.assertNotIn("keep the diff minimal", prompt)
+        self.assertIn("state the rule once and drop the special cases it covers", prompt)
+        self.assertRegex(prompt, r"(?s)WHAT CHANGED.*IMPACT \(of the whole change.*who else reads or calls")
+        self.assertRegex(prompt, r"(?s)IMPACT.*VERIFY.*OPEN")
+        self.assertIn("as cases of `make test` or of a narrower test in the allowed set", prompt)
+
+    def test_the_reviewer_keeps_a_needed_reshape_and_names_the_flows_no_test_covers(self):
+        prompt = self.bw.review_prompt(self.opts(), ["a.py"], "diff", 0, "", [])
+        self.assertIn("is the fix, not beyond the task", prompt)
+        self.assertIn("`ran` when the verify output below shows it, else `read`", prompt)
+        self.assertIn("prefixed `test again:`", prompt)
+        self.assertIn("what would show after merge that the flow went wrong", prompt)
+        # such a row is told to the user and holds nothing open
+        row = "| a.py:3 | test again: a reversal of a transfer paid at the old fee | low | no | read |"
+        self.assertEqual(self.bw.must_fix_rows(ReviewVerdict.TABLE + "\n" + row), [])
+
+    def test_a_test_again_row_answers_the_open_row_it_numbers(self):
+        earlier = ["| a.py:3 | the reversal pays back today's fee | high | yes | read |"]
+        review = (ReviewVerdict.TABLE + "\n| a.py:3 | test again: OPEN-1: closed, the reversal still has no test "
+                  "| low | no | read |\nBRIDGE_VERDICT=APPROVE")
+        self.assertEqual(self.bw.unanswered(earlier, review), [])
+
+
 if __name__ == "__main__":
     unittest.main()

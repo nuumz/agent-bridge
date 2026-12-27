@@ -244,6 +244,15 @@ class Traces(unittest.TestCase):
                       "> - c: no spec in scope", report)
         self.assertIn("**No cross-model view** — every answering role ran on claude", report)
 
+    def test_the_patch_prompt_leaves_the_shape_open_and_asks_what_it_reaches(self):
+        bp = _load()
+        prompt = bp.fix_prompt("p", "the report", "the case", bp.load_roles()["implementer"])
+        self.assertNotIn("ONLY the agreed root-cause fix", prompt)
+        self.assertNotIn("smallest", prompt)
+        self.assertIn("state it once and drop the special cases it", prompt)
+        self.assertIn("what must stay as it was", prompt)
+        self.assertIn("what you could not", prompt)
+
     def test_fix_rechecks_the_patch_in_the_runs_workspace(self):
         bp = _load()
         imp = bp.load_roles()["implementer"]

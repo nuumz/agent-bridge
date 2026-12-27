@@ -1,6 +1,6 @@
 ---
 name: defect-root-cause
-summary: find the root cause of a defect or incident and the smallest safe fix (optionally a patch sketch)
+summary: find the root cause of a defect or incident and the fix that closes it (optionally a patch sketch)
 level: confirm
 depth: deep
 grill: recommend

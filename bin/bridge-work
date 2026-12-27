@@ -177,13 +177,20 @@ def write_prompt(o, allowed: list[str], round_no: int, feedback: str, skill_adde
             f"runs `{o.verify}` itself after you\n"
             f"- do not commit, stage, push or tag; do not create files outside the allowed set; no placeholder/stub code; "
             f"no new dependency unless the task names it\n"
-            f"- keep the diff minimal and idiomatic for this codebase (read the neighbouring code first)\n"
+            f"- read the neighbouring code first, then judge the shape: add to what is there when that makes sense; "
+            f"when one more condition would leave it tangled, state the rule once and drop the special cases it "
+            f"covers. Refactor only what the task needs, and stay idiomatic for this codebase\n"
+            f"- where the work leans on many cases of one state, on arithmetic or on an API recalled from memory, "
+            f"run the cases instead of reasoning them through: as cases of `{o.verify}` or of a narrower test in the "
+            f"allowed set. What you could not run goes under IMPACT as not tested\n"
             f"- nobody answers the board or [[ASK]] during this run: if a task item needs a file outside the allowed set, "
             f"skip it, say so under OPEN and finish — do not wait\n"
             f"{skill_addendum}{fb}\n\n"
             f"Work in small steps: read → edit → run `{o.verify}` → fix until green. Then reply with: FILES CHANGED (list), "
-            f"WHAT CHANGED (3–6 lines), VERIFY (the last 5 lines of the command's output), OPEN (anything you could not "
-            f"do and why). Write the answer in the reply body; do not narrate. {lang_rule(o.task)}")
+            f"WHAT CHANGED (3–6 lines), IMPACT (of the whole change against the base, not of this round alone: who "
+            f"else reads or calls what you changed, what must stay as it was, what you could not test), VERIFY (the "
+            f"last 5 lines of the command's output), OPEN (anything you could not do and why). Write the answer in "
+            f"the reply body; do not narrate. {lang_rule(o.task)}")
 
 
 DIFF_CAP, NEW_FILE_CAP = 60000, 8000
@@ -215,7 +222,11 @@ def review_prompt(o, allowed: list[str], diff: str, verify_rc: int, verify_tail:
             f"convention and scope. Task:\n\n{o.task}\n\n"
             f"First settle whether the task is done: what it reports or asks for, and each written rule it cites. The diff "
             f"is where the change is, not where the review ends — open the files in this worktree and look for the same "
-            f"cause elsewhere: another caller, a job, a reader of the value, an error path.\n\n"
+            f"cause elsewhere: another caller, a job, a reader of the value, an error path. Read by what the change "
+            f"reaches: a status, field or value it adds (who else branches on it, and the records written before "
+            f"it), a step that can run twice, at the same moment or die between two writes, a contract another "
+            f"consumer parses. This review is read-only: under why, name the input that reaches the finding and say "
+            f"`ran` when the verify output below shows it, else `read`.\n\n"
             f"Agreement: the implementer may touch ONLY {', '.join(allowed)} and is never sent outside that set. A finding "
             f"in any other file is still a row, on that file's own repo-relative path:line, prefixed "
             f"`out-of-agreement:`, with the severity it really has:\n"
@@ -240,7 +251,10 @@ def review_prompt(o, allowed: list[str], diff: str, verify_rc: int, verify_tail:
             "Reply ONLY with a markdown table `file:line | finding | severity (high/medium/low) | must-fix (yes/no) | why`, "
             f"{'' if earlier else 'or the single word NONE. '}"
             "must-fix=yes only for what makes the change wrong or unsafe, goes beyond the task, or "
-            "leaves the task undone. "
+            "leaves the task undone. One rule stated once in place of the special cases it covers is the fix, not "
+            "beyond the task; a refactor the task does not need is beyond it. An existing flow the change reaches, "
+            "other than the one the task is about, that no test covers is a row prefixed `test again:`, must-fix=no; "
+            "its why names what would show after merge that the flow went wrong. Write `/` for a pipe inside a cell. "
             "Then end with exactly one line: `BRIDGE_VERDICT=APPROVE` when no row is must-fix=yes, else "
             "`BRIDGE_VERDICT=REVISE`. Write the answer in the reply body; do not narrate. " + lang_rule(o.task))
 
@@ -250,7 +264,7 @@ CLEAR_NO_RE = re.compile(r"\W*(no|none|n|n/a|false|ไม่(ใช่|ต้อ
 CLEAR_YES_RE = re.compile(r"\W*(yes|y|true|ใช่)(\W.*)?", re.I)
 # `OPEN-1`, `Open 1:` — not "open 2 connections", and not a file named open_1.py
 OPEN_NO = r"OPEN(?:[-_\u2010-\u2013]\d+(?!\.?\w|/(?!OPEN))|\s?\d+(?=\W*(?:[:|,]|$)))"
-OPEN_LABEL_RE = re.compile(rf"(\s*)[^\w\s|]*\s*((?:(?:out-of-agreement|not proven)\W+)*)"
+OPEN_LABEL_RE = re.compile(rf"(\s*)[^\w\s|]*\s*((?:(?:out-of-agreement|not proven|test again)\W+)*)"
                            rf"({OPEN_NO}(?:\W+(?:and\W+|และ\W*)?{OPEN_NO})*)[\])*_`:\s]*", re.I)
 PATH_CELL_RE = re.compile(r"[\[(*`]*[\w.@/-]*(/|\.[A-Za-z])")       # its first word is a path
 

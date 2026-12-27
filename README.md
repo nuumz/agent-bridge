@@ -159,7 +159,8 @@ paths outside HOME, grant the root yourself with `--add-dir`. Copilot also loads
 take the same `--add-dir` and pass it to every peer run they start.
 
 Give analysis tasks a bounded question, source paths/logs, expected versus actual behavior and the output needed
-(evidence, root cause, smallest safe fix, remaining uncertainty). In `ask`/`plan`, file writes stay denied and the shell runs
+(evidence, root cause, the fix and what it touches, remaining uncertainty). In `ask`/`plan`, file writes stay denied and
+the shell runs
 only what the CLI's own read-only check allows (git log/show/diff/grep/status/blame, cat, sed -n) inside permitted
 roots; build/test evidence must be supplied by the caller.
 The bootstrap directs Copilot not to retry denied tools or guess paths, and to ask back if essential access is missing.

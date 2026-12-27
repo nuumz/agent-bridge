@@ -50,6 +50,14 @@ class Pick(unittest.TestCase):
         self.assertIsNotNone(skill)
         self.assertEqual(skill["name"], "impl-small-fix")
 
+    def test_small_fix_leaves_the_shape_to_the_implementer(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(workskills, "LOCAL_SKILLS", Path(d) / "none"):
+            impl, rev = workskills.prompt_addenda(workskills.load_skills()["impl-small-fix"])
+        self.assertIn("state it once and drop the special", impl)
+        self.assertIn("Under IMPACT", impl)
+        self.assertNotIn("extra refactors", rev)
+        self.assertIn("is the fix, not an extra", rev)
+
     def test_forced_none(self):
         self.assertIsNone(workskills.pick("anything", files=["a.java"], forced="none"))
 
