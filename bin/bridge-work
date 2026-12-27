@@ -190,7 +190,8 @@ def write_prompt(o, allowed: list[str], round_no: int, feedback: str, skill_adde
             f"WHAT CHANGED (3–6 lines), IMPACT (of the whole change against the base, not of this round alone: who "
             f"else reads or calls what you changed, what must stay as it was, what you could not test), VERIFY (the "
             f"last 5 lines of the command's output), OPEN (anything you could not do and why). Write the answer in "
-            f"the reply body; do not narrate. {lang_rule(o.task)}")
+            f"the reply body, each of those five labels as written and heading its own line; do not narrate. "
+            f"{lang_rule(o.task)}")
 
 
 DIFF_CAP, NEW_FILE_CAP = 60000, 8000
@@ -373,6 +374,56 @@ def unanswered(earlier: list[str], review: str) -> list[str]:
             if (m := OPEN_LABEL_RE.match(c)) for n in re.findall(r"\d+", m[3])}
     again = {told(r) for r in must_fix_rows(review)}
     return [r for i, r in enumerate(earlier, 1) if str(i) not in seen and told(r) not in again]
+
+
+TEST_AGAIN_RE = re.compile(r"\W*(?:(?:out-of-agreement|not proven)\W+)*test again\b", re.I)
+NOTE_LABEL_RE = re.compile(r"(FILES CHANGED|WHAT CHANGED|IMPACT|VERIFY|OPEN)[*_`]*(?:\s+\([^)]*\)[*_`]*)?\s*(?::|$)"
+                           r"[\s*_`]*(.*)", re.I)
+
+
+def note_head(ln: str) -> tuple[str, tuple, str] | None:
+    """(label, style, text after it) when one of the five labels the write prompt asks for heads the line: `IMPACT`,
+    `**Impact:** text`, `3. IMPACT (…): text`. The style is how the label is written: its markers and its case."""
+    body = ln.lstrip(" \t#>*_`-")
+    number = re.match(r"\d+[.)]\s*", body)
+    body = body[number.end():].lstrip(" \t*_`") if number else body
+    m = NOTE_LABEL_RE.match(body)
+    marks = re.sub(r"[\s\d]", "", ln[:len(ln) - len(body)])
+    return (m[1].upper(), (marks, m[1].isupper()), m[2].strip()) if m else None
+
+
+def untested_rows(review: str) -> list[str]:
+    """The `test again:` rows that hold nothing open — a flow the change reaches that no test covers — with or without
+    the number of an open row, inside the agreed files or outside. One marked must-fix=yes is a must-fix row."""
+    def names_it(cell: str) -> bool:
+        return bool(TEST_AGAIN_RE.match(cell) or OPEN_LABEL_RE.match(cell)
+                    and TEST_AGAIN_RE.match(OPEN_LABEL_RE.sub("", cell, count=1)))
+    return [ln.strip() for ln in review.splitlines() if marked(ln) is False and any(map(names_it, row_cells(ln)[:2]))]
+
+
+def impact_of(note: str) -> str:
+    """The IMPACT part of the implementer's reply: from the first such label to the next of the five, written the same
+    way or as the prompt writes them (bare capitals). A line that only looks like one (`- Verify: by hand`,
+    `open(path)`) stays in the part: where a reply mixes its styles too much is read, never a cut account."""
+    out, style = [], None
+    for ln in note.splitlines():
+        head = note_head(ln)
+        if style is None and head and head[0] == "IMPACT":
+            style, out = head[1], [head[2]]
+        elif style is not None and head and head[1] in (style, ("", True)):
+            break
+        elif style is not None:
+            out.append(ln)
+    return "\n".join(out).strip()
+
+
+def left_untested(rounds_file: Path) -> list[str]:
+    """The `test again:` rows the reviews of an earlier run on this worktree left: the review of a re-run answers its
+    open rows and need not say these again."""
+    try:
+        return list(json.loads(rounds_file.read_text())[-1].get("test_again") or [])
+    except (OSError, ValueError, LookupError, AttributeError, TypeError):       # a record nobody can read: none
+        return []
 
 
 def files_to_add(rows: list[str], tree: list[str], roots: tuple) -> list[str]:
@@ -711,6 +762,7 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
     out.mkdir(parents=True, exist_ok=True)
     carried, carried_note, resumed = "", "", True       # resumed: this branch has had a run before
     still_open: list[str] = []      # every must-fix row until a review answers it by its number
+    untested: list[str] = []        # every `test again:` row a counted review left: the newest of a finding
     beyond: list[str] = []          # those of them outside --files
     if not wt.exists():
         r = git(repo, "worktree", "add", "-b", f"bridge/{o.name}", str(wt), base_sha)
@@ -750,6 +802,7 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
         (out / "rounds.json").unlink(missing_ok=True)
     else:
         still_open = left_open(out / "rounds.json")      # with --fresh too: the attempt goes, what it left open stays
+        untested = left_untested(out / "rounds.json")
         now, beyond = split_must_fix("\n".join(still_open), allowed, [], repo_files(wt), (wt, repo))
         if now:
             carried += ("\n\nThe review of the earlier run left these open. They are part of this task unless it now "
@@ -807,6 +860,7 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
             again = must_fix("\n".join(silent), allowed, own, tree, roots)
             fixes = review_fixes(said, allowed, own, tree, roots)
             still_open = rows + [r for r in fixes if r not in rows] + silent     # a bare REVISE is a row too
+            untested = list({finding_key(r): r for r in untested + untested_rows(review)}.values())
         else:                               # it closes nothing, and what it did find is not lost
             still_open += [r for r in rows if r not in still_open]
         beyond = split_must_fix("\n".join(still_open), allowed, own, tree, roots)[1]
@@ -818,7 +872,7 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
         asked = ASK_RE.search(answer or "") if rc == 5 else None
         rounds.append({"round": n, "impl": answer, "files": files, "outside": bad, "verify_rc": vrc, "verify": vtail,
                        "review_rc": rrc, "review": review, "verdict": review_verdict(review), "must_fix": fixes,
-                       "still_open": still_open, "diff_cut": cut, "repeat_findings": rep,
+                       "still_open": still_open, "test_again": untested, "diff_cut": cut, "repeat_findings": rep,
                        "asked": asked.group(1) if asked else ("?" if rc == 5 else None)})
         whole = out / "rounds.json.tmp"     # replaced in one step: a killed run never leaves half a record
         whole.write_text(json.dumps(rounds, ensure_ascii=False, indent=2))
@@ -869,6 +923,8 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
     if beyond:
         print(f"[work] the task is still open outside --files: {', '.join(add) or 'see the review rows'} — the report "
               f"has the rows and the --files to run again with", file=sys.stderr)
+    # what a READY run still leaves to a person: the reviewers' `test again:` rows, the implementer's own account
+    impact = impact_of(rounds[-1].get("impl", "") if rounds else "")
     who = " · ".join(f"{k}: {', '.join(sorted(v))}" for k, v in used.items() if v) or f"implementer: {implementer} · reviewer: {reviewer}"
     stamp = time.strftime("%Y-%m-%d %H:%M")
     report = (f"# Work `{o.name}` — {stamp} — {verdict}\n\n"
@@ -881,6 +937,8 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
               f"## Result\n\n- verify `{o.verify}` → {'not run (implementer failed)' if final_rc is None else f'exit {final_rc}'}\n- files: {', '.join(rounds[-1].get('files', [])) if rounds else '-'}\n"
               + f"- review verdict: {last_verdict or ('none (no BRIDGE_VERDICT line — table rows decided)' if review_ok else 'no usable review')}\n"
               + (f"- **outside the allowed set**: {', '.join(bad)}\n" if bad else "")
+              + (f"- **to test again** ({len(untested)} row(s) the reviews left: flows no test covers): see the rows "
+                 f"below\n" if untested else "")
               + (f"- **still open outside the agreed files** ({len(beyond)} finding(s)): "
                  f"{', '.join(add) or 'see the rows below'}\n" if beyond else "")
               + (f"- the reviewer got a cut diff ({last['diff_cut']}) and was told to read the rest in the worktree\n"
@@ -890,6 +948,9 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
               f"## Review ({review_label(review_by, impl_by)})\n\n{review or '(no review)'}\n\n"
               + (f"### still must-fix\n\n" + "\n".join(left) + "\n\n" if left else "")
               + (outside_section(o.name, allowed, beyond, add) if beyond else "")
+              + ("### to test again\n\n" + "\n".join(untested) + "\n\n" if untested else "")
+              + ("### impact (implementer's note)\n\n"          # quoted: a heading inside it never ends the section
+                 + "\n".join(("    " + ln).rstrip() for ln in impact.splitlines()) + "\n\n" if impact else "")
               + f"## Implementer's last note\n\n{rounds[-1].get('impl', '') if rounds else ''}\n\n"
               + (settlement_section(settlement, settle_by, settle_runs) if settlement else "")
               + f"## How to take it\n\n```bash\ngit -C {wt} diff {base_sha[:9]}       # read the whole change\n"
@@ -908,7 +969,7 @@ def _run_leased(o, repo: Path, allowed: list[str], skill, impl_add: str, rev_add
                        "unchanged": bool(unchanged),        # bridge-plan: "no change needed" waits on the user
                        "verify_rc_per_round": [r.get("verify_rc") for r in rounds],
                        "repeat_findings": sum(len(r.get("repeat_findings") or []) for r in rounds), "switched": switched,
-                       "outside": bad, "needs_files": add, "open_outside": len(beyond),
+                       "outside": bad, "needs_files": add, "open_outside": len(beyond), "test_again": len(untested),
                        "duration_s": round(time.time() - t0),
                        # what `bridge-plan learn` checks the repo's history against (ledger.work_taken)
                        # base_ref only for a local branch: a sha, tag or remote ref never moves when the change lands

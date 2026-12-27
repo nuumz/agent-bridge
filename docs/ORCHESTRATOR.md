@@ -382,7 +382,8 @@ revocable is the guard. The judge still gates every `next`.
  "excerpts": {"3": "<untrusted worker output, ≤1500 chars>"},
  "user_posts": [{"seq": 41, "kind": "decision", "body": "..."}],
  "tree": {"<dir>": {"changed": true, "paths_added": ["x.py"], "paths_gone": []}},
- "work": {"plan-x-5": {"ok": false, "verify_rc": 1, "rounds": 3, "settled": true}},
+ "work": {"plan-x-5": {"ok": false, "verify_rc": 1, "rounds": 3, "settled": true, "unchanged": false,
+                       "needs_files": ["src/job.py"], "test_again": 2}},
  "notes": ["add matched #2", "card matched seq 17", "item 6 lost"]}
 ```
 - A diff is **empty** for the `--loop` no-progress rule when every key other than `notes` is empty. `notes` alone
@@ -400,7 +401,7 @@ revocable is the guard. The judge still gates every `next`.
 |---|---|---|
 | ledger `type: run` | `conv == tag` (bin/bridgelib/runner.py:267) | rc, asked_back, ask, citations_ok/total, session, log |
 | ledger `type: panel` + `panel/<tag>/citations.json`, `report.md` "## Root cause" | `name == tag` (bin/bridge-panel:690) | rc; conflicts and citation totals from `citations.json`; excerpt |
-| ledger `type: work` + `work/<tag>/report.md` Result / still must-fix / still open outside + `settlement.json` | `name == tag` (bin/bridge-work:495) | ok, verify_rc, rounds, settled, remaining, needs_files, excerpt |
+| ledger `type: work` + `work/<tag>/report.md` Result bullets / still must-fix / still open outside / to test again, then the diff stat and verify tail and the impact (the tail first when verify is red) + `settlement.json` | `name == tag` (the row `run` records in bin/bridge-work) | ok, verify_rc, rounds, settled, remaining, needs_files, test_again, excerpt |
 | `checklist.run_*` + `wakes.ops` | `run_wake`, `run_pid` | running / lost, the spawned rc when the run left no row |
 | `checklist.denied` | the row | denied reason |
 
@@ -427,6 +428,10 @@ id the two share.
 | rc ∉ {0, 5}, or work `ok=false` | failed |
 | ask/panel rc 0, `citations_total > 0`, every citation resolves, panel conflicts = 0 | answered |
 | ask/panel rc 0 otherwise (0/0 citations included) | unverified |
+
+A `done` work item whose row carries `test_again` passed its verify and its review but reaches flows no test covers.
+Its status stays `done`; its line under "Done and dropped" keeps `· test again: N row(s)`, and the preamble tells the
+planner to add an item that proves those flows or to put them to the user in a card (SHARED-RULES.md §11, step 6).
 
 **Planner ops (closed shape; one block; the batch is all or nothing):**
 ```json
