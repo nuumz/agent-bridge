@@ -926,7 +926,8 @@ def scorecard(rows: list[dict]) -> dict[tuple[str, str], dict]:
 
     def cell(key):
         return sc.setdefault(key, {"runs": 0, "ok": 0, "asked_back": 0, "asked_access": 0, "cost": [], "tools": [],
-                                   "cites_ok": 0, "cites_total": 0, "shape_miss": 0, "blocked": 0, "declined": 0,
+                                   "cites_ok": 0, "cites_total": 0, "cites_ambiguous": 0,
+                                   "shape_miss": 0, "blocked": 0, "declined": 0,
                                    "kept": 0, "verdicts": 0, "panels": set(), "closed": 0, "closed_done": 0,
                                    "taken": 0, "accepted": 0})
     misses: dict[tuple[str, str, int], set] = {}
@@ -945,7 +946,9 @@ def scorecard(rows: list[dict]) -> dict[tuple[str, str], dict]:
                 c["tools"].append(r["tool_calls"])
             if r.get("citations_rev") == evidence.RESOLVER_REV:   # an older resolver's misses were not the peer's
                 c["cites_ok"] += r.get("citations_ok") or 0
-                c["cites_total"] += r.get("citations_total") or 0
+                ambiguous = r.get("citations_ambiguous") or 0     # absent before 2026-12-29: still in that row's total
+                c["cites_ambiguous"] += ambiguous
+                c["cites_total"] += (r.get("citations_total") or 0) - ambiguous
         elif t in ("shape_miss", "blocked"):
             c = cell(("board", family(r.get("peer"))))
             c[t] += 1
@@ -991,8 +994,13 @@ def team_suggestions(sc: dict[tuple[str, str], dict]) -> list[str]:
         hint = f" — prefer {alt}" if alt and alt != peer else ""
         if c["cites_total"] >= 3 and _rate(c, "cites_ok", "cites_total") < 0.5:
             cite_alt = by_cite[0][0] if by_cite else fallbacks.get(role)
+            if c["verdicts"] >= ROSTER_MIN_FINDINGS and _rate(c, "kept", "verdicts") >= 0.5:
+                cite_alt = None                   # you checked its findings and kept them: no case for another peer
             out.append(f"{role} on {peer}: only {c['cites_ok']}/{c['cites_total']} citations resolved"
                        + (f" — prefer {cite_alt}" if cite_alt and cite_alt != peer else ""))
+        if c["cites_ambiguous"] >= 3 and c["cites_ambiguous"] > c["cites_total"]:
+            out.append(f"{role} on {peer}: {c['cites_ambiguous']} citations match several files of that name — ask "
+                       "for `<repo>/<full path>:<line>` in the brief")
         if c["shape_miss"] >= 2:
             out.append(f"{peer}: {c['shape_miss']} replies missed the requested shape"
                        + (f", {c['declined']} request(s) missed twice" if c["declined"] else "")

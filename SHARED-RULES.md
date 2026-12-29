@@ -26,7 +26,7 @@ Owner-facing docs are in English; user-facing replies follow each agent's own la
 | A2A remote | `bridge-a2a` (the bridge's own client, to any Agent2Agent server — another bridge, or anything that serves an agent card) | `ask-agent a2a` | An agent on another machine: a second bridge's peers, or a non-bridge A2A agent; its own rails apply there (`docs/PROTOCOL.md` §10.4, SECURITY.md) |
 
 `ask-agent --list` shows which peers are installed and logged in (version column: what `--version` says, or
-`unknown version` when it says nothing). The four `ask-*` commands are thin wrappers around `ask-agent <peer>`; every
+`unknown version` when it says nothing). The `ask-<peer>` commands are thin wrappers around `ask-agent <peer>`; every
 peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENTS.md`, `CLAUDE.md`,
 `.github/copilot-instructions.md`, `.cursor/rules/**`; Codex reads `AGENTS.md` only).
 
@@ -1045,7 +1045,9 @@ run's cost is priced against every earlier row of its session, carried ones too.
 roots, a shell or an MCP its mode denies — read from the row's `ask` text), `med $`, `tools` (median tool calls — how
 much the run did), `cites` (file:line citations in the answer that resolve / made, counted only from rows whose
 `citations_rev` is the resolver's current `evidence.RESOLVER_REV` — bumped with any resolver change, because an older
-resolver's misses were not the peer's; every run row carries `citations_ok/total`, `citations_rev`, `tool_calls`,
+resolver's misses were not the peer's; a citation that matches several files of that name (`AMBIGUOUS`) is left out
+of the total here only: a panel and a plan item still read it as UNVERIFIED; every run row carries `citations_ok/total`,
+`citations_ambiguous` (of the total; rows before 2026-12-29 lack it and count whole), `citations_rev`, `tool_calls`,
 `tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`, `error`), `miss` (replies refused for
 missing the requested shape), `blk` (blocked replies), `decl` (the same request missed twice), `kept` (verdicts),
 `done` (board tasks closed `done` of those a run ended: every end of a task — done, unverified, asked, failed — is a
@@ -1057,7 +1059,9 @@ row either) and `took` (plan items you accepted of those you accepted or dropped
 with the outcome's `kind`, `role` and `peer` — the implementer for work, `panel` for a panel; an item's last row
 stands, keyed by `plan`+`born`+`item` as a plan gc deleted and opened again numbers its items anew; the planner's ops and an item never run write none). Board rows carry a peer family, no role, so they sit
 under `board`. Suggestions name the better peer in the same row
-(≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3), two shape misses, asked back in
+(≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3; no peer is named when ≥5 of this
+one's findings were marked and at least half kept), more ambiguous citations than others (≥3: ask for
+`<repo>/<full path>:<line>`), two shape misses, asked back in
 more than half the runs, none of ≥3 runs that did not ask back ending rc 0 (a missing CLI, its login or quota — read the `.err` lines),
 under half of ≥5 board tasks closed `done` (ask for file:line evidence or an `accept:`
 line), under half of ≥3 taken items accepted; two or more access ask-backs suggest the grant instead — `--add-dir`, the diff or `git show`
