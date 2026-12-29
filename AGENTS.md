@@ -33,7 +33,8 @@ for the change checklist. This file is the short version.
 
 ## Working rules
 
-- Run `python3 -m unittest discover -s tests` before and after a change.
+- While editing, run the test modules that name what you changed (`python3 tests/run.py <module>…`); once before
+  hand-off, all of them (`python3 tests/run.py`). FLAKY = passed on its own: a race, in the test or in your change.
 - A behaviour change in `bin/bridgelib/` or in a pipeline gate (`bridge-work`, `bridge-fix`, `bridge-panel`) comes with a
   test that is red without it. Exercise failure paths through a stub peer binary, never a real CLI (cost, egress).
 - A change to an exit code, a rule, a prompt protocol string or a file layout updates `SHARED-RULES.md` in the same change.

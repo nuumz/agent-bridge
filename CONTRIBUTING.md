@@ -7,7 +7,7 @@ Clone to `~/.agent-bridge` (see the [README](README.md#install)). No dependencie
 ## Before opening a pull request
 
 ```bash
-python3 -m unittest discover -s tests
+python3 tests/run.py            # modules in parallel; FAIL = the code, FLAKY (exit 3) = a race, in the test or the code
 # once more the way CI sees it: a fresh clone and an empty HOME
 git clone -q . /tmp/ab && HOME=$(mktemp -d) python3 -m unittest discover -s /tmp/ab/tests
 ```
