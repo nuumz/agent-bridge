@@ -834,6 +834,9 @@ def execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | N
                            "tool_calls": (int(tools.group(1)) if tools else      # Claude: counted from the transcript
                                           (parsed.metrics.get("tool_calls") if parsed else None)),
                            "citations_ok": sum(1 for c in cites if c["status"] == "ok"), "citations_total": len(cites),
+                           # of the total: a file the peer may well have read, which this check cannot tell from its
+                           # namesakes
+                           "citations_ambiguous": sum(1 for c in cites if c["status"].startswith("AMBIGUOUS")),
                            "citations_rev": evidence.RESOLVER_REV,
                            # the roots the run could read: `bridge-plan learn --replay` re-scores the answer on them
                            "dir": getattr(o, "dir", None), "add_dir": list(getattr(o, "add_dir", None) or []) or None,

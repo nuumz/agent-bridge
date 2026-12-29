@@ -737,6 +737,12 @@ class Conformance(unittest.TestCase):
                       "(file has 3 lines)", p.stderr)
         p = self.ask(name, "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_RESULT="The bug is at src/retry.py:2.")
         self.assertIn("[bridge] citations: 1 checked, all resolve", p.stderr)
+        for repo in ("one", "two"):
+            (self.work / repo).mkdir(exist_ok=True)
+            (self.work / repo / "same.py").write_text("a = 1\n")
+        self.ask(name, "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_RESULT="same.py:1 and src/retry.py:2.")
+        row = self.last_row()
+        self.assertEqual((row["citations_ok"], row["citations_ambiguous"], row["citations_total"]), (1, 1, 2))
 
     @per_family
     def test_list_probes_the_binary_and_its_version(self, name, agent, x):

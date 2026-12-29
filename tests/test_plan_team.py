@@ -144,6 +144,28 @@ class Team(unittest.TestCase):
             self.assertEqual(self.plan.scorecard_hint("review-change", "claude"), "")
             self.assertEqual(self.plan.scorecard_hint("implement", "cursor"), "")
 
+    def test_a_file_name_with_namesakes_is_not_the_peers_miss(self):
+        row = run("copilot", role="contract-checker", cites=(4, 20))
+        before = {**row}                                              # a row written before the count existed
+        row["citations_ambiguous"] = 15
+        cell = self.plan.scorecard([row])[("contract-checker", "copilot")]
+        self.assertEqual((cell["cites_ok"], cell["cites_total"], cell["cites_ambiguous"]), (4, 5, 15))
+        tips = self.plan.team_suggestions(self.plan.scorecard([row]))
+        self.assertFalse(any("citations resolved" in t for t in tips), tips)
+        self.assertIn("contract-checker on copilot: 15 citations match several files of that name — ask "
+                      "for `<repo>/<full path>:<line>` in the brief", tips)
+        self.assertEqual(self.plan.scorecard([before])[("contract-checker", "copilot")]["cites_total"], 20)
+
+    def test_a_peer_whose_checked_findings_held_is_not_swapped_for_its_citations(self):
+        rows = [run("copilot", role="contract-checker", cites=(1, 9))]
+        mark = {"type": "verdict", "ts": 9, "panel": "p", "role": "contract-checker", "peer": "copilot"}
+        tip = "contract-checker on copilot: only 1/9 citations resolved"
+        with mock.patch.object(self.plan, "role_fallbacks", return_value={"contract-checker": "claude"}):
+            for verdict, want in (({"kept": 20, "rejected": 0}, tip), ({"kept": 1, "rejected": 9}, tip + " — prefer claude"),
+                                  ({"kept": 2, "rejected": 0}, tip + " — prefer claude")):    # two marks prove little
+                with self.subTest(verdict=verdict):
+                    self.assertIn(want, self.plan.team_suggestions(self.plan.scorecard([*rows, {**mark, **verdict}])))
+
     def test_scorecard_counts_only_current_resolver_citations(self):
         # three rows scored by the resolver that missed absolute paths and bridge worktrees, one by today's
         rows = [run("claude", role="spec-reader", cites=(0, 5), rev=None) for _ in range(3)]

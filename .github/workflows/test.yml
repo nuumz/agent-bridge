@@ -2,15 +2,24 @@ name: test
 
 on:
   push:
+    branches: [main]      # a branch with a pull request would run everything twice
   pull_request:
+  workflow_dispatch:      # a branch with no pull request yet
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unittest:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.11", "3.13"]
+        # one macOS job: 15 of the 21 red runs before 2026-12-29 had no failing test, only macOS jobs no runner took
+        include:
+          - { os: ubuntu-latest, python: "3.11" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: macos-latest, python: "3.13" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
