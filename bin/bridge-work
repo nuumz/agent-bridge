@@ -205,7 +205,11 @@ def review_diff(wt: Path, base: str, files: list[str]) -> tuple[str, str]:
     for f in files:
         if f in tracked or not (wt / f).is_file():
             continue
-        text = (wt / f).read_text(errors="replace")
+        data = (wt / f).read_bytes()
+        if b"\0" in data:               # a binary file (a .pyc a verify run left, an image) is named, never pasted
+            diff += f"\n--- new file: {f} (binary, {len(data)} bytes: not shown)"
+            continue
+        text = data.decode(errors="replace")
         if len(text) > NEW_FILE_CAP:
             cut.append(f"new file {f}: first {NEW_FILE_CAP} of {len(text)} characters")
             text = text[:NEW_FILE_CAP] + f"\n[CUT HERE — read the rest of {f} in the worktree]"
