@@ -9,7 +9,7 @@ M (a few days), L (more). Nothing here is scheduled until it is picked up in an 
 
 A bridged run starts without the caller's conversation and often without the data it needs. The protocol therefore
 tells a peer to read first, then ask for the one fact it cannot obtain, and never to stall on a checklist or guess at a
-decision that belongs to the user (README → "When a peer needs more information"). Every item below keeps that path
+decision that belongs to the user ([GUIDE.md](GUIDE.md#when-a-peer-needs-more-information)). Every item below keeps that path
 open and makes the ask cheaper to see and to answer; none adds a rule that a peer must satisfy before it may ask.
 
 ## Now (S) — correctness and trust of what already exists

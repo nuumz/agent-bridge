@@ -1,298 +1,237 @@
 # agent-bridge
 
 [![test](https://github.com/nuumz/agent-bridge/actions/workflows/test.yml/badge.svg)](https://github.com/nuumz/agent-bridge/actions/workflows/test.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Let the coding agents on one machine — **Claude Code**, **Cursor Agent**, **GitHub Copilot CLI** and **OpenAI Codex
-CLI** — call each other, share a message board, and run multi-agent reviews and fixes. The bridge wraps those CLIs; it
-is not a new runtime.
+**Let the coding agents on your machine call each other.** agent-bridge wraps the CLIs you already have (Claude Code,
+Cursor Agent, GitHub Copilot CLI, OpenAI Codex CLI, Google Antigravity) behind one command, so one agent can ask
+another for a second opinion, a review panel or a verified fix.
 
-> **Document boundary.** This README owns install, first-run, and the command map.
-> Protocol (exit codes, hop guard, egress, session cards): [SHARED-RULES.md](SHARED-RULES.md).
-> The message layer agents use to talk across vendors (identities, envelope, kinds, request lifecycle), with a JSON
-> Schema and test vectors: [docs/PROTOCOL.md](docs/PROTOCOL.md).
-> What leaves the machine and which rail is enforced where: [SECURITY.md](SECURITY.md).
-> How it compares with other multi-agent tools: [docs/landscape.md](docs/landscape.md).
-> Changing the code: [CONTRIBUTING.md](CONTRIBUTING.md) (agents: [AGENTS.md](AGENTS.md)).
+```bash
+ask-copilot -d ~/src/shop "Review the diff in src/payment/ for retry bugs. Answer as file:line findings."
+```
 
-- `ask-agent claude|cursor|copilot|codex|agy|a2a` — one command, one set of options (mode, model, dir, session, worktree, timeout)
-  mapped onto each CLI's own flags; the answer comes back as text plus a `[bridge]` line (session id, tokens, log path).
-- `bridge-panel` — a leader plus role peers (root-cause, contract-checker, design-critic, …) answer in parallel,
-  cross-examine each other's citations, and the leader writes one report.
-- `bridge-work` / `bridge-fix` — implement or fix in an isolated git worktree: write → run your verify command →
-  a second peer reviews the diff → fix loop → report. The branch is the deliverable; nothing is ever committed.
-- `bridge-board` — a SQLite-backed board and task queue, exposed to every agent as an MCP server.
+The answer comes back as text, followed by one line that says how to continue the session and where the log is:
 
-## Why this and not a GUI, an MCP model gateway, or a swarm framework
+```
+[bridge] agent=<peer> session=<id> tokens=in:<n>/out:<n> log=<path>
+```
 
-- **Nothing to run.** No daemon, database, tmux or desktop app: one git clone, Python's standard library, and the CLIs
-  you already have. Orchestrator GUIs come and go; a CLI wrapper survives as long as the CLIs do.
-- **The subscriptions you already pay for.** No API keys and no credits: each peer runs under its own login, so a
-  second opinion from another model family costs what that plan already costs.
-- **Rails first, then evidence.** Read-only by default, no commit ever, one hop, and per-vendor consent before a repo
-  is shared. A finding without `file:line` is marked UNVERIFIED instead of being averaged into a "consensus".
+- **Nothing to run.** No daemon, no database server, no package to install: a git clone and Python's standard library.
+- **No API keys.** Each peer runs under the login and plan its own CLI already has.
+- **Read-only by default.** Runs are read-only unless you pass `-m write` or use `bridge-work` / `bridge-fix`, within
+  [these limits](#safety-and-privacy). The bridge itself never commits.
+- **Evidence over consensus.** Panel roles are told to cite `file:line` or mark a claim UNVERIFIED, and a script checks
+  every citation against the files.
 
-## Safety rails
+> **Status: early.** There is no tagged release yet: a clone and the plugin both follow `main`, and flags can still
+> change. See [what is supported](#supported-peers) and [the known limits](#safety-and-privacy) before you rely on it.
 
-| Rail | How it is enforced |
-|---|---|
-| Read-only by default | `-m ask` / `-m plan` map to each CLI's read-only mode; only `-m write` may touch files |
-| No commit / push / tag | denied on every peer that supports a deny list, through that list |
-| One hop only | the peer gets `AGENT_BRIDGE_HOP=1`; `ask-agent` and every pipeline that spawns peers refuse to run under it |
-| Isolated writes | `bridge-work` writes in `<repo>/.claude/worktrees/bridge-<name>` on branch `bridge/<name>` |
-| Quota fail-fast | a peer that reports an exhausted plan is blocked for 30 min instead of failing run after run (exit 7) |
+## What you can do with it
 
-**Data egress:** every bridged call sends the prompt and every file the peer reads to that peer's vendor. Decide per
-vendor what your code may be shared with — `bridge-panel`, `bridge-work` and `bridge-fix` take `-p` as the list of
-peers allowed to see the repo.
+| You want | Command | What happens |
+|---|---|---|
+| A second opinion from another model | `ask-agent` | one peer answers one prompt; `--conv <name>` keeps the thread going |
+| Several reviewers on one problem | `bridge-panel` | roles such as root-cause and design-critic answer in parallel, challenge each other's citations, and a leader writes one report |
+| A change implemented and checked | `bridge-work` | a peer writes in an isolated git worktree, your verify command runs, a second peer reviews the diff, and findings go back for another round |
+| A defect taken from cause to fix | `bridge-fix` | a panel finds the cause, the flow **stops for your decision**, then `bridge-work` makes the fix |
+| Agents that leave each other messages | `bridge-board` | a local message board and task queue (one SQLite file) that agents reach over MCP |
+
+```mermaid
+flowchart LR
+    you["You, or your main agent"] --> bridge["agent-bridge"]
+    bridge --> claude["claude"]
+    bridge --> cursor["cursor-agent"]
+    bridge --> copilot["copilot"]
+    bridge --> codex["codex"]
+    bridge --> agy["agy"]
+    claude & cursor & copilot & codex & agy -. "answer, session id, log" .-> bridge
+```
 
 ## Requirements
 
-- macOS or Linux (uses `fcntl` and process groups), `git`, Python 3.11+ — standard library only, nothing to `pip install`
-- At least one peer CLI, installed and logged in:
-  - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) — `claude`
-  - [Cursor CLI](https://docs.cursor.com/en/cli/overview) — `cursor-agent`
-  - [GitHub Copilot CLI](https://github.com/github/copilot-cli) — `copilot`
-  - [OpenAI Codex CLI](https://github.com/openai/codex) — `codex` (adapter written from the CLI's source and passing
-    the conformance kit; not yet verified against a real `codex` run — see SHARED-RULES.md §2)
-- Optional: `tmux` for `bridge-watch --tmux`
+- macOS or Linux
+- `git`
+- Python 3.11 or newer as the `python3` on your `PATH`. The one that ships with macOS is older and fails with
+  `No module named 'tomllib'`.
+- At least one peer CLI from the table below, installed and logged in. Two from different vendors is where it pays off.
+- Optional: `tmux`, only for `bridge-watch --tmux`
+
+### Supported peers
+
+| Peer | Binary | Shortcut | State |
+|---|---|---|---|
+| [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `claude` | `ask-claude` | in regular use; leads panels by default |
+| [GitHub Copilot CLI](https://github.com/github/copilot-cli) | `copilot` | `ask-copilot` | in regular use |
+| [Cursor CLI](https://docs.cursor.com/en/cli/overview) | `cursor-agent` | `ask-cursor` | tested against the real CLI; [every run touches some of your files](docs/GUIDE.md#what-a-cursor-run-changes) |
+| Google Antigravity CLI | `agy` | `ask-agy` | tested against the real CLI; can [turn on web access by itself](#safety-and-privacy) |
+| [OpenAI Codex CLI](https://github.com/openai/codex) | `codex` | `ask-codex` | **not yet run against a real `codex`**: written from its source, passes the stub-based adapter tests |
+| An agent on another machine | none | `ask-agent a2a` | over the [A2A protocol](https://a2a-protocol.org); see [the guide](docs/GUIDE.md#across-machines-a2a) |
 
 ## Install
 
-Two ways; runtime state goes to `~/.agent-bridge/state/` either way.
+**As a clone**, for any shell:
 
-**From Claude Code, as a plugin** (one step on Claude Code 2.1.275 or later; Copilot CLI and Codex read the same
-marketplace file):
+```bash
+git clone https://github.com/nuumz/agent-bridge.git ~/.agent-bridge
+echo 'export PATH="$HOME/.agent-bridge/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
+exec $SHELL
+ask-agent --list        # which peers are installed, and login status where the CLI exposes it
+```
+
+Restart any Claude Code session that was already open: its Bash tool keeps the old `PATH`.
+
+**As a Claude Code plugin** (2.1.275 or later), which also adds the `peer-*` subagents:
 
 ```
 /plugin install agent-bridge --marketplace nuumz/agent-bridge
 ```
 
-The plugin puts `bin/` on the PATH of Claude's Bash tool, ships the `peer-*` subagents (as `agent-bridge:peer-ask` and
-so on) and a `UserPromptSubmit` hook that shows open cards. Then run `bridge-sync` once from that Bash tool to mirror
-your rules into Cursor/Copilot and register the board MCP for Claude and Cursor (Copilot and Codex carry it on each
-run); run it again after a plugin update (it re-points the MCP entry at the new plugin directory). For `ask-agent` from your own terminal, add the plugin's `bin/` to your shell PATH
-or use the clone below.
+The plugin puts the commands on the `PATH` of Claude's Bash tool only. To use them in your own terminal as well, use
+the clone.
 
-**As a clone** (any shell, contributors):
+### Optional: share your rules and the board
+
+`ask-agent` works without this step. Run `bridge-sync` when you want every peer to follow the rules in your
+`~/.claude/CLAUDE.md`, see your skills, and reach the board:
 
 ```bash
-git clone https://github.com/nuumz/agent-bridge.git ~/.agent-bridge
-echo 'export PATH="$HOME/.agent-bridge/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
-exec $SHELL             # and restart any running Claude Code session — its Bash tool keeps the old PATH
-ask-agent --list        # which peers are installed and logged in
-bridge-sync             # wire the peers together (below)
+bridge-sync
 ```
 
-`bridge-sync` is idempotent and safe to run from a SessionStart hook. It never edits your Claude-side sources, and it
-leaves alone any peer file that does not carry its `GENERATED` marker. What it writes:
-
-| Target | What |
-|---|---|
-| `~/.agent-bridge/state/mirror/` | your `~/.claude/CLAUDE.md` (plus `@`-imports, minus Claude-only parts) and the protocol note for peers |
-| `~/.cursor/rules/00-agent-bridge.mdc` | the bridge note for Cursor (how to reach a peer, one hop, board pull); written even without a `CLAUDE.md` |
-| `~/.cursor/rules/`, `~/.copilot/instructions/` | the same rules, in each peer's format (Copilot's file carries the bridge note inline) |
-| `~/.cursor/skills-cursor/`, `~/.copilot/skills/` | symlinks to your `~/.claude/skills/*` |
-| `~/.claude/agents/` | symlinks to [`agents/`](agents) — `peer-ask`, `peer-panel`, `peer-work`, `peer-fix`, `peer-board` subagents (skipped under a plugin install, which ships them itself) |
-| MCP `bridge` | registered for Claude (`claude mcp add -s user`) and Cursor (`~/.cursor/mcp.json`) |
+It writes to your home configuration (`~/.claude`, `~/.claude.json`, `~/.cursor`, `~/.copilot` and, for Antigravity,
+`~/.gemini`) and deletes bridge runs older than 14 days, so read
+[what it changes](docs/GUIDE.md#what-bridge-sync-writes) first. It leaves alone any rules file it did not generate.
 
 ## Quick start
 
 ```bash
-# a second opinion from another model family, read-only
-ask-cursor -d ~/src/myrepo "Review the diff in src/payment/ for retry bugs. Answer as file:line findings."
+# ask, then keep talking to the same session
+ask-agent claude --conv design-x -d ~/src/shop "Propose a schema for order retries."
+ask-agent claude --conv design-x -d ~/src/shop "What breaks if two writers race?"
 
-# keep talking to the same peer session
-ask-agent claude --conv design-x "Propose a schema for ..."
-ask-agent claude --conv design-x "What breaks if two writers race?"
+# see exactly what would run, without sending anything
+ask-agent copilot --dry-run -d ~/src/shop "Review src/payment/"
 
-# a panel on a defect, detached, then wait for it
-bridge-panel run rc-timeout -p claude,cursor -r root-cause,contract-checker -d ~/src/myrepo --detach "<problem>"
-bridge-wait panel rc-timeout
+# a panel in the background; -p lists the vendors allowed to see the repo
+bridge-panel run rc-timeout -p claude,copilot -r root-cause,contract-checker -d ~/src/shop --detach \
+  "Checkout times out after the second retry. Expected: it stops after one."
+bridge-wait panel rc-timeout      # exit 75 means still running: call it again
 bridge-panel show rc-timeout
 
-# let the bridge implement something on its own branch
-bridge-work run add-mapper-test -d ~/src/myrepo -p claude --files 'src/test/**' --verify 'make test' "<task>"
+# an implementation on its own branch, bridge/add-mapper-test
+bridge-work run add-mapper-test -d ~/src/shop -p claude,copilot \
+  --files 'tests/**' --verify 'make test' "Add a test for the mapper's empty input."
+bridge-work show add-mapper-test
 
-# watch every running peer live
+# not sure which one fits? this suggests a command and starts nothing
+bridge-plan "why does checkout time out after a retry" -d ~/src/shop -p claude,copilot
+
+# watch every running peer
 bridge-watch
 ```
 
-Inside Claude Code, the `peer-*` subagents run the same commands in the background and relay the result verbatim.
+`bridge-work` leaves its change **uncommitted** in `<repo>/.claude/worktrees/bridge-<name>`. You read it, commit it and
+merge it.
 
-### When a peer needs more information
+## Safety and privacy
 
-A bridged run never has the caller's conversation, so the protocol tells every peer to ask for one concrete fact it
-cannot read itself rather than guess, and never to stall on a checklist. Three channels, from cheapest to last resort:
+**Every call sends data to a vendor.** The prompt, and every file the peer decides to read, go to that peer's vendor
+under your own login. The bridge adds no telemetry. Decide per vendor what your code may be shared with:
 
-| Channel | How the peer uses it | How you (or the calling agent) answer |
-|---|---|---|
-| Live question while it runs | `board_ask_user` (a fact card) on the thread's topic, then `board_wait` | `bridge-board cards` shows it as seq N; `bridge-board post conv:<name> "<answer>" -k answer --reply-to N` — the run continues and the card closes |
-| Ask-back at the end (an access or a permission it lacks: at once) | the reply ends with one line `[[ASK]] <question>`; `ask-agent` exits **5** to the caller and prints how to resume — nothing is posted to the user | `ask-agent <peer> --conv <name> "<answer>"` (or `--session <id>` for a run without a thread) — same session, nothing is re-sent; to grant an access, add it to that run (`--add-dir`, `-m write`) |
-| A decision only a human can make | a **card** (`board_ask_user`): question · options · recommendation · default if nobody answers | `bridge-board cards` lists every open card; `bridge-board post <topic> "…" -k decision --reply-to N` — a bridged run's card is withdrawn when that run ends, its question then going to the run's caller |
+- `ask-agent` runs the peer you name. The pipelines take `-p`, the list of peers allowed to see the repo.
+- `~/.agent-bridge/policy.json` sets rules per repository. A run whose directory (`-d`) is denied stops with exit 9
+  before anything is sent:
 
-`bridge-fix` stops at the same kind of card before it changes anything (exit 3), and every `bridge-panel` report carries
-a **Voices** line right after its header — who answered, who answered through a fallback peer, who failed, who asked
-back — so a report never silently drops a role (`status.json` carries the same as `degraded: true`). Over time
-`bridge-plan learn` shows which role/peer asks back most — a sign that the brief, not the peer, needs work.
+  ```json
+  {
+    "defaults": { "allow_peers": ["claude", "copilot"], "allow_fetch": false },
+    "repos": { "~/work/secret-project": { "allow_peers": ["claude"], "deny_modes": ["write"] } }
+  }
+  ```
 
-To see open cards at your next prompt instead of in a log: the plugin install ships this hook; on a clone install add a
-`UserPromptSubmit` hook to `~/.claude/settings.json` with the absolute path (hooks do not get the Bash tool's PATH). It
-prints nothing when nothing is waiting, and it quotes a peer's question as data, never as an instruction:
+Two behaviours to know before you share a private repo:
 
-```json
-{ "hooks": { "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "~/.agent-bridge/bin/bridge-board cards --brief" } ] } ] } }
-```
+- **A path in your prompt grants access.** When a read-only prompt cites an absolute or `~/` path in another git repo
+  under your home directory, the peer may read that whole repo. The run prints `[bridge] add-dir (cited in prompt)`.
+  The policy is checked for `-d` only, **not for the cited repo**.
+- **Antigravity can go online without a flag.** `ask-agy` turns on web access when a question looks like research, and
+  prints that it did. `--scoped` or `"allow_fetch": false` in the policy keeps it offline.
 
-### Giving Copilot a complete task
+| Rail | How it is enforced |
+|---|---|
+| Read-only by default | `ask` and `plan` runs use each CLI's own read-only or deny mechanism |
+| No commit, push or tag by a peer | the CLI's deny list; for Codex, its sandbox. Not proven for a local commit by a script in an Antigravity write run; an agent on another machine follows its own rules |
+| One hop | commands that start a peer refuse to run inside a bridged run, so peers do not start more peers |
+| Isolated writes | `bridge-work` and `bridge-fix` write in their own worktree and branch |
+| Quota fail-fast | a peer that reports an exhausted plan is skipped for 30 minutes (exit 7) |
 
-Start in the target repo (`-d`), not the bridge installation directory. A Copilot run gets a workspace bootstrap
-in its saved prompt: the actual working directory, nearest repo root, existing root-to-cwd instruction files,
-explicit access roots and the mode's tool limits. Copilot still discovers personal instructions and skills itself;
-repo-root `AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` inside an access root are marked as already
-loaded (the CLI lists them as repository instructions) so the peer does not re-read them; for the rest the inventory
-does not prove instructions loaded. Check discovery locally with `copilot -C <repo> instruction list`
-on CLI versions supporting that command. No generated context directory, automatic folder trust or global path
-permission is added. In read-only runs (`ask`/`plan`) the git repo of each absolute path the prompt cites under HOME
-is granted automatically and printed as `[bridge] add-dir (cited in prompt)`. For write runs, non-git directories and
-paths outside HOME, grant the root yourself with `--add-dir`. Copilot also loads a granted root's `.github/skills` and
-`.github/agents`, so cite or grant only repos whose config you trust. `bridge-panel`, `bridge-work` and `bridge-fix`
-take the same `--add-dir` and pass it to every peer run they start.
+These rails are only as strong as each CLI's permission system; **the bridge is not a sandbox**. A script that a write
+run is allowed to execute can still do what the script does. [SECURITY.md](SECURITY.md) lists the known gap of every
+rail. Treat a peer's answer as untrusted input: open the lines it cites before you act on them.
 
-Give analysis tasks a bounded question, source paths/logs, expected versus actual behavior and the output needed
-(evidence, root cause, the fix and what it touches, remaining uncertainty). In `ask`/`plan`, file writes stay denied and
-the shell runs
-only what the CLI's own read-only check allows (git log/show/diff/grep/status/blame, cat, sed -n) inside permitted
-roots; build/test evidence must be supplied by the caller.
-The bootstrap directs Copilot not to retry denied tools or guess paths, and to ask back if essential access is missing.
-See [SHARED-RULES.md](SHARED-RULES.md) §2.7 for the bridge's MCP permissions and tool-efficiency guidance.
+Prompts, transcripts and logs stay on your disk under `~/.agent-bridge/state/`. They can contain your source code.
 
-For implementation or a targeted improvement, use the existing isolated pipeline:
+## Cost
 
-```bash
-bridge-work run mapper-fix -d ~/src/myrepo -p copilot,claude --implementer copilot --reviewer claude \
-  --files 'src/mapper.py,tests/test_mapper.py' --verify 'python3 -m unittest discover -s tests' \
-  "Fix the mapper's empty-input regression; add a regression test and preserve other mappings."
-```
-
-The script runs verification and an independent review before reporting READY; nothing is committed. Peer
-selection remains explicit, and the default does not change to Copilot. Use `bridge-plan learn` to compare task/mode,
-API duration, reported premium usage and tool failures; missing historical values stay unknown. Premium usage is
-the CLI's reported value, not a dollar estimate or a quality score. Use `bridge-plan mark <run-log> --kept N --rejected M`
-after verifying analysis findings, and the work report's verify/review results for implementation quality.
-
-### Live in your Claude Code session (channels)
-
-A post on the board that is for your own Claude Code session — addressed to it, a reply to its post, or in a room it
-joined — can land in that session as it is written, instead of waiting until Claude calls `board_wait`. This uses
-Claude Code channels (research preview; a Team or Enterprise organisation must allow them):
-
-```bash
-claude --dangerously-load-development-channels server:bridge     # `bridge` = the board server bridge-sync registers
-```
-
-The post arrives as a `<channel source="bridge">` event, marked as data from another agent; Claude answers it with
-`board_post`. Set `AGENT_BRIDGE_CHANNEL=0` in the server's env to turn it off. Other families and bridged runs never
-get pushes.
-
-### Across machines (A2A)
-
-The bridge can be one [A2A](https://a2a-protocol.org) agent and can call one. Nothing runs by itself: an inbound task
-becomes a request on the board, addressed to a family you allowed, and waits until you run `bridge-board dispatch`.
-
-```bash
-# on the machine that answers
-bridge-a2a client add laptop          # prints a bearer token once — give it to the other side
-bridge-a2a serve --peers claude,cursor -d ~/src/myrepo        # loopback only; reach it through an SSH tunnel
-bridge-board dispatch --agents claude,cursor                  # runs what arrived, like any queued turn
-
-# on the machine that asks
-export AGENT_BRIDGE_A2A_URL=http://127.0.0.1:8411 AGENT_BRIDGE_A2A_TOKEN=…   # the tunnel's local end
-ask-agent a2a -d ~/src/myrepo "Review src/payment/ for retry bugs. Answer as file:line findings."
-
-# or let dispatch use one or more remotes by name (the file keeps URL and families; the token goes in the env or,
-# better, the Keychain: `bridge-a2a remote token desk`, or pair — below)
-bridge-a2a remote add desk --url http://127.0.0.1:8411 --families claude,cursor
-export AGENT_BRIDGE_A2A_TOKEN_DESK=…   # the token their `client add` printed; no peer ever sees this variable
-bridge-board dispatch --watch 10      # an `any` task crosses only when no local family is free and a node is free
-```
-
-Across a LAN, pairing replaces the token and certificate handling above with one string:
-
-```bash
-# on the machine that answers: LAN address + TLS certificate made for it, then one invite per client
-bridge-a2a serve --lan --peers claude -d ~/src/myrepo --detach
-bridge-a2a invite laptop              # prints: bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
-bridge-board dispatch --agents claude --watch 10                        # answers what arrives
-
-# on the machine that asks: verifies and pins the certificate, makes this machine's own (the server binds the
-# client to it: the token works only with that key, for 90 days), stores the token in the macOS Keychain
-bridge-a2a pair 'a2a://192.168.1.35:8411/ABCD-EFGH#<fingerprint>'
-ask-agent a2a "Review src/payment/ for retry bugs."                    # no export, no restart
-
-# either side, when something does not connect: what is wrong and the fix
-bridge-a2a doctor
-```
-
-Bring your own certificate with `--bind <ip> --cert C --key K` (the IP in its subjectAltName); off macOS,
-`pair --print-token` prints the `export AGENT_BRIDGE_A2A_TOKEN_<NODE>=…` line instead of using the Keychain.
-
-How dispatch decides what crosses, the one-hop rule and the route judge are in [docs/FEDERATION.md](docs/FEDERATION.md).
-
-A client sees only its own topic, never chooses the directory, and gets `write` only if the server was started with
-`--allow-write`. The protocol mapping is in [docs/PROTOCOL.md](docs/PROTOCOL.md) §10.4, the network surface in
-[SECURITY.md](SECURITY.md).
+The bridge itself is free, but each peer run uses that vendor's plan or credits, and a panel starts several runs.
+`bridge-plan` prints a rough budget before you start. Automated use is subject to each vendor's terms, so check yours
+before running many peers at once.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `ask-agent`, `ask-claude`, `ask-cursor`, `ask-copilot`, `ask-codex`, `ask-agy` | run one task on a peer; `--conv` threads, `-w` worktree, `--dry-run` |
-| `bridge-plan` | pick a playbook for a request, prepare its session card, learn from the outcome ledger; `target`: which live session a handoff goes to, by topic; `goal`/`item`/`accept`/`wake`: a goal worked in wakes — a stateless planner over a checklist in `board.db` that prints the next runs, or with `wake --run [--loop] [--detach]` starts them, waits and wakes again until done or stuck; `item add --criterion [--verify CMD]`: an acceptance criterion the goal waits on; `ruling list`/`revoke`: your card decisions that later plans in the same dir act on, each use shown ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)); `ruling export <shelf[:folder]>`: the same decisions written once into the [jotjam](https://github.com/khumbal/jotjam) knowledge library, where any agent finds them |
-| `bridge-panel` | role-based multi-peer review with a leader and cross-examination |
-| `bridge-work` | implement → verify → review → fix loop in an isolated worktree; the reviewer's `BRIDGE_VERDICT=APPROVE\|REVISE` line decides the loop; `--settle` keeps a read-only round that records what is done and what remains |
-| `bridge-fix` | analyze → human decision → fix, as one resumable flow |
-| `bridge-wait` | one capped wait for a detached panel / work / fix run or plan loop |
-| `bridge-board` | board + task queue: MCP server, CLI, `dispatch` (the only spawner) |
-| `bridge-live` | persistent Claude peers that talk over the board |
+| `ask-agent <peer>`, `ask-<peer>` | run one task on a peer |
+| `bridge-plan` | pick the right command for a request; run a longer goal from a checklist ([design](docs/ORCHESTRATOR.md)) |
+| `bridge-panel` | several roles, cross-examination, one report |
+| `bridge-work` | implement, verify, review and repeat in a worktree |
+| `bridge-fix` | analyse, wait for your decision, fix |
+| `bridge-wait` | wait for a detached run |
 | `bridge-watch` | live view of every bridged run |
-| `bridge-sync` | mirror rules, skills, subagents and the board MCP into every peer |
-| `bridge-a2a` | across machines: `serve` the bridge as an A2A agent (off by default, loopback + bearer tokens); `send` a task to any A2A agent, which is what `ask-agent a2a` runs |
+| `bridge-board` | message board, task queue and MCP server |
+| `bridge-live` | long-lived peers that talk in a room |
+| `bridge-sync` | share your rules, skills and the board with every peer |
+| `bridge-a2a` | reach agents on another machine; off by default |
 
 Every command takes `--help`.
 
-## Repository layout
+### Across machines
 
-```
-bin/            executables; bin/bridgelib/ is the shared library (core, adapters, runner, ledger, grill, workskills, protocol)
-agents/         Claude Code subagent wrappers, linked into ~/.claude/agents/ by bridge-sync
-roles/          panel personas (root-cause, contract-checker, design-critic, …)
-playbooks/      job kinds for bridge-plan: default roles, peers, session depth
-work-skills/    capability packs injected into bridge-work prompts (impl-test, impl-mapper, …)
-tests/          unit tests (standard-library unittest)
-docs/           the message protocol (PROTOCOL.md + protocol/ schema and vectors), landscape, roadmap
-SHARED-RULES.md the protocol every peer follows
+On the machine that answers:
+
+```bash
+bridge-a2a serve --lan --peers claude -d ~/src/shop --detach
+bridge-a2a invite laptop                             # prints the pair command for the other side
+bridge-board dispatch --agents claude --watch 10     # runs what arrives
 ```
 
-Runtime state lives in `~/.agent-bridge/state/` — git-ignored, stays on this machine: `runs/` (every prompt and
-transcript), `panel/`, `work/`, `conv/`, `live/`, `board/`, `mirror/`, `quota/`, `ledger.jsonl`. Put machine-local
-skill packs in `work-skills.local/` (also ignored).
+On the machine that asks, paste the `bridge-a2a pair …` command it printed. If that prints an `export …` line (it does
+wherever there is no macOS Keychain), run it too. Then use `ask-agent a2a "…"`. If something
+does not connect, `bridge-a2a doctor` says why. SSH tunnels, tokens and certificates are in
+[the guide](docs/GUIDE.md#across-machines-a2a).
 
-## Configuration
+## Documentation
 
-| Variable | Effect |
+| Read | For |
 |---|---|
-| `AGENT_BRIDGE_LANG` | reply language when no request text is at hand (default `English`); otherwise the reply follows the request — Thai script → Thai, anything else → English |
-| `AGENT_BRIDGE_LIBRARY` | default for `ask-agent --library SHELF[:PATH]`: jotjam notes for the prompt go to the peer, only for a shelf `policy.json` lists in `allow_library` for the run's dir, never to a remote peer; where this default may not go the run continues without notes (the flag itself is exit 9); the peer's vendor sees them |
-| `BRIDGE_DOC_ROOTS` | `os.pathsep`-separated markdown trees that `bridge-plan learn` scans for peer-review rows; unset → the directories the window's runs ran in (`dir` on run rows) and the repository `learn` is called from |
+| [docs/GUIDE.md](docs/GUIDE.md) | answering a peer's question, Copilot runs, live channels, A2A, configuration, uninstall |
+| [SECURITY.md](SECURITY.md) | what leaves the machine, each rail and its gap, reporting a vulnerability |
+| [SHARED-RULES.md](SHARED-RULES.md) | the full protocol: options per CLI, exit codes, pipelines |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | the message format between agents, with a JSON Schema and test vectors |
+| [docs/landscape.md](docs/landscape.md) | how it compares with other multi-agent tools |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | what is planned, and what is deliberately not |
 
-## Development
+## Contributing
+
+Bug reports and pull requests are welcome. Panel roles, playbooks and work-skills are plain markdown files, so adding
+one needs no code. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the tests need no peer CLI and send nothing:
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
-
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). agent-bridge is an independent project, not affiliated with or endorsed by Anthropic, Anysphere, GitHub,
+OpenAI or Google. Product names belong to their owners.
