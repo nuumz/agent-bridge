@@ -411,6 +411,14 @@ class Conformance(unittest.TestCase):
                                                                   "--session", "fb-claude-part"]))
         self.assertIn(f"-d '{spaced.resolve()}'", line, "a dir with a space is quoted")
 
+    def test_a_prompt_holding_a_nul_byte_still_reaches_the_peer(self):
+        # no argv can hold one: a verify tail or a file quoted into the prompt must not end the run before it starts
+        p = subprocess.run([sys.executable, str(BIN / "ask-agent"), "claude", "--no-board", "-d", str(self.work)],
+                           input="read this\0and this", capture_output=True, text=True, env=self.env(),
+                           cwd=str(self.work), timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("read this\ufffdand this", " ".join(self.calls()[-1]["argv"]))
+
     def test_a_failed_run_with_a_partial_session_prints_the_resume_line(self):
         p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=INIT_ONLY)
         self.assertEqual(p.returncode, 1, p.stderr)

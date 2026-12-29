@@ -64,6 +64,11 @@ def protocol(conv: Conv | None, remote: bool = False) -> str:
             f"line `[[ASK]] <the same question>` and stop. {BOARD_PROTOCOL})")
 
 
+def argv_safe(arg: str) -> str:
+    """No command line holds a NUL: output or a file quoted into a prompt must not end a run before it starts."""
+    return arg.replace("\0", "\ufffd") if isinstance(arg, str) else arg
+
+
 def run(binary: str, argv: list[str], cwd: str, timeout: int, log: Path, env_extra: dict[str, str] | None = None,
         on_start: Callable[[int], None] | None = None, keep: tuple[str, ...] = (),
         on_timeout: Callable[[], None] | None = None) -> int:
@@ -72,7 +77,8 @@ def run(binary: str, argv: list[str], cwd: str, timeout: int, log: Path, env_ext
     with open(log, "w") as out, open(err, "w") as e:
         # own process group: a timeout or a signal to ask-agent must take the peer AND its children down,
         # otherwise a killed run leaves node/rg/MCP processes burning CPU (and tokens) in the background
-        proc = subprocess.Popen([binary, *argv], cwd=cwd, stdout=out, stderr=e, stdin=subprocess.DEVNULL, env=env,
+        proc = subprocess.Popen([binary, *map(argv_safe, argv)], cwd=cwd, stdout=out, stderr=e,
+                                stdin=subprocess.DEVNULL, env=env,
                                 process_group=0)
         if on_start:
             on_start(proc.pid)
@@ -982,7 +988,7 @@ def _library_block(agent: Adapter, o: argparse.Namespace, prompt: str, named: di
         return None
     blocks: list[str] = []
     try:
-        r = subprocess.run(["jotjam", "context", "--in", scope, "--", prompt],
+        r = subprocess.run(["jotjam", "context", "--in", scope, "--", argv_safe(prompt)],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"[bridge] library: jotjam not read ({exc}) — the peer runs without notes", file=sys.stderr)

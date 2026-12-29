@@ -2056,6 +2056,28 @@ class Criteria(RunCase):
                                      f"### impact (implementer's note)\n\n{impact}\n\n"
                                      "## Implementer's last note\n\nthe whole note\n")
 
+    def test_long_review_rows_leave_room_for_each_other_and_for_the_account(self):
+        self.goal()
+        w = self.add("Patch it", "work", "--verify", "true")
+        ledger.record({"type": "work", "name": f"plan-x-{w}", "ok": False, "verify_rc": 0, "rounds": 2,
+                       "test_again": 2})
+        d = self.state / "work" / f"plan-x-{w}"
+        d.mkdir(parents=True)
+        row = "| src/{0}.py:8 | the {0} flow reads the old fee | high | yes | read: " + "a long why " * 45 + "|"
+        (d / "report.md").write_text(
+            "## Result\n\n- verify `true` → exit 0\n\n```\n a.py | 2 +-\n```\n\n## Review\n\nrows\n\n"
+            f"### still open outside the agreed files\n\n{row.format('reversal')}\n{row.format('report')}\n\n"
+            f"### to test again\n\n{row.format('settlement')}\n{row.format('ledger')}\n\n"
+            "### impact (implementer's note)\n\n    - callers pick up the new fee\n"
+            "    - not tested: a settled month\n\n"
+            "## Implementer's last note\n\nthe whole note\n")
+        self.assertEqual(self.wake(ops())[0], 0)
+        prompt = self.prompts()[-1]
+        for flow in ("reversal", "report", "settlement", "ledger"):          # a real row runs to 500 characters
+            self.assertIn(f"the {flow} flow reads the old fee", prompt)
+        self.assertIn(f"[… rows cut: `bridge-work show plan-x-{w}` has them whole …]", prompt)
+        self.assertIn("not tested: a settled month", prompt)
+
     def test_a_red_verify_reaches_the_planner_before_the_implementers_account(self):
         self.goal()
         w = self.add("Patch it", "work", "--verify", "true")

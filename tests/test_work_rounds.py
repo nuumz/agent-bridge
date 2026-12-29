@@ -610,6 +610,10 @@ class ReviewDiff(unittest.TestCase):
             diff, cut = w.review_diff(wt, "HEAD", ["a b.py", "new.py"])
             self.assertEqual((cut, diff.count("+x = 2"), diff.count("y = 1")), ("", 1, 1))
             self.assertNotIn("new file: a b.py", diff)                     # tracked: it is in the diff once
+            (wt / "new.pyc").write_bytes(b"\x00\x01code")                # what a verify run leaves behind
+            diff, cut = w.review_diff(wt, "HEAD", ["a b.py", "new.py", "new.pyc"])
+            self.assertIn("--- new file: new.pyc (binary, 6 bytes: not shown)", diff)
+            self.assertNotIn("\0", diff)
             (wt / "new.py").write_text("y" * (w.NEW_FILE_CAP + 5))
             diff, cut = w.review_diff(wt, "HEAD", ["a b.py", "new.py"])
             self.assertIn(f"new.py: first {w.NEW_FILE_CAP} of {w.NEW_FILE_CAP + 5}", cut)
