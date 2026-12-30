@@ -411,6 +411,14 @@ class Conformance(unittest.TestCase):
                                                                   "--session", "fb-claude-part"]))
         self.assertIn(f"-d '{spaced.resolve()}'", line, "a dir with a space is quoted")
 
+    def test_a_prompt_holding_a_nul_byte_still_reaches_the_peer(self):
+        # no argv can hold one: a verify tail or a file quoted into the prompt must not end the run before it starts
+        p = subprocess.run([sys.executable, str(BIN / "ask-agent"), "claude", "--no-board", "-d", str(self.work)],
+                           input="read this\0and this", capture_output=True, text=True, env=self.env(),
+                           cwd=str(self.work), timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("read this\ufffdand this", " ".join(self.calls()[-1]["argv"]))
+
     def test_a_failed_run_with_a_partial_session_prints_the_resume_line(self):
         p = self.ask("claude", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=INIT_ONLY)
         self.assertEqual(p.returncode, 1, p.stderr)
@@ -729,6 +737,12 @@ class Conformance(unittest.TestCase):
                       "(file has 3 lines)", p.stderr)
         p = self.ask(name, "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_RESULT="The bug is at src/retry.py:2.")
         self.assertIn("[bridge] citations: 1 checked, all resolve", p.stderr)
+        for repo in ("one", "two"):
+            (self.work / repo).mkdir(exist_ok=True)
+            (self.work / repo / "same.py").write_text("a = 1\n")
+        self.ask(name, "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_RESULT="same.py:1 and src/retry.py:2.")
+        row = self.last_row()
+        self.assertEqual((row["citations_ok"], row["citations_ambiguous"], row["citations_total"]), (1, 1, 2))
 
     @per_family
     def test_list_probes_the_binary_and_its_version(self, name, agent, x):

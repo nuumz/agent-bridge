@@ -7,17 +7,15 @@ for the change checklist. This file is the short version.
 
 ## Layout
 
-- `bin/` — one executable per command, Python 3.11+, **standard library only**. `bin/bridgelib/` is the shared library:
-  `core` (paths, constants, hop guard, quota), `adapters` (one class per peer CLI), `runner` (execute a peer run, threads,
-  board registration), `ledger` (outcome ledger, playbook loader), `grill`, `evidence`, `workskills`, `protocol` (the
-  message envelope of `docs/PROTOCOL.md`: export and schema check), `a2a` (the A2A transport behind `bridge-a2a`: the
-  mapping of an A2A task onto a board request, the server handler, the client), `sessions` (live Claude Code sessions
-  classed against a request for `bridge-plan target`; reads only), `judge` (the fail-closed policy judge of
-  `docs/ORCHESTRATOR.md` §5.4: dispatched write tasks and plan `next` runs), `vault` (remote A2A tokens in the macOS
-  Keychain via ctypes; tests set `AGENT_BRIDGE_KEYCHAIN=off` and must never reach the user's Keychain), `policy`
-  (the optional `~/.agent-bridge/policy.json` egress rules: exit 9 on a deny; tests patch `policy.POLICY_PATH`),
-  `acp` (the Agent Client Protocol client `bridge-live` holds Copilot and agy peers with).
-  `bin/boardlib.py` is the SQLite board behind `bridge-board`.
+- `bin/` — one executable per command, Python 3.11+, **standard library only**. `bin/bridgelib/` is shared: `core`
+  (paths, constants, hop guard, quota), `adapters` (one class per peer CLI), `runner` (a peer run, threads), `ledger`
+  (outcomes, playbook loader), `grill`, `evidence`, `workskills`, `protocol` (the message envelope of
+  `docs/PROTOCOL.md`: export and schema check), `a2a` (the A2A transport behind `bridge-a2a`), `sessions` (live Claude
+  Code sessions classed against a request for `bridge-plan target`), `judge` (the fail-closed policy judge of
+  `docs/ORCHESTRATOR.md` §5.4), `vault` (remote A2A tokens in the macOS Keychain; tests set `AGENT_BRIDGE_KEYCHAIN=off`
+  and must never reach the user's Keychain), `policy` (the optional `~/.agent-bridge/policy.json` egress rules: exit 9
+  on a deny; tests patch `policy.POLICY_PATH`), `acp` (the Agent Client Protocol client of `bridge-live`), `guide`
+  (`bridge-plan guide`), `inquiry` (`--inquiry` briefs). `bin/boardlib.py` is the SQLite board behind `bridge-board`.
 - `roles/`, `playbooks/`, `work-skills/` — markdown with a flat `key: value` frontmatter; loaded at run time, no code change
   needed to add one. `work-skills.local/` is git-ignored but loaded too, so a test that passes only because of a local
   file there is a CI failure. `agents/` — Claude Code subagent wrappers (`peer-*`), symlinked into `~/.claude/agents/` by `bridge-sync`.
@@ -35,7 +33,8 @@ for the change checklist. This file is the short version.
 
 ## Working rules
 
-- Run `python3 -m unittest discover -s tests` before and after a change.
+- While editing, run the test modules that name what you changed (`python3 tests/run.py <module>…`); once before
+  hand-off, all of them (`python3 tests/run.py`). FLAKY = passed on its own: a race, in the test or in your change.
 - A behaviour change in `bin/bridgelib/` or in a pipeline gate (`bridge-work`, `bridge-fix`, `bridge-panel`) comes with a
   test that is red without it. Exercise failure paths through a stub peer binary, never a real CLI (cost, egress).
 - A change to an exit code, a rule, a prompt protocol string or a file layout updates `SHARED-RULES.md` in the same change.

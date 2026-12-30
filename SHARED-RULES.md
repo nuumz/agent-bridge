@@ -26,7 +26,7 @@ Owner-facing docs are in English; user-facing replies follow each agent's own la
 | A2A remote | `bridge-a2a` (the bridge's own client, to any Agent2Agent server — another bridge, or anything that serves an agent card) | `ask-agent a2a` | An agent on another machine: a second bridge's peers, or a non-bridge A2A agent; its own rails apply there (`docs/PROTOCOL.md` §10.4, SECURITY.md) |
 
 `ask-agent --list` shows which peers are installed and logged in (version column: what `--version` says, or
-`unknown version` when it says nothing). The four `ask-*` commands are thin wrappers around `ask-agent <peer>`; every
+`unknown version` when it says nothing). The `ask-<peer>` commands are thin wrappers around `ask-agent <peer>`; every
 peer reads the same machine-wide rules (§5) and the same per-repo rules (`AGENTS.md`, `CLAUDE.md`,
 `.github/copilot-instructions.md`, `.cursor/rules/**`; Codex reads `AGENTS.md` only).
 
@@ -198,7 +198,9 @@ deny lists stay the boundary.
   for one simple command per call (no `for` loops, `VAR=…;` prefixes, or heredocs). Builds (`mvn`), `python3`, and
   `git -C` stay denied in read-only runs: git runs from the working directory only; another repo's status or diff is named
   as not inspected, and a board turn that needs it is answered `blocked` (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
-- Long prompts can be piped on stdin. `--dry-run` prints the resolved command line without running anything.
+- Long prompts can be piped on stdin. `--dry-run` prints the resolved command line without running anything. A NUL
+  byte in an argument is replaced with U+FFFD where a peer (or the library lookup) is started: no command line
+  holds one, and output or a file quoted into a prompt must not end the run before it begins.
 - The peer runs with the caller's environment **minus the caller's session identity** (`CLAUDE_CODE_*`, `CLAUDECODE`,
   `CLAUDE_SESSION_*`, plus Antigravity's per-session `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_LS_ADDRESS`,
   `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, `ANTIGRAVITY_SOURCE_METADATA`, `ANTIGRAVITY_AGENT` — while
@@ -1045,7 +1047,9 @@ run's cost is priced against every earlier row of its session, carried ones too.
 roots, a shell or an MCP its mode denies — read from the row's `ask` text), `med $`, `tools` (median tool calls — how
 much the run did), `cites` (file:line citations in the answer that resolve / made, counted only from rows whose
 `citations_rev` is the resolver's current `evidence.RESOLVER_REV` — bumped with any resolver change, because an older
-resolver's misses were not the peer's; every run row carries `citations_ok/total`, `citations_rev`, `tool_calls`,
+resolver's misses were not the peer's; a citation that matches several files of that name (`AMBIGUOUS`) is left out
+of the total here only: a panel and a plan item still read it as UNVERIFIED; every run row carries `citations_ok/total`,
+`citations_ambiguous` (of the total; rows before 2026-12-29 lack it and count whole), `citations_rev`, `tool_calls`,
 `tokens_in`, `asked_back`, `ask`, `dir`, `add_dir`, `error`), `miss` (replies refused for
 missing the requested shape), `blk` (blocked replies), `decl` (the same request missed twice), `kept` (verdicts),
 `done` (board tasks closed `done` of those a run ended: every end of a task — done, unverified, asked, failed — is a
@@ -1057,7 +1061,9 @@ row either) and `took` (plan items you accepted of those you accepted or dropped
 with the outcome's `kind`, `role` and `peer` — the implementer for work, `panel` for a panel; an item's last row
 stands, keyed by `plan`+`born`+`item` as a plan gc deleted and opened again numbers its items anew; the planner's ops and an item never run write none). Board rows carry a peer family, no role, so they sit
 under `board`. Suggestions name the better peer in the same row
-(≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3), two shape misses, asked back in
+(≥3 runs) or the role's `fallback_peer`: under half the citations resolving (≥3; no peer is named when ≥5 of this
+one's findings were marked and at least half kept), more ambiguous citations than others (≥3: ask for
+`<repo>/<full path>:<line>`), two shape misses, asked back in
 more than half the runs, none of ≥3 runs that did not ask back ending rc 0 (a missing CLI, its login or quota — read the `.err` lines),
 under half of ≥5 board tasks closed `done` (ask for file:line evidence or an `accept:`
 line), under half of ≥3 taken items accepted; two or more access ask-backs suggest the grant instead — `--add-dir`, the diff or `git show`
@@ -1237,7 +1243,8 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    is an open row itself.
    The reviewer also gets the implementer's note, as leads to check. The diff in the prompt is capped (60000 characters,
    8000 per new file): a cut is marked where it happens, the reviewer is told to read the rest in the worktree, and the
-   report says so.
+   report says so. A new binary file (one holding a NUL byte: a `.pyc` a verify run left, an image) is named with its
+   size, never pasted.
    **No review = NOT DONE** — a green verify alone never yields READY. A review counts only when it exits 0 and
    returns a markdown table or `NONE`; `[[ASK]]` (exit 5) or free text is no review (with a `BRIDGE_VERDICT` line, text
    around the table/`NONE` is tolerated, and so is a table without its `|---|` line — the verdict says the reviewer
@@ -1278,11 +1285,16 @@ bridge-work show <name>       # ~/.agent-bridge/state/work/<name>/report.md
    round, or a later run under the name, need not say it again, so a flow that has since got its test is still
    listed. `### impact (implementer's note)`, when the last note has an IMPACT part: that part, quoted — from the
    first `IMPACT` label to the next of the five written the same way or in bare capitals.
-   In a plan, the wake after the run gives the planner the rows in the item's excerpt, then a red verify's output
-   before the implementer's account (the account first when verify is green, and never more than a third of the
-   excerpt), and `test_again` with the facts. A part that does not fit the room left of the 1500 characters keeps
-   its head and its end around `[… cut: `bridge-work show <tag>` has the whole report …]`. While the item's done
-   line is shown it keeps `· test again: N row(s)`, and the planner is told to add an item that proves those flows
+   In a plan, the wake after the run gives the planner the result lines and the rows in the item's excerpt, then a
+   red verify's output before the implementer's account (the account first when verify is green, and never more
+   than a third of the excerpt), and `test_again` with the facts. Each part has a floor of the 1500 characters (a
+   quarter for the result lines, a third for the rows, a fifth for the account, a fifth for a red verify's output)
+   and what the floors leave goes to the parts in the order they stand in the excerpt, so long rows push nothing
+   out. Rows that do not fit keep every line: the long ones share the room the short ones leave, keep their head
+   (a row's place and the start of its finding) and end in `…`, above `[… rows cut: `bridge-work show <tag>` has
+   them whole …]`; any other part keeps its head and its end around `[… cut: `bridge-work show <tag>` has the
+   whole report …]`. While the item's done line is shown it keeps `· test again: N row(s)`, and the planner is
+   told to add an item that proves those flows
    or to put them to the user in a card. A `--loop` that ends because every item is done, dropped or waiting on
    the user prints `#N leaves N `test again` row(s), flows no test covers: `bridge-work show <tag>`` (or `its
    report is gone`) before its last line.

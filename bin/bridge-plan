@@ -926,7 +926,8 @@ def scorecard(rows: list[dict]) -> dict[tuple[str, str], dict]:
 
     def cell(key):
         return sc.setdefault(key, {"runs": 0, "ok": 0, "asked_back": 0, "asked_access": 0, "cost": [], "tools": [],
-                                   "cites_ok": 0, "cites_total": 0, "shape_miss": 0, "blocked": 0, "declined": 0,
+                                   "cites_ok": 0, "cites_total": 0, "cites_ambiguous": 0,
+                                   "shape_miss": 0, "blocked": 0, "declined": 0,
                                    "kept": 0, "verdicts": 0, "panels": set(), "closed": 0, "closed_done": 0,
                                    "taken": 0, "accepted": 0})
     misses: dict[tuple[str, str, int], set] = {}
@@ -945,7 +946,9 @@ def scorecard(rows: list[dict]) -> dict[tuple[str, str], dict]:
                 c["tools"].append(r["tool_calls"])
             if r.get("citations_rev") == evidence.RESOLVER_REV:   # an older resolver's misses were not the peer's
                 c["cites_ok"] += r.get("citations_ok") or 0
-                c["cites_total"] += r.get("citations_total") or 0
+                ambiguous = r.get("citations_ambiguous") or 0     # absent before 2026-12-29: still in that row's total
+                c["cites_ambiguous"] += ambiguous
+                c["cites_total"] += (r.get("citations_total") or 0) - ambiguous
         elif t in ("shape_miss", "blocked"):
             c = cell(("board", family(r.get("peer"))))
             c[t] += 1
@@ -991,8 +994,13 @@ def team_suggestions(sc: dict[tuple[str, str], dict]) -> list[str]:
         hint = f" — prefer {alt}" if alt and alt != peer else ""
         if c["cites_total"] >= 3 and _rate(c, "cites_ok", "cites_total") < 0.5:
             cite_alt = by_cite[0][0] if by_cite else fallbacks.get(role)
+            if c["verdicts"] >= ROSTER_MIN_FINDINGS and _rate(c, "kept", "verdicts") >= 0.5:
+                cite_alt = None                   # you checked its findings and kept them: no case for another peer
             out.append(f"{role} on {peer}: only {c['cites_ok']}/{c['cites_total']} citations resolved"
                        + (f" — prefer {cite_alt}" if cite_alt and cite_alt != peer else ""))
+        if c["cites_ambiguous"] >= 3 and c["cites_ambiguous"] > c["cites_total"]:
+            out.append(f"{role} on {peer}: {c['cites_ambiguous']} citations match several files of that name — ask "
+                       "for `<repo>/<full path>:<line>` in the brief")
         if c["shape_miss"] >= 2:
             out.append(f"{peer}: {c['shape_miss']} replies missed the requested shape"
                        + (f", {c['declined']} request(s) missed twice" if c["declined"] else "")
@@ -1714,17 +1722,25 @@ def outcome_facts(row: dict, tag: str) -> tuple[dict, str | None, bool]:
     except (OSError, json.JSONDecodeError, AttributeError):
         pass
     report = (d / "report.md").read_text(errors="replace") if (d / "report.md").is_file() else ""
-    # the reviewers' rows first, then what proves the state: a red verify's output, else the implementer's account
-    # (never more than a third of the excerpt); each part gets the room the ones before it left
+    # the result lines, the reviewers' rows, then what proves the state: a red verify's output before the
+    # implementer's account (never more than a third of the excerpt), which comes first when verify is green.
+    # Each part has a floor of the room: review rows run to 500 characters each, and four of them fill the excerpt
     result, fence, rest = md_section(report, "## Result").partition("\n```")
-    parts = [squeezed("\n\n".join(s for s in (result.strip(), md_section(report, "### still must-fix"),
-                                              md_section(report, "### still open outside the agreed files"),
-                                              md_section(report, "### to test again")) if s), EXCERPT_CAP, tag)]
-    late = [((fence + rest).strip(), EXCERPT_CAP),
-            (md_section(report, "### impact (implementer's note)"), EXCERPT_CAP // 3)]
-    for part, most in late if row.get("verify_rc") else late[::-1]:
-        parts.append(squeezed(part, min(most, EXCERPT_CAP - sum(len(p) + 2 for p in parts)), tag))
-    return facts, "\n\n".join(p for p in parts if p) or None, False
+    rows = "\n\n".join(s for s in (md_section(report, "### still must-fix"),
+                                   md_section(report, "### still open outside the agreed files"),
+                                   md_section(report, "### to test again")) if s)
+    account = squeezed(md_section(report, "### impact (implementer's note)"), EXCERPT_CAP // 3, tag)
+    red = bool(row.get("verify_rc"))
+    late = [((fence + rest).strip(), EXCERPT_CAP // 5 if red else 0, squeezed), (account, EXCERPT_CAP // 5, squeezed)]
+    parts = [(result.strip(), EXCERPT_CAP // 4, squeezed), (rows, EXCERPT_CAP // 3, line_heads),
+             *(late if red else late[::-1])]
+    room = [min(len(text), floor) for text, floor, _fit in parts]
+    spare = EXCERPT_CAP - sum(room) - 2 * (len(parts) - 1)
+    for i, (text, _floor, _fit) in enumerate(parts):      # what the floors left goes to the parts in their order
+        more = max(min(len(text) - room[i], spare), 0)
+        room[i], spare = room[i] + more, spare - more
+    fitted = (fit(text, most, tag) for (text, _floor, fit), most in zip(parts, room))
+    return facts, "\n\n".join(p for p in fitted if p) or None, False
 
 
 def squeezed(text: str, room: int, tag: str) -> str:
@@ -1733,6 +1749,20 @@ def squeezed(text: str, room: int, tag: str) -> str:
     mark = f"\n[… cut: `bridge-work show {tag}` has the whole report …]\n"
     half = (room - len(mark)) // 2
     return text if len(text) <= room else text[:half] + mark + text[-half:] if half > 0 else ""
+
+
+def line_heads(text: str, room: int, tag: str) -> str:
+    """`text` in `room` characters with every line kept: a review row opens with its place and its finding, so the
+    lines that are too long share what the short ones leave and give up their ends (the why), never a whole row."""
+    if len(text) <= room:
+        return text
+    mark = f"[… rows cut: `bridge-work show {tag}` has them whole …]"
+    lines = text.splitlines()
+    left, sizes = room - len(mark) - len(lines), sorted(len(ln) for ln in lines)       # a newline ends each line
+    while sizes and sizes[0] <= left // len(sizes):
+        left -= sizes.pop(0)
+    each = max(left // max(len(sizes), 1), 1)
+    return ("\n".join(ln if len(ln) <= each else ln[:each - 1] + "…" for ln in lines) + "\n" + mark)[:room]
 
 
 def status_of(r: dict, row: dict | None, facts: dict, spawned_rc: int | None, carried: str | None) -> str:
