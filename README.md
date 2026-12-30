@@ -228,7 +228,7 @@ Bug reports and pull requests are welcome. Panel roles, playbooks and work-skill
 one needs no code. Start with [CONTRIBUTING.md](CONTRIBUTING.md); the tests need no peer CLI and send nothing:
 
 ```bash
-python3 -m unittest discover -s tests
+python3 tests/run.py
 ```
 
 ## License
