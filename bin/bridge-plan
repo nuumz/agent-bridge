@@ -13,6 +13,8 @@
     bridge-plan learn --replay [--base REV] [--days N]               re-score the saved answers' citations: REV's
                                                                      resolver vs the working tree (writes nothing)
     bridge-plan mark <panel|run-log> [-r role] --kept N --rejected M  after verifying a peer's findings: what survived
+    bridge-plan usage [--days N]                                     how much of each vendor's plan is used and when it
+                                                                     resets (⚠ from 80%), then what the bridge ran
     bridge-plan target "<request>" [--key K]... [-d DIR] [--json]    before a SendMessage handoff: which live session
                                                                      is on this topic (SAME / RELATED / FREE / OCCUPIED);
                                                                      exit 0 = send, spawn fresh or yourself, 3 = ask
@@ -89,7 +91,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 SUBAGENT = "agent-bridge:" if "/.claude/plugins/" in str(Path(__file__).resolve()) else ""
 NOT_RESUMED = "not resumed: another directory, past the resume window, or no session for this peer"
 import boardlib  # noqa: E402
-from bridgelib import evidence, guide, inquiry, judge, ledger, policy, runner, sessions, workskills  # noqa: E402
+from bridgelib import evidence, guide, inquiry, judge, ledger, policy, runner, sessions, usage, workskills  # noqa: E402
 from bridgelib import grill as grill_plan  # noqa: E402
 from bridgelib.adapters import ADAPTERS  # noqa: E402
 from bridgelib.core import (  # noqa: E402
@@ -2765,6 +2767,8 @@ def main(argv: list[str] | None = None) -> int:
     mk.add_argument("--kept", type=int, required=True, help="findings that held up when you opened the cited file:line")
     mk.add_argument("--rejected", type=int, required=True, help="findings that did not (wrong, stale, unreachable, unsupported)")
     mk.add_argument("--note", help="one line: why the rejected ones failed")
+    us = sub.add_parser("usage", help="how much of each vendor's plan is used, and what went through the bridge")
+    us.add_argument("--days", type=int, default=30, help="window of the bridge's own runs (30)")
     tg = sub.add_parser("target", help="before a SendMessage handoff: which live session should get this request")
     tg.add_argument("request")
     tg.add_argument("--key", action="append", default=[],
@@ -2828,8 +2832,8 @@ def main(argv: list[str] | None = None) -> int:
     rex.add_argument("scope", help="shelf[:folder] the notes go under, in <scope>/decisions/")
     rex.add_argument("-d", "--dir", help="only the rulings of this dir")
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] not in ("plan", "route", "guide", "kinds", "agree", "learn", "mark", "target", "goal", "item",
-                                "accept", "wake", "ruling", "-h", "--help"):
+    if argv and argv[0] not in ("plan", "route", "guide", "kinds", "agree", "learn", "mark", "usage", "target", "goal",
+                                "item", "accept", "wake", "ruling", "-h", "--help"):
         argv = ["plan", *argv]
     o = ap.parse_args(argv)
     if o.cmd in ("goal", "item", "accept", "wake"):
@@ -2860,6 +2864,14 @@ def main(argv: list[str] | None = None) -> int:
         return learn(o)
     if o.cmd == "mark":
         return mark(o)
+    if o.cmd == "usage":
+        try:
+            refuse_under_hop()               # it starts a peer's CLI
+        except PlanError as e:
+            print(e, file=sys.stderr)
+            return e.rc
+        print(usage.report(o.days))
+        return 0
     if o.cmd == "plan":
         return plan(o)
     if o.cmd == "route":

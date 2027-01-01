@@ -175,7 +175,7 @@ Prompts, transcripts and logs stay on your disk under `~/.agent-bridge/state/`. 
 ## Cost
 
 The bridge itself is free, but each peer run uses that vendor's plan or credits, and a panel starts several runs.
-`bridge-plan` prints a rough budget before you start. Automated use is subject to each vendor's terms, so check yours
+`bridge-plan` prints a rough budget before you start, and `bridge-plan usage` shows how much of each plan is used. Automated use is subject to each vendor's terms, so check yours
 before running many peers at once.
 
 ## Commands

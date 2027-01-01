@@ -15,7 +15,7 @@ for the change checklist. This file is the short version.
   `docs/ORCHESTRATOR.md` §5.4), `vault` (remote A2A tokens in the macOS Keychain; tests set `AGENT_BRIDGE_KEYCHAIN=off`
   and must never reach the user's Keychain), `policy` (the optional `~/.agent-bridge/policy.json` egress rules: exit 9
   on a deny; tests patch `policy.POLICY_PATH`), `acp` (the Agent Client Protocol client of `bridge-live`), `guide`
-  (`bridge-plan guide`), `inquiry` (`--inquiry` briefs). `bin/boardlib.py` is the SQLite board behind `bridge-board`.
+  (`bridge-plan guide`), `usage` (`bridge-plan usage`), `inquiry` (`--inquiry` briefs). `bin/boardlib.py` is the SQLite board behind `bridge-board`.
 - `roles/`, `playbooks/`, `work-skills/` — markdown with a flat `key: value` frontmatter; loaded at run time, no code change
   needed to add one. `work-skills.local/` is git-ignored but loaded too, so a test that passes only because of a local
   file there is a CI failure. `agents/` — Claude Code subagent wrappers (`peer-*`), symlinked into `~/.claude/agents/` by `bridge-sync`.

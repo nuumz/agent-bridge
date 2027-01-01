@@ -193,6 +193,12 @@ deny lists stay the boundary.
   quota") exits 7 and marks the peer in `~/.agent-bridge/state/quota/<peer>.json`; for 30 min every run of that peer exits 7
   at once without spawning anything (`--list` shows the mark, `--ignore-quota` overrides). The message counts wherever
   the stream reports it, not only at its end.
+- **Plan usage.** `bridge-plan usage [--days N]` prints how much of each vendor's plan is used and when it resets, for the
+  whole account, with a ⚠ from 80% and for a peer marked out of quota; then the bridge's own runs of the last N days
+  (30). Claude is asked live (`claude -p /usage`, no model call). Copilot's is the newest `quotaSnapshots` in the run
+  logs, printed with its time: the CLI has been seen to write one only when a call is refused for quota, so below the
+  ceiling it is usually `unknown`. So is any figure that cannot be read, and every other peer. Exit 0; 3 inside a
+  bridged run.
 - **Read-only Claude is pre-approved for read-only shell.** Headless `-p` cannot ask, so `-m ask|plan` passes
   `--allowed-tools` for `rg`, `git log/show/grep/diff/status/blame/…`, `cat/head/tail/sed -n`, `find/ls/wc`, `unzip -l|-p`,
   `javap`, `rtk read/wc/ls/grep` (`CLAUDE_READ_ONLY_BASH` in `bridgelib/core.py`), and the prompt gets a preamble asking
@@ -753,7 +759,7 @@ whatever its env says.
                       (the nodes dispatch may send to), `card`, `stop`, `status`
   bin/bridgelib/      the pieces of ask-agent: core.py (paths, quota mark, helpers) · adapters.py (Claude/Cursor/Copilot/Codex/Antigravity/A2A)
                       · a2a.py (the A2A ↔ board mapping, server handler and client) · guide.py (progressive-disclosure guide & router)
-                      · runner.py (process group + timeout, board registration, threads, execute) · grill.py (grill-plan
+                      · runner.py (process group + timeout, board registration, threads, execute) · usage.py (`bridge-plan usage`) · grill.py (grill-plan
                       recommend/card section for bridge-plan) · protocol.py (the message envelope of docs/PROTOCOL.md:
                       export + schema check); bridge-sync imports the peer table from here
   bin/bridge-watch    live view of bridged runs: overview (worker registry + each peer's stream log), `-f <pid>` follow,
