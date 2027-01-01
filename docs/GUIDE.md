@@ -105,6 +105,10 @@ API duration, reported premium usage and tool failures; missing historical value
 the CLI's reported value, not a dollar estimate or a quality score. Use `bridge-plan mark <run-log> --kept N --rejected M`
 after verifying analysis findings, and the work report's verify/review results for implementation quality.
 
+To spend fewer AI credits: name the files, so Copilot does not search for them; give a small task the cheaper tier with
+`-M fusion:standard`; and keep a `--conv` to one topic. Every tool call sends the whole session again, so the bridge warns once a session
+has used more than 300 credits — start a new `--conv` with a short summary of what is settled.
+
 ## Live in your Claude Code session (channels)
 
 A post on the board that is for your own Claude Code session — addressed to it, a reply to its post, or in a room it

@@ -1020,6 +1020,11 @@ def _library_block(agent: Adapter, o: argparse.Namespace, prompt: str, named: di
             f"overrides; cite a note by its path when you rely on it:\n{body}\n)\n\n")
 
 
+# AI credits after which a Copilot session is named as expensive to resume (user ruling 2027-01-01): every tool call
+# sends the whole session again; one of 14 turns took 1,716 credits, 12% of December's, where a median run takes 29
+SESSION_CREDITS_WARN = 300
+
+
 def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | None, conv: Conv | None,
              frm: str = "caller", named: dict | None = None) -> tuple[int, Parsed | None, Path | None]:
     named = {} if named is None else named     # the caller's record of this run: its log, and why it failed
@@ -1239,6 +1244,12 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         save_memory_notes(str(getattr(o, "dir", "") or ""), agent.name, parsed.result)
     if conv:
         conv.record(agent.name, frm, parsed.result, parsed.session, peer=agent.name, author=board.identity)
+    credits = parsed.metrics.get("ai_credits_session")
+    if credits is not None and credits > SESSION_CREDITS_WARN:
+        fresh = "a new --conv name" if conv else "no --session"
+        print(f"[bridge] warning: this {agent.name} session has used {credits:,.0f} AI credits (over "
+              f"{SESSION_CREDITS_WARN}), and each tool call sends all of it again — start the next piece of work in a "
+              f"new session ({fresh}) with a short summary of what is settled", file=sys.stderr)
     rc = board.finish(0, parsed) or 0
     if rc:
         print(f"[bridge] error: {parsed.result.splitlines()[0][:240] if parsed.result else 'the run failed'}",

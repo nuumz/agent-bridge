@@ -711,6 +711,25 @@ class Conformance(unittest.TestCase):
                     self.assertEqual(len(self.calls()), n, "a marked peer is not spawned")
                     shutil.rmtree(self.home / ".agent-bridge" / "state" / "quota")
 
+    def test_a_copilot_session_over_300_credits_is_named_and_still_answers(self):
+        cases = ((300, [], None), (301, [], "no --session"), (1716.2, ["--conv", "long"], "a new --conv name"))
+        for credits, args, fresh in cases:
+            with self.subTest(credits=credits, args=args):
+                checkpoint = json.dumps({"type": "session.usage_checkpoint",
+                                         "data": {"totalNanoAiu": int(credits * 1e9)}})
+                p = self.ask("copilot", "--no-board", "-d", str(self.work), *args, PROMPT,
+                             FAKEBIN_STDOUT=f"{checkpoint}\n{_fakebin.fixture('copilot')}")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(_fakebin.ANSWER, p.stdout)
+                warned = [ln for ln in p.stderr.splitlines() if "AI credits" in ln]
+                self.assertEqual(len(warned), 1 if fresh else 0, p.stderr)
+                if fresh:
+                    self.assertIn(f"has used {credits:,.0f} AI credits", warned[0])
+                    self.assertIn(f"new session ({fresh})", warned[0])
+        p = self.ask("copilot", "--no-board", "--json", "-d", str(self.work), PROMPT,
+                     FAKEBIN_STDOUT=f"{checkpoint}\n{_fakebin.fixture('copilot')}")
+        self.assertIn("has used 1,716 AI credits", p.stderr, "--json prints no [bridge] line, but still warns")
+
     def test_an_answer_about_quotas_is_not_a_quota_error(self):
         stream = "\n".join(json.dumps(e) for e in (
             {"type": "assistant.message", "data": {"phase": "final_answer", "content": "It says: quota exceeded."}},

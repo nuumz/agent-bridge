@@ -339,7 +339,9 @@ accepted). Tool failures can be recovered during a run, so they produce a warnin
 automatic task failure. Live and backfilled ledger rows preserve `premium_requests`, `api_duration_ms`,
 `files_modified` when reported, plus `tool_calls`, `tool_failures`, `permission_denials` for JSONL, and
 `ai_credits_session` (the largest `totalNanoAiu` of the stream's `session.usage_checkpoint` events ÷ 10⁹ — the session's
-running total, cumulative over a resumed session like Claude's `cost_session`, never this run's own spend). `bridge-plan learn`
+running total, cumulative over a resumed session like Claude's `cost_session`, never this run's own spend). Over 300 of
+them an answered run ends with a `[bridge] warning:` on stderr: every tool call sends the whole session again, so start the
+next piece of work in a new session with a short summary. It never blocks a run or changes its exit code. `bridge-plan learn`
 groups Copilot operations by job kind and mode, including panel workers; backfilled modes and absent usage remain
 unknown. Reported premium usage is not dollars or a quality score and is not assumed to be a per-run billing delta.
 Backfill keeps the exit status a live row recorded for the same log (`rc_source: live`) instead of re-deriving it.
