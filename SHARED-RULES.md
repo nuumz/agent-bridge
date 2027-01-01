@@ -191,7 +191,8 @@ deny lists stay the boundary.
   `~/.agent-bridge/state/runs/`. Resume with `--session <id>` (`--chat` is an alias) or `-c` for the peer's latest.
 - **Quota fail-fast.** A run whose peer reports an exhausted plan (Cursor "out of usage", Copilot "exceeded your monthly
   quota") exits 7 and marks the peer in `~/.agent-bridge/state/quota/<peer>.json`; for 30 min every run of that peer exits 7
-  at once without spawning anything (`--list` shows the mark, `--ignore-quota` overrides).
+  at once without spawning anything (`--list` shows the mark, `--ignore-quota` overrides). The message counts wherever
+  the stream reports it, not only at its end.
 - **Read-only Claude is pre-approved for read-only shell.** Headless `-p` cannot ask, so `-m ask|plan` passes
   `--allowed-tools` for `rg`, `git log/show/grep/diff/status/blame/…`, `cat/head/tail/sed -n`, `find/ls/wc`, `unzip -l|-p`,
   `javap`, `rtk read/wc/ls/grep` (`CLAUDE_READ_ONLY_BASH` in `bridgelib/core.py`), and the prompt gets a preamble asking

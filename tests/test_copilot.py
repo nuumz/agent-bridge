@@ -71,6 +71,19 @@ class CopilotFusion(unittest.TestCase):
                                        {"type": "result", "sessionId": "s", "exitCode": 143, "usage": {}}))
             self.assertEqual(p.final_before_exit, commit)
 
+    def test_backfill_reads_a_quota_error_from_the_stream(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ledger, "STATE", Path(d)), \
+                mock.patch.object(ledger, "RUNS", Path(d) / "runs"), \
+                mock.patch.object(ledger, "LEDGER", Path(d) / "ledger.jsonl"):
+            runs = Path(d) / "runs"
+            runs.mkdir()
+            (runs / "20261231-135851-1-copilot.prompt.txt").write_text("review this diff\n")
+            (runs / "20261231-135851-1-copilot.json").write_text(stream(
+                {"type": "session.error", "data": {"message": "You have exceeded your monthly quota"}},
+                {"type": "result", "sessionId": "s", "exitCode": 1, "usage": {}}))
+            ledger.backfill()
+            self.assertEqual([r["rc"] for r in ledger.rows()], [7])
+
     def test_a_phase_that_was_never_committed_is_still_read(self):
         p = Copilot().parse(stream(
             self.event("assistant.message", True, "f1", content="First"),

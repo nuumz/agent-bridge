@@ -487,14 +487,14 @@ class Conformance(unittest.TestCase):
         self.assertEqual(row["tool_calls"], 1)
 
     # -- runner.text_call: the one-shot claude call the planner and the judge use
-    def text_call(self, tag: str = "plan", **extra: str):
+    def text_call(self, tag: str = "plan", peer: str = "claude", **extra: str):
         from bridgelib import ledger, runner
         root = Path(self.tmp.name)
         with mock.patch.dict(os.environ, self.env(**extra), clear=True), \
                 mock.patch.object(runner, "RUNS", root / "runs"), \
                 mock.patch.object(core, "QUOTA_DIR", root / "quota"), \
                 mock.patch.object(ledger, "LEDGER", root / "ledger.jsonl"):
-            return runner.text_call(PROMPT, tag, 30)
+            return runner.text_call(PROMPT, tag, 30, peer=peer)
 
     def test_text_call_is_a_text_only_claude_run_in_an_empty_temp_dir(self):
         rc, text, log, cost = self.text_call("plan")
@@ -536,6 +536,14 @@ class Conformance(unittest.TestCase):
         self.assertIsNotNone(log)
         with mock.patch.object(core, "QUOTA_DIR", Path(self.tmp.name) / "quota"):
             self.assertIsNotNone(core.quota_block("claude"), "the next call fails fast without an invocation")
+
+    def test_text_call_finds_copilots_quota_error_behind_text_and_far_from_the_end(self):
+        stream = "\n".join(json.dumps(e) for e in (
+            {"type": "assistant.message", "data": {"phase": "commentary", "content": "Reading first."}},
+            {"type": "session.error", "data": {"message": "You have exceeded your monthly quota"}},
+            {"type": "session.usage_info", "data": {"filler": "x" * 6000}}))
+        rc, text, _log, _cost = self.text_call(peer="copilot", FAKEBIN_EXIT="1", FAKEBIN_STDOUT=stream)
+        self.assertEqual(rc, 7, text)
 
     def test_text_call_exit_0_with_is_error_is_1(self):
         rc, text, _log, _cost = self.text_call(
@@ -680,6 +688,36 @@ class Conformance(unittest.TestCase):
         again = self.ask(name, "--no-board", "--ignore-quota", "-d", str(self.work), PROMPT)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn(f"[bridge] {name} answered — quota mark cleared", again.stderr)
+
+    def test_copilot_quota_error_far_from_the_end_of_the_stream_still_marks_the_peer(self):
+        # Copilot CLI, 2026-12-31: `session.error`, then 5,000-34,000 characters of other events, stderr empty
+        def events(before: str) -> str:
+            said = [{"type": "assistant.message", "data": {"phase": "commentary", "content": before}}] if before else []
+            return "\n".join(json.dumps(e) for e in (
+                *said,
+                {"type": "session.error", "data": {"errorType": "quota", "errorCode": "quota_exceeded", "message":
+                                                   "You have exceeded your monthly quota (Request ID: X:1)"}},
+                {"type": "session.error", "data": {"message": "session aborted"}},
+                {"type": "session.usage_info", "data": {"filler": "x" * 6000}},
+                {"type": "result", "sessionId": "s-quota", "exitCode": 1, "usage": {}}))
+        for exit_code in ("1", "0"):
+            for before in ("", "Reading the diff first."):
+                with self.subTest(exit=exit_code, before=before):
+                    p = self.ask("copilot", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT=exit_code,
+                                 FAKEBIN_STDOUT=events(before))
+                    self.assertEqual(p.returncode, 7, p.stderr)
+                    n = len(self.calls())
+                    self.assertEqual(self.ask("copilot", "--no-board", "-d", str(self.work), PROMPT).returncode, 7)
+                    self.assertEqual(len(self.calls()), n, "a marked peer is not spawned")
+                    shutil.rmtree(self.home / ".agent-bridge" / "state" / "quota")
+
+    def test_an_answer_about_quotas_is_not_a_quota_error(self):
+        stream = "\n".join(json.dumps(e) for e in (
+            {"type": "assistant.message", "data": {"phase": "final_answer", "content": "It says: quota exceeded."}},
+            {"type": "session.error", "data": {"message": "disk full"}},
+            {"type": "session.usage_info", "data": {"filler": "x" * 6000}}))
+        p = self.ask("copilot", "--no-board", "-d", str(self.work), PROMPT, FAKEBIN_EXIT="1", FAKEBIN_STDOUT=stream)
+        self.assertEqual(p.returncode, 1, p.stderr)
 
     @per_family
     def test_timeout_kills_the_peer_and_its_children(self, name, agent, x):

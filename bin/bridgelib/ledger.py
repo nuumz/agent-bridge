@@ -266,7 +266,8 @@ def backfill() -> tuple[int, int]:
         err_txt = err.read_text(errors="replace") if err.is_file() else ""
         ts = int(time.mktime(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
         ranked = classify(prompt, books)
-        rc = (7 if re.search(r"out of usage|monthly quota", err_txt) else
+        failure = parsed.failure if parsed and parsed.is_error else ""
+        rc = (7 if re.search(r"out of usage|monthly quota", f"{err_txt}\n{failure}") else
               (int(parsed.is_error) if parsed else (1 if d.get("is_error") else (0 if d else None))))
         out.append({"ts": ts, "type": "run", "peer": m.group(3),
                     "kind": panel_kind.get(panel.group(1), "other") if panel else (ranked[0][0] if ranked else "other"),

@@ -1146,7 +1146,8 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         if killed.final_before_exit:
             killed.is_error = False
             status, parsed = 0, killed          # the CLI emitted the answer before the bridge stopped it
-        elif killed.session and not quota_hit(log.with_suffix(".err").read_text(errors="replace"), killed.result):
+        elif killed.session and not quota_hit(log.with_suffix(".err").read_text(errors="replace"), killed.result,
+                                                killed.failure):
             last_log, mode, legs = resume_cut_run(agent, o, killed.session, reserve, deadline, stamp, peer_run,
                                                   board.on_start)
             parsed = legs[-1]
@@ -1169,7 +1170,8 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
         if failed is None and out_txt.strip():
             failed = agent.parse(out_txt)
             agent.read_usage(failed, log)
-        quota = quota_hit(err_txt, out_txt[-4000:])
+        # the stream's own error as well as its tail: a CLI may log thousands of characters after it (Copilot does)
+        quota = quota_hit(err_txt, out_txt[-4000:], failed.failure if failed else "")
         if not quota:                       # before the task closes: a dispatch poll then never resumes the dead session
             forget_dispatched(conv, session, board, agent.name)
         board.finish(status, failed)
@@ -1202,7 +1204,7 @@ def _execute(agent: Adapter, o: argparse.Namespace, prompt: str, session: str | 
               f"({parsed.metrics.get('permission_denials', 0)} permission denials); "
               f"rc=0 alone does not prove the task was verified — inspect {log}", file=sys.stderr)
     if parsed.is_error:
-        quota = quota_hit(parsed.result, log.with_suffix(".err").read_text(errors="replace"))
+        quota = quota_hit(parsed.result, parsed.failure, log.with_suffix(".err").read_text(errors="replace"))
         if not quota:
             forget_dispatched(conv, session, board, agent.name)
         board.finish(0, parsed)                  # exit 0, but the peer reported an error: the task fails on the text
@@ -1276,7 +1278,7 @@ def _single_text_call(agent: Adapter, prompt: str, tag: str, timeout: int) -> tu
     err = log.with_suffix(".err").read_text(errors="replace")
     if rc == 0 and parsed is not None and parsed.is_error:
         rc = 1
-    if rc != 0 and (quota := quota_hit(err, out[-4000:], parsed.result if parsed else "")):
+    if rc != 0 and (quota := quota_hit(err, out[-4000:], *((parsed.result, parsed.failure) if parsed else ()))):
         quota_mark(agent.name, quota)
         rc = 7
     elif rc == 0:

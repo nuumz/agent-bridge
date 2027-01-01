@@ -28,6 +28,7 @@ class Parsed:
         self.metrics = metrics if metrics is not None else {}
         self.citations: list[dict] = []          # set by the runner: the answer's file:line citations, as scored
         self.final_before_exit = False
+        self.failure = ""        # the error the stream reported, kept when `result` holds text written before it
 
 
 # the board MCP server a run can carry on its own command line (Copilot, Codex, a dispatched read-only Claude task);
@@ -847,6 +848,7 @@ class Copilot(Adapter):
         sid = res.get("sessionId") or next((e["data"]["sessionId"] for e in events if e.get("type") == "session.start"
                                             and isinstance(e.get("data"), dict) and e["data"].get("sessionId")), None)
         parsed = Parsed(text or "(copilot returned no assistant message)", sid, "?", "?", is_error, extra, metrics)
+        parsed.failure = "\n".join(m for m in said if isinstance(m, str))      # all: a quota error may not be the last
         # 143: a run stopped by SIGTERM still writes `result`, after an answer it had already given
         # (a Fusion answer not yet committed is a draft: its judge may still replace it)
         if res.get("exitCode") in (None, 0, 143) and not said and any(
