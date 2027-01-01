@@ -205,6 +205,24 @@ class CopilotArgv(unittest.TestCase):
         with mock.patch.dict(os.environ, {cp.DEEP_VAR: "model-z"}):        # no effort part → the model's default
             self.assertFalse([x for x in cp.argv(opts(mode="ask", depth="deep"), "q") if x.startswith("--reasoning")])
 
+    def test_a_new_deep_session_runs_fusion_and_a_resumed_one_the_named_model(self):
+        cp = ADAPTERS["copilot"]
+        with mock.patch.dict(os.environ):
+            os.environ.pop(cp.DEEP_VAR, None)
+            new = cp.argv(opts(mode="ask", depth="deep"), "q")
+            self.assertIn("--model=fusion", new)
+            self.assertIn("--fusion-tier=high", new)
+            self.assertFalse([x for x in new if x.startswith("--reasoning-effort")])
+            o = opts(mode="ask", depth="deep")
+            for case, argv in {"--session": cp.argv(opts(mode="ask", depth="deep", session="s1"), "q"),
+                               "-c": cp.argv(opts(mode="ask", depth="deep", cont=True), "q"),
+                               "a cut run": cp.resume_argv(o, "s1", "q"),
+                               "its answer": cp.answer_argv(o, "s1", "q")}.items():
+                with self.subTest(case):
+                    self.assertIn("--model=gpt-6.2-sol", argv)
+                    self.assertIn("--reasoning-effort=high", argv)
+        self.assertIn("--fusion-tier=standard", cp.argv(opts(mode="ask", model="fusion:standard"), "q"))
+
     def test_depth_comes_from_the_playbook_of_the_kind_or_of_the_prompt(self):
         from bridgelib import ledger
         books = {"review-change": {"depth": "deep", "triggers": r"\breview\b"},

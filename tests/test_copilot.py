@@ -45,6 +45,40 @@ def fixture() -> str:
     )
 
 
+class CopilotFusion(unittest.TestCase):
+    """Fusion streams each phase, then replays the chosen one marked with a commitId (CLI 1.0.129, 2027-01-01)."""
+
+    @staticmethod
+    def event(kind: str, commit: bool, fusion: str = "f1", **data) -> dict:
+        return {"type": kind, "data": {**data, "fusion": {"fusionId": fusion, **({"commitId": "c"} if commit else {})}}}
+
+    def test_only_the_committed_answer_and_tools_count(self):
+        tool, say = {"toolCallId": "1", "toolName": "view"}, "assistant.message"
+        for case, draft in {"the draft was kept": "Final", "the draft was replaced": "Draft"}.items():
+            with self.subTest(case):
+                p = Copilot().parse(stream(
+                    self.event("tool.execution_start", False, **tool),
+                    self.event(say, False, phase="final_answer", content=draft),
+                    self.event("tool.execution_start", True, **tool), self.event(say, True, content="Final"),
+                    {"type": "session.fusion_completed", "data": {"finalSourceModel": "gpt-6.2-sol"}},
+                    {"type": "result", "sessionId": "s", "usage": {}}))
+                self.assertEqual((p.result, p.is_error, p.metrics["tool_calls"]), ("Final", False, 1))
+                self.assertEqual(p.metrics["model"], "gpt-6.2-sol")
+
+    def test_a_draft_cut_before_its_commit_is_not_the_answer(self):
+        for commit in (False, True):
+            p = Copilot().parse(stream(self.event("assistant.message", commit, phase="final_answer", content="Text"),
+                                       {"type": "result", "sessionId": "s", "exitCode": 143, "usage": {}}))
+            self.assertEqual(p.final_before_exit, commit)
+
+    def test_a_phase_that_was_never_committed_is_still_read(self):
+        p = Copilot().parse(stream(
+            self.event("assistant.message", True, "f1", content="First"),
+            self.event("assistant.message", False, "f2", content="Second"),
+            {"type": "result", "sessionId": "s", "usage": {}}))
+        self.assertEqual(p.result, "First\n\nSecond")
+
+
 class CopilotRunSurface(unittest.TestCase):
     """What a Copilot run carries besides the prompt: the board, the MCP servers, the usage file."""
 

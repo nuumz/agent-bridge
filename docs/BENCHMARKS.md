@@ -17,6 +17,14 @@ Empirical numbers, cost snapshots, and CLI verification logs extracted from `SHA
 - **Copilot MCP disabling (CLI `1.0.112`, 2026-11-16):** none of the user/built-in MCP servers was called across 117 runs; disabling them reduced time to first model call from **7.1 s median → 5.0 s**.
 - **Copilot `task` sub-agent exclusion (CLI `1.0.119`, 2026-12-01):** built-in `task` sub-agents ran a read-only review past `-t` (119 reads, 2.8M tokens, killed at 540 s with no answer).
 - **Copilot model router (`--depth deep`, 2026-10-30..11-13):** left on `auto`, the CLI router rated reviews and root-cause hunts as "medium complexity" and ran **58 of 81** on its mid model (`auto` also refuses `--reasoning-effort`).
+- **Copilot Fusion (CLI `1.0.129`, 2027-01-01):** one 190-line file with five planted defects, AI credits as the CLI reports them.
+  - New session: `gpt-6.2-sol:high` **15.1, 14.6** · `fusion:high` **11.6, 9.0, 12.3** · `fusion:standard` **6.2, 5.1**. All seven runs
+    named all five.
+  - A review of a real 9-file change, once each: `gpt-6.2-sol:high` **49.8** · `fusion:high` **47.4** (it chose `gpt-6.2-sol` alone), with
+    largely the same findings. The saving depends on the route Fusion picks.
+  - A one-line follow-up: `gpt-6.2-sol:high` **2.0** · `fusion:standard` **0.4** · `fusion:high` **27.4, 28.4** (it moved to `claude-opus-5.5`, which
+    read the session uncached). `gpt-6.2-sol:high` after a `fusion:high` first turn: **6.1**.
+  - The credits in Fusion were at the models' full per-token price: GitHub's advertised discount is not in the CLI's figure.
 - **Copilot `--add-dir` spec replay (2026-10-24):** granting the cited spec root yielded **13 `file:line` citations** found by the peer vs **5** without it and **3** in the original run.
 
 ## Multi-Turn Dialog & `bridge-live` Measurements

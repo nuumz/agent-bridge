@@ -566,8 +566,8 @@ def build_acp_launch(family: str, agent, opts) -> tuple[list[str], list[str], st
                     flags.append(deny_flag)
                     flag_set.add(deny_flag)
 
-    if effort and not any(f.startswith("--reasoning-effort=") for f in flags):
-        flags.append(f"--reasoning-effort={effort}")
+    if effort and not any(f.startswith(("--reasoning-effort=", "--fusion-tier=")) for f in flags):
+        flags += agent.model_flags(f"{model}:{effort}")[1:]
 
     base_argv = [binary, "--acp", *flags]
     read_roots = [
@@ -575,4 +575,4 @@ def build_acp_launch(family: str, agent, opts) -> tuple[list[str], list[str], st
         *(add_dirs if opts.mode != "write" else []),
         *(str(p) for p in agent._own_instructions(opts)),
     ]
-    return base_argv, read_roots, None, model, effort
+    return base_argv, read_roots, None, model, None if model == "fusion" else effort      # its tier is no effort

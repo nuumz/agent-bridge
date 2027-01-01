@@ -253,7 +253,7 @@ def _topic_modes() -> str:
         "- `agy`: web/research → `ask-agy --research` or `--inquiry web|research --goal \"...\"`; local search+summary → `-m plan --depth deep`; "
         "diff review → `-m ask --depth deep`; edits → `-m write -d <worktree>` (dirty tree → exit 6; effort suffix omits `--effort`).\n"
         "- `claude`: long context, specs, refactors, MCP, `--text`, `--scoped`, `--allow-fetch` (`WebSearch`/`WebFetch`), `--max-budget`, `--schema`.\n"
-        "- `copilot`: bounded review, `bridge-work`, `--depth deep` (`gpt-6.2-sol:high`) · `codex`: offline sandbox · `a2a`: remote node.\n"
+        "- `copilot`: bounded review, `bridge-work`, `--depth deep` (new session `fusion:high`, resumed `gpt-6.2-sol:high`) · `codex`: offline sandbox · `a2a`: remote node.\n"
         "- Full CLI matrix: `board_guide(section=\"2.6\")`."
     )
 

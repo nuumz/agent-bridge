@@ -87,6 +87,8 @@ def render(peer: str, d: dict) -> tuple[str, str] | None:
         return None
     if peer == "copilot":
         data = d.get("data") or {}
+        if isinstance(data.get("fusion"), dict) and data["fusion"].get("commitId"):
+            return None                                   # Fusion replays the phase it chose: shown when it ran
         if t == "assistant.message":
             names = [r.get("name") for r in data.get("toolRequests") or []]
             if data.get("content", "").strip():

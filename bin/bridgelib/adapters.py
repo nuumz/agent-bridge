@@ -594,7 +594,17 @@ class Copilot(Adapter):
     # A deep run (ask-agent --depth, or the playbook's `depth: deep`) names a model and an effort: left on `auto`, the
     # CLI's router rated reviews and root-cause hunts "medium complexity" and ran 58 of 81 on its mid model
     # (2026-10-30..11-13), and `auto` refuses --reasoning-effort. Model ids change monthly — override here, not in code.
-    DEEP_VAR, DEEP_DEFAULT = "AGENT_BRIDGE_COPILOT_DEEP", "gpt-6.2-sol:high"
+    # A new deep session runs Copilot Fusion at its High tier (user 2027-01-01): 5-26% fewer credits than
+    # gpt-6.2-sol:high on the same reviews, with the same findings (docs/BENCHMARKS.md). A resumed one keeps the named
+    # model: Fusion may switch models there, which re-reads the whole session uncached (28 credits against 2)
+    DEEP_VAR, DEEP_DEFAULT, DEEP_NEW = "AGENT_BRIDGE_COPILOT_DEEP", "gpt-6.2-sol:high", "fusion:high"
+
+    @staticmethod
+    def model_flags(spec: str) -> list[str]:
+        """`model[:level]` as flags; the level is Fusion's tier for `fusion`, else the reasoning effort."""
+        model, _, level = spec.partition(":")
+        flag = "fusion-tier" if model == "fusion" else "reasoning-effort"
+        return [f"--model={model}"] + ([f"--{flag}={level}"] if level else [])
 
     def auth_hint(self):
         try:
@@ -652,7 +662,7 @@ class Copilot(Adapter):
             "and name unverified checks. Do not delegate a task you can finish directly.)\n\n"
         )
 
-    def _base(self, o, *, answer_only=False):
+    def _base(self, o, *, answer_only=False, resumed=False):
         # JSONL (`--output-format json`, CLI 1.0.88): `assistant.message` events carry the answer, the final `result`
         # event the session id + usage — before 2026-09-26 the bridge used `-s` plain text and Copilot runs had no
         # session to resume and no duration/cost in the run logs
@@ -700,10 +710,10 @@ class Copilot(Adapter):
         for t in o.deny:
             a += [f"--deny-tool={t}"]
         if o.model:
-            a += [f"--model={o.model}"]
+            a += self.model_flags(o.model) if o.model.startswith("fusion:") else [f"--model={o.model}"]
         elif getattr(o, "depth", "") == "deep":
-            model, _, effort = (os.environ.get(self.DEEP_VAR) or self.DEEP_DEFAULT).partition(":")
-            a += [f"--model={model}"] + ([f"--reasoning-effort={effort}"] if effort else [])
+            new = not (resumed or getattr(o, "session", "") or getattr(o, "cont", False))
+            a += self.model_flags(os.environ.get(self.DEEP_VAR) or (self.DEEP_NEW if new else self.DEEP_DEFAULT))
         for d in o.add_dir:
             a += [f"--add-dir={d}"]
         a += [f"--add-dir={d}" for d in self._own_instructions(o)]
@@ -750,8 +760,7 @@ class Copilot(Adapter):
             if counts:                                 # no count is unknown, never a measured zero
                 parsed.metrics[key] = sum(counts)
         if isinstance(u.get("currentModel"), str):
-            parsed.metrics["model"] = u["currentModel"]
-            parsed.extra += f" model={u['currentModel']}"
+            parsed.extra += f" model={parsed.metrics.setdefault('model', u['currentModel'])}"
 
     def argv(self, o, prompt):
         a = self._base(o)
@@ -764,10 +773,10 @@ class Copilot(Adapter):
         return a + ["-p", prompt]
 
     def resume_argv(self, o, session, prompt):
-        return self._base(o) + [f"--resume={session}", "-p", prompt]
+        return self._base(o, resumed=True) + [f"--resume={session}", "-p", prompt]
 
     def answer_argv(self, o, session, prompt):
-        return self._base(o, answer_only=True) + [f"--resume={session}", "-p", prompt]
+        return self._base(o, answer_only=True, resumed=True) + [f"--resume={session}", "-p", prompt]
 
     def parse(self, raw):
         events = []
@@ -780,6 +789,14 @@ class Copilot(Adapter):
                 events.append(d)
         if not events:                                   # older CLI or `-s` output: plain text
             return Parsed(raw.strip(), is_error=not bool(raw.strip()))
+        # Fusion streams its phases as they run, then replays the chosen one with a `commitId` (CLI 1.0.129): the first
+        # pass would repeat the answer, or print a draft beside the one that replaced it, and count its tools twice
+        def fusion(e: dict) -> dict:
+            mark = e["data"].get("fusion") if isinstance(e.get("data"), dict) else None
+            return mark if isinstance(mark, dict) else {}
+        committed = {fusion(e).get("fusionId") for e in events if fusion(e).get("commitId")}
+        events = [e for e in events if not fusion(e) or fusion(e).get("commitId")
+                  or fusion(e).get("fusionId") not in committed]
         final = [e for e in events if e.get("type") == "assistant.message"]
         answer = [(e.get("data") or {}).get("content", "") for e in final if (e.get("data") or {}).get("phase", "final_answer") == "final_answer"]
         final_text = "\n\n".join(t.strip() for t in answer if t and t.strip())
@@ -806,6 +823,10 @@ class Copilot(Adapter):
         totals = [n for n in totals if isinstance(n, (int, float)) and not isinstance(n, bool)]
         if totals:
             metrics["ai_credits_session"] = round(max(totals) / 1e9, 6)
+        for e in events:                # the model that answered: the usage file names the last one called, a judge
+            source = (e.get("data") or {}).get("finalSourceModel") if e["type"] == "session.fusion_completed" else None
+            if isinstance(source, str):
+                metrics["model"] = source
         if isinstance((u.get("codeChanges") or {}).get("filesModified"), list):
             metrics["files_modified"] = len(edited)
         extra = f"premium={u.get('premiumRequests', '?')} api={u.get('totalApiDurationMs', '?')}ms"
@@ -827,9 +848,11 @@ class Copilot(Adapter):
                                             and isinstance(e.get("data"), dict) and e["data"].get("sessionId")), None)
         parsed = Parsed(text or "(copilot returned no assistant message)", sid, "?", "?", is_error, extra, metrics)
         # 143: a run stopped by SIGTERM still writes `result`, after an answer it had already given
+        # (a Fusion answer not yet committed is a draft: its judge may still replace it)
         if res.get("exitCode") in (None, 0, 143) and not said and any(
                 (e.get("data") or {}).get("phase") == "final_answer"
-                and (e.get("data") or {}).get("content", "").strip() for e in final):
+                and (e.get("data") or {}).get("content", "").strip() and (not fusion(e) or fusion(e).get("commitId"))
+                for e in final):
             parsed.result = final_text
             parsed.final_before_exit = True
         return parsed
